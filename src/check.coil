@@ -2351,10 +2351,61 @@
           ; since one for a linear type borrows nothing its trait takes by value
           ; (`check-linear-impl!`), so this drop is not a linear value's
           (when (and (not (primitive/code-eq (get d 3) `given)) (linear-left? g t (get d 2)))
-            (fail! (get d 1) (text3 "safe: a linear `" (meta/source t) "` is dropped here; destroy it, take it apart or give it to what ends it")))))
+            (fail! (get d 1) (dropped-message t)))))
       0)
     (primitive/DropsUnknown [why]
       (fail! form (text2 "safe: the compiler cannot say what this drops: " (primitive/code-str why))))))
+
+;;; What the type T says ends a value of it (`:safe/ends`), read off the form
+;;; that defines it.
+(defn ends-said [(t Code)] (-> (Option (slice u8)))
+  (let [head (if (primitive/code-list? t) (get t 0) t)]
+    (if (primitive/code-sym? head)
+        (match (meta/definition-form head)
+          (primitive/Answer [form] (if (primitive/code-list? form)
+                                       (annotation-in form 2 (len form) "safe/ends")
+                                       (None [(slice u8)])))
+          (_ (None [(slice u8)])))
+        (None [(slice u8)]))))
+
+;;; A linear type, and what it says ends a value of it.
+(defstruct EndsSaid [(holder Code) (how (slice u8))])
+
+;;; The linear type inside T, through its type arguments and fields, whose
+;;; ending its type says, with what it says; DEPTH bounds the search.
+(defn ends-inside [(t Code) (depth i64)] (-> (Option EndsSaid))
+  (block :found
+    (when (> depth 0)
+      (when (primitive/code-list? t)
+        (for [i 1 (len t)]
+          (match (ends-of (get t i) (- depth 1))
+            (Some [x] (return-from :found (Some x)))
+            (None [] 0))))
+      (match (primitive/code-type-shape t)
+        (primitive/StructShape []
+          (for [i 0 (primitive/code-field-count t)]
+            (match (ends-of (primitive/code-field-type t i) (- depth 1))
+              (Some [x] (return-from :found (Some x)))
+              (None [] 0))))
+        (_ 0)))
+    (None [EndsSaid])))
+
+(defn ends-of [(t Code) (depth i64)] (-> (Option EndsSaid))
+  (match (ends-said t)
+    (Some [how] (Some (EndsSaid :holder t :how how)))
+    (None [] (ends-inside t depth))))
+
+;;; Why the linear value of type T may not be dropped: what its type says ends
+;;; one (`:safe/ends`), or that of a linear value it holds, or every way there is.
+(defn dropped-message [(t Code)] (-> (slice u8))
+  (let [said (text3 "safe: a linear `" (meta/source t) "` is dropped here")]
+    (match (ends-said t)
+      (Some [how] (text3 said ": " how))
+      (None []
+        (match (ends-inside t 3)
+          (Some [x] (text3 (text3 said "; it holds a `" (meta/source (.holder x)))
+                           "`: " (.how x)))
+          (None [] (text2 said "; destroy it, take it apart or give it to what ends it")))))))
 
 ;;; A call gives no linear type to a type parameter of the callee bounded
 ;;; `Droppable` (DROPS): not in the type of the argument ARG for a parameter

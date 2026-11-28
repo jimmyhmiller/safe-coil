@@ -1,0 +1,312 @@
+;;; Mojo's explicitly destroyed types (`@explicit_destroy`, `not Deinitable`), in
+;;; safe Coil: the examples of Mojo's manual and of Evan Ovadia's talk "Beyond
+;;; RAII: Implementing Linear / Explicitly Destroyed Types in Vale and Mojo"
+;;; (LLVM Developers' Meeting, 2024). None of these types is ever dropped
+;;; implicitly; the checker refuses a program that lets one go out of scope.
+;;; `tests/cases/bad_mojo_*.coil` are the programs Mojo refuses, refused here.
+;;; No `unsafe`.
+;;;
+;;;   coil run examples/linear.coil --use safe.check
+(module example.linear)
+(import "safe.core" :use [Linear Droppable destroy replace!])
+(import "safe.vec" :use [Vec Ends Ends-view end-each])
+(import "safe.fn" :use [deffn lambda lambda-own])
+(import "safe.thread" :use [spawn Task])
+(import "safe.sync" :use [Channel])
+(import "safe.str" :use [Str])
+
+;; ---- Transaction: commit or roll back (Mojo's manual) ------------------------
+;;
+;;   struct Transaction(Movable, not Deinitable else "call 'commit()' or 'rollback()'"):
+;;       fn commit(deinit self) raises: ...
+;;       fn rollback(deinit self): ...
+
+(defstruct Transaction :safe/ends "call `commit` or `rollback`" [(id i64) (pending i64)])
+(impl Drop Transaction (drop [(self (mut Transaction))] (-> void) 0))
+(impl Linear Transaction)
+
+(defn begin [(id i64)] (-> Transaction) (Transaction :id id :pending 0))
+
+(defn stage! [(t (mut Transaction)) (cents i64)] (-> void)
+  (set! (.pending t) (+ (.pending t) cents)))
+
+;;; Commit T. A total below zero is refused; T is ended either way, as Mojo's
+;;; raising `commit` consumes its binding whether it returns or raises.
+(defn commit [(t Transaction)] (-> (Result i64 Str))
+  (let [n (.pending t)]
+    (destroy t)
+    (if (< n 0) (Err [i64 Str] (Str::from "overdrawn")) (Ok [i64 Str] n))))
+
+(defn rollback [(t Transaction)] (-> i64)
+  (let [id (.id t)] (destroy t) id))
+
+;;; Each way out of a branch ends the transaction its own way.
+(defn transfer [(cents i64)] (-> i64)
+  (let [(mut t) (begin 1)]
+    (stage! (mut t) cents)
+    (if (> cents 1000)
+        (do (rollback t) 0)
+        (match (commit t)
+          (Ok [n] n)
+          (Err [_] -1)))))
+
+;; ---- Thread: join or detach (Ovadia) -----------------------------------------
+;;
+;;   @explicit_destroy("Must call join() or detach()")
+;;   struct Thread:
+;;     fn join(owned self): ... destroy self
+;;     fn detach(owned self): ... destroy self
+
+(defstruct Thread :safe/ends "call `join` or `detach`" [(task (Task i64))])
+(impl Linear Thread)
+
+(defn work [(n i64)] (-> i64) (* n n))
+
+(defn start [(n i64)] (-> Thread) (Thread :task (spawn (work n))))
+
+;;; Wait for T and take what it computed. A thread has no drop of its own, so
+;;; it is taken apart: its one field moved out.
+(defn join [(t Thread)] (-> i64) (Task::join (.task t)))
+
+(defn detach [(t Thread)] (-> void) (Task::detach (.task t)))
+
+;;; Postponed by returning it: the caller has the same obligation (`return t^`).
+(defn launch [(n i64)] (-> Thread) (start n))
+
+;;; Postponed by moving it into a list (`threads.append(t^)`): a list of
+;;; threads is linear too, and is ended by joining each.
+(defn fan-out [(n i64)] (-> i64)
+  (let [(mut threads) (Vec::new [Thread])
+        (mut total) 0]
+    (for i (range 1 (+ n 1))
+      (Vec::push! (mut threads) (start i)))
+    (let [(mut join-all) (lambda (Ends Thread) [(mut total)] [t] (set! total (+ total (join t))))]
+      (end-each threads (mut join-all)))
+    total))
+
+;; ---- Promise and Future (Ovadia) ---------------------------------------------
+;;
+;;   @explicit_destroy("Use set_value")  struct Promise[T]: fn set_value(owned self, value: T)
+;;   @explicit_destroy("Use get()")      struct Future[T]:  fn get(owned self) -> T
+;;
+;; A promise must be kept: the thread that holds it cannot finish without
+;; giving a value, so the future's `get` always has one to take.
+
+(defstruct Promise :safe/ends "keep it with `set-value`" [T] [(out (Channel T))])
+(impl [T] Linear (Promise T))
+(defstruct Future :safe/ends "take its value with `get`" [T] [(in (Channel T))])
+(impl [T] Linear (Future T))
+(defstruct Pledge [T] [(promise (Promise T)) (future (Future T))])
+
+(defn pledge [(T Droppable)] [] (-> (Pledge T))
+  (let [c (Channel::new [T])]
+    (Pledge :promise (Promise :out (Channel::clone c)) :future (Future :in c))))
+
+(defn set-value [(T Droppable)] [(p (Promise T)) (value T)] (-> void)
+  (let [out (.out p)]
+    (Channel::send! out value)
+    0))
+
+(defn get [(T Droppable)] [(f (Future T))] (-> T)
+  (let [in (.in f)]
+    (match (Channel::recv in)
+      (Some [v] v)
+      (None [] (panic "a promise was broken")))))
+
+;;; Keep P with what N computes, on another thread.
+(defn compute [(p (Promise i64)) (n i64)] (-> i64)
+  (set-value p (work n))
+  0)
+
+(defn promised [(n i64)] (-> i64)
+  (let [both (pledge [i64])
+        p (.promise both)
+        f (.future both)
+        helper (spawn (compute p n))]
+    (Task::join helper)
+    (get f)))
+
+;; ---- A container of something linear (Ovadia's Future[ImportantLinearThing]) -
+;;
+;; What holds a linear value is linear itself: the value is taken out before
+;; the container ends, never dropped with it.
+
+(defstruct Ready [T] [(value T)])
+
+(defn ready [T] [(value T)] (-> (Ready T)) (Ready :value value))
+
+;;; The value, and the container ended: taken apart.
+(defn take [T] [(r (Ready T))] (-> T) (.value r))
+
+(defn settle [] (-> i64)
+  (let [r (ready (begin 2))
+        (mut t) (take r)]
+    (stage! (mut t) 40)
+    (match (commit t) (Ok [n] n) (Err [_] -1))))
+
+;; ---- Generic code (Mojo's manual) ---------------------------------------------
+;;
+;;   fn pass_through[T: Movable](var value: T) -> T: return value^
+;;   fn consuming_function[T: Movable, Cleanup: def(var T)](var value: T, consume: Cleanup)
+;;   fn deinitable_function[T: Deinitable](var value: T): ...   # dropped implicitly
+;;
+;; Every type parameter may stand for a linear type. A generic that drops a T
+;; says `(T Droppable)`, Mojo's `Deinitable`, and is never given a linear one.
+
+(defn pass-through [T] [(value T)] (-> T) value)
+
+(deffn Cleanup [T] [T] void)
+
+;;; Hand VALUE to the destructor CONSUME, as Mojo's lambda `t^.destroy()`.
+(defn consuming [T (F (Cleanup T))] [(value T) (consume (mut F))] (-> void)
+  (Cleanup::run (mut consume) value))
+
+(defn discard [(T Droppable)] [(value T)] (-> i64) 0)
+
+(defn generics [] (-> i64)
+  (let [t (pass-through (begin 3))
+        (mut undo) (lambda-own (Cleanup Transaction) [] [t] (println "rolled back {}" (rollback t)))]
+    (consuming t (mut undo))
+    (discard (Str::from "dropped, as any String is"))))
+
+;; ---- Tally: a destructor that moves a field out (Mojo's manual) ---------------
+;;
+;;   struct Tally(Movable, not Deinitable else "call 'destroy()' to free the counters"):
+;;     var counts: Allocation[Int64]
+;;     fn destroy(deinit self): print(...); dealloc(self.counts^)
+
+(defstruct Tally :safe/ends "call `finish` to take back the counters" [(counts (Vec i64))])
+(impl Linear Tally)
+
+(defn tally [(buckets i64)] (-> Tally)
+  (let [(mut counts) (Vec::new [i64])]
+    (for i (range 0 buckets) (Vec::push! (mut counts) 0))
+    (Tally :counts counts)))
+
+(defn record! [(t (mut Tally)) (bucket i64)] (-> void)
+  (let [c (Vec::at-mut (mut (.counts t)) bucket)]
+    (set! (mut c) (+ c 1))))
+
+;;; End T, giving back its counters: the field moved out, the rest ended.
+(defn finish [(t Tally)] (-> (Vec i64)) (.counts t))
+
+(defn tallied [] (-> i64)
+  (let [(mut t) (tally 3)]
+    (record! (mut t) 2)
+    (record! (mut t) 2)
+    (record! (mut t) 0)
+    (let [counts (finish t)]
+      (+ (get counts 0) (* 10 (get counts 2))))))
+
+;; ---- LiveEntityList: handles that keep two maps in step (Ovadia) ---------------
+;;
+;;   # Can only be created by LiveEntityList
+;;   @explicit_destroy("Use LiveEntityList's remove")
+;;   struct LiveEntityHandle: var index: Int
+;;   struct LiveEntityList:
+;;     fn add(owned e: Entity) -> (LiveEntityHandle,   # for location map
+;;                                 LiveEntityHandle):  # for faction map
+;;     fn remove(owned h1: LiveEntityHandle, owned h2: LiveEntityHandle) -> Entity
+;;
+;; Holding a handle means the entity is still in the list, and the only way to
+;; end a handle is to give both back to `remove`: an entity leaves the location
+;; map and the faction map together, or not at all. (Here every function is in
+;; one module; in a program of several, `EntityHandle` would be exported without
+;; its constructor, so that only the list makes one.)
+
+(defstruct Entity [(name Str) (x i64) (faction i64)])
+(defstruct EntityHandle :safe/ends "give it back, with its pair, to `remove`" [(index i64)])
+(impl Drop EntityHandle (drop [(self (mut EntityHandle))] (-> void) 0))
+(impl Linear EntityHandle)
+(defstruct HandlePair [(at EntityHandle) (in EntityHandle)])
+
+(defstruct Entities [(slots (Vec (Option Entity)))])
+
+(defn add [(list (mut Entities)) (e Entity)] (-> HandlePair)
+  (Vec::push! (mut (.slots list)) (Some e))
+  (let [i (- (Vec::len (.slots list)) 1)]
+    (HandlePair :at (EntityHandle :index i) :in (EntityHandle :index i))))
+
+(defn remove [(list (mut Entities)) (h1 EntityHandle) (h2 EntityHandle)] (-> Entity)
+  (let [i (.index h1) j (.index h2)]
+    (destroy h1)
+    (destroy h2)
+    (when (!= i j) (panic "two handles of different entities"))
+    (match (replace! (mut (Vec::at-mut (mut (.slots list)) i)) (None [Entity]))
+      (Some [e] e)
+      (None [] (panic "an entity removed twice")))))
+
+;; the location map and the faction map, each an entry per live entity
+(defstruct Placed [(x i64) (h EntityHandle)])
+(defstruct Member [(faction i64) (h EntityHandle)])
+(defstruct World [(list Entities) (places (Vec Placed)) (members (Vec Member))])
+
+(defn world [] (-> World)
+  (World :list (Entities :slots (Vec::new [(Option Entity)]))
+         :places (Vec::new [Placed])
+         :members (Vec::new [Member])))
+
+(defn spawn! [(w (mut World)) (name (slice u8)) (x i64) (faction i64)] (-> void)
+  (let [pair (add (mut (.list w)) (Entity :name (Str::from name) :x x :faction faction))
+        at (.at pair)
+        in (.in pair)]
+    (Vec::push! (mut (.places w)) (Placed :x x :h at))
+    (Vec::push! (mut (.members w)) (Member :faction faction :h in))))
+
+(defn place-of [(places (ref (Vec Placed))) (index i64)] (-> i64)
+  (let [(mut k) -1]
+    (for i (range 0 (Vec::len places))
+      (when (= (.index (.h (Vec::at places i))) index) (set! k i)))
+    k))
+
+(defn member-of [(members (ref (Vec Member))) (index i64)] (-> i64)
+  (let [(mut k) -1]
+    (for i (range 0 (Vec::len members))
+      (when (= (.index (.h (Vec::at members i))) index) (set! k i)))
+    k))
+
+;;; Take the entity at INDEX out of the world: its handle out of each map,
+;;; both handles back to the list.
+(defn despawn! [(w (mut World)) (index i64)] (-> Entity)
+  (let [p (Vec::remove! (mut (.places w)) (place-of (.places w) index))
+        m (Vec::remove! (mut (.members w)) (member-of (.members w) index))
+        h1 (.h p)
+        h2 (.h m)]
+    (remove (mut (.list w)) h1 h2)))
+
+;;; End the world: every entity despawned, so both maps are empty.
+(defn end-world [(w World)] (-> i64)
+  (let [(mut w) w
+        (mut gone) 0]
+    (while (> (Vec::len (.places w)) 0)
+      (let [last (- (Vec::len (.places w)) 1)
+            index (.index (.h (Vec::at (.places w) last)))
+            e (despawn! (mut w) index)]
+        (set! gone (+ gone 1))))
+    (let [places (.places w)
+          members (.members w)]
+      (Vec::end-empty places)
+      (Vec::end-empty members))
+    gone))
+
+(defn entities [] (-> i64)
+  (let [(mut w) (world)]
+    (spawn! (mut w) "fox" 3 1)
+    (spawn! (mut w) "rabbit" 5 2)
+    (spawn! (mut w) "owl" 8 1)
+    (let [e (despawn! (mut w) 1)]
+      (println "despawned {} at {}" (.name e) (.x e)))
+    (end-world w)))
+
+(defn main [] (-> i64)
+  (println "transfer: {} {}" (transfer 250) (transfer 5000))
+  (let [t (launch 7)]
+    (println "joined: {}" (join t)))
+  (detach (start 3))
+  (println "fan-out: {}" (fan-out 4))
+  (println "promised: {}" (promised 6))
+  (println "settled: {}" (settle))
+  (println "generics: {}" (generics))
+  (println "tallied: {}" (tallied))
+  (println "entities left at the end: {}" (entities))
+  0)

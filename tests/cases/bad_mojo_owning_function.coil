@@ -1,0 +1,5 @@
+;;; Mojo's manual: `owning_function[T: AnyType](var value: T): pass  # Error:
+;;; value abandoned here`. A generic that drops its T must say (T Droppable).
+(module case.bad-mojo-owning-function)
+(defn owning [T] [(value T)] (-> i64) 0)
+(defn main [] (-> i64) (owning 5))

@@ -1,0 +1,13 @@
+;;; Ovadia: "Error: Can't delete `t`: Must call join() or detach()". A thread
+;;; that goes out of scope unjoined and undetached.
+(module case.bad-mojo-thread-forgotten)
+(import "safe.core" :use [Linear])
+(import "safe.thread" :use [spawn Task])
+(defstruct Thread :safe/ends "call `join` or `detach`" [(task (Task i64))])
+(impl Linear Thread)
+(defn work [(n i64)] (-> i64) (* n n))
+(defn start [(n i64)] (-> Thread) (Thread :task (spawn (work n))))
+(defn join [(t Thread)] (-> i64) (Task::join (.task t)))
+(defn main [] (-> i64)
+  (let [t (start 3)]
+    0))

@@ -199,7 +199,7 @@ operations are allowed.
 | `safe.maybe` | `(Maybe T)` and `(MaybeMut T)`: a reference or nothing, for a lookup's result (Coil keeps references out of `Option`). `Maybe::found`, `Maybe::nothing`, `found?`, `get`; `(if-found [x m] then else)`, `when-found`, `if-found-mut`. It is a view: it keeps what it was found in lent |
 | `safe.pool` | `(Pool T)`, a collection that owns its elements, and `(Handle T)`, plain data checked when it is used: `insert!`, `remove!`, `at`, `at-mut`, `live?`, `len`, `handles` |
 | `safe.global` | `defglobal`, `with-ref`, `with-mut`: a global lent for a scope, with exclusivity checked when the scope is entered |
-| `safe.vec` | `(Vec T)`, a growable list that owns its elements: `push!`, `pop!`, `at`, `at-mut`, `swap!`, `insert!`, `remove!`, `clear!`; `(len v)`, `(get v i)` (a copy, for plain data) and `(set! (mut v) i x)` as for Coil's own collections. `(Vec::slice v from to)` is a `(Slice T)`, part of the list lent shared: `len`, `at`, `part`. `(Vec::slice-mut (mut v) from to)` is a `(SliceMut T)`, part of it lent exclusively: `len`, `at`, `at-mut`, `get`, `part`, `part-mut`, and `split`, which gives `(Halves T)`: `left` and `right`, both lent exclusively at once. An index out of range stops the program. `(VecIn T A)` is a list in memory from the allocator A, with the same methods: `VecIn::new-in [T A] a`, `(VecIn::in-arena [T] arena)`. `(Vec T)` holds a `(VecIn T Heap)`. A list takes no memory until something is put in it |
+| `safe.vec` | `(Vec T)`, a growable list that owns its elements: `push!`, `pop!`, `at`, `at-mut`, `swap!`, `insert!`, `remove!`, `clear!`; `(len v)`, `(get v i)` (a copy, for plain data) and `(set! (mut v) i x)` as for Coil's own collections. A list may hold linear values: what drops none of its elements (`push!`, `pop!`, `at`, `remove!`, …) takes any T, and such a list is ended by `(end-each v (mut f))`, which gives each element to an `(Ends T)` closure, or by `(Vec::end-empty v)` once it is emptied by hand (a list still holding something stops the program). `(Vec::slice v from to)` is a `(Slice T)`, part of the list lent shared: `len`, `at`, `part`. `(Vec::slice-mut (mut v) from to)` is a `(SliceMut T)`, part of it lent exclusively: `len`, `at`, `at-mut`, `get`, `part`, `part-mut`, and `split`, which gives `(Halves T)`: `left` and `right`, both lent exclusively at once. An index out of range stops the program. `(VecIn T A)` is a list in memory from the allocator A, with the same methods: `VecIn::new-in [T A] a`, `(VecIn::in-arena [T] arena)`. `(Vec T)` holds a `(VecIn T Heap)`. A list takes no memory until something is put in it |
 | `safe.str` | `Str`, text that owns its bytes: `Str::from "…"`, `len`, `byte`, `push!`, `push-text!`, `push-int!`, `append!`, `eq?`, `copy`; `Str::slice` is a `(Slice u8)` of its bytes, with `from-slice` and `push-slice!` to copy one. It prints with `{}`. `(str-of "x={} y={}" x y)` is a new `Str` formatted as `println` formats, and `(str-push! (mut s) "…" args…)` adds to one |
 | `safe.map` | `(Map K V)`, a hash table that owns its keys and values; K needs `Hash` and `Eq`: `insert!`, `remove!`, `has?`, `at`, `at-mut`, `len`; `(each-entry [key value table] …)` walks it, as `first`/`next`/`key-at`/`value-at` do by hand |
 | `safe.par` | `(par (f a…) (g b…))`: two calls at once, on two threads |
@@ -364,6 +364,10 @@ of them. Named destructors, a `commit` and a `rollback` say, are functions that
 end in `destroy`. A linear type is an owner, so one made of plain data has a drop
 of its own (Coil would copy it otherwise), and only its own module may say it
 is linear. These are Mojo's explicitly destroyed types (`@explicit_destroy`).
+A type may say how one of it is ended, `(defstruct Thread :safe/ends "call
+`join` or `detach`" […])`, and the checker says so where one is dropped, as
+Mojo's `not Deinitable else "…"` does; for what holds one, it names the value
+held.
 
 Generics follow Mojo too: every type parameter may stand for a linear type, and
 a generic whose body drops a T says `[(T Droppable)]`. That is Mojo's
@@ -374,6 +378,24 @@ what they hold, so `Vec`, `Box`, `Map`, `Pool`, `Arc` and `Channel` are
 `Droppable` in their element, and a generic over one of them says so too. An
 allocator parameter `(A Alloc)` is droppable without saying it: only
 `safe.alloc` implements `Alloc`, and none of its allocators is linear.
+
+`examples/linear.coil` is Mojo's examples, written in safe Coil: from Mojo's
+manual a transaction committed or rolled back, generic code that passes a
+linear value through or hands it to a destructor closure, and a tally whose
+destructor moves its counters out; from Evan Ovadia's talk on linear types in
+Vale and Mojo, a thread that must be joined or detached (and a list of them,
+ended by joining each), a promise that must be kept and the future it fills, a
+container whose linear value is taken out before it ends, and a list of
+entities whose two handles keep a location map and a faction map in step:
+`remove` takes both, so an entity leaves both maps or neither. The programs
+Mojo refuses are `tests/cases/bad_mojo_*.coil`, refused here with Mojo's
+messages:
+
+```
+safe: a linear `Thread` is dropped here: call `join` or `detach`
+safe: a linear `(Vec Thread)` is dropped here; it holds a `Thread`: call `join` or `detach`
+safe: a linear `(Promise i64)` is dropped here: keep it with `set-value`
+```
 
 Where a value is dropped is the compiler's answer: the checker asks
 `meta/drops-in`, which reports every drop ownership elaboration inserts, and a
@@ -543,7 +565,7 @@ which Coil never does (it lends again). All 49
 weakenings of the checker are caught, by a hand-written case or the
 differential run.
 
-`tests/run.py` has 210 hand-written cases. The programs in `examples/` run clean
+`tests/run.py` has 217 hand-written cases. The programs in `examples/` run clean
 under `--sanitize=address`, and the threaded ones under `--sanitize=thread`.
 
 ### Where Coil and the model differ

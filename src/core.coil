@@ -22,6 +22,11 @@
 ;;; such a parameter nothing that holds a linear value inside it.
 (defannotation :safe/destroys (slice u8))
 
+;;; `(defstruct Thread :safe/ends "call `join` or `detach`" [...])`: how a value of
+;;; a linear type is ended, said where the checker refuses one dropped, as Mojo's
+;;; `not Deinitable else "call 'commit()' or 'rollback()'"`.
+(defannotation :safe/ends (slice u8))
+
 ;;; `(unsafe FORM…)`: the forms may follow raw memory. Every other rule still
 ;;; applies inside. The checker recognizes the `do` this expands to by the macro
 ;;; that produced it.

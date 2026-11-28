@@ -1,0 +1,16 @@
+;;; Ovadia's `threads.append(t^)`: a list of threads is linear too, and is not
+;;; dropped with the threads still in it.
+(module case.bad-mojo-threads-dropped)
+(import "safe.core" :use [Linear])
+(import "safe.thread" :use [spawn Task])
+(defstruct Thread :safe/ends "call `join` or `detach`" [(task (Task i64))])
+(impl Linear Thread)
+(defn work [(n i64)] (-> i64) (* n n))
+(defn start [(n i64)] (-> Thread) (Thread :task (spawn (work n))))
+(defn join [(t Thread)] (-> i64) (Task::join (.task t)))
+(import "safe.vec" :use [Vec])
+(defn main [] (-> i64)
+  (let [(mut threads) (Vec::new [Thread])]
+    (Vec::push! (mut threads) (start 1))
+    (Vec::push! (mut threads) (start 2))
+    0))

@@ -1,0 +1,16 @@
+;;; Ovadia: "Error: Can't delete `f`: Use get()". A future never taken.
+(module case.bad-mojo-future-dropped)
+(import "safe.core" :use [Linear Droppable])
+(import "safe.sync" :use [Channel])
+(defstruct Promise :safe/ends "keep it with `set-value`" [T] [(out (Channel T))])
+(impl [T] Linear (Promise T))
+(defstruct Future :safe/ends "take its value with `get`" [T] [(in (Channel T))])
+(impl [T] Linear (Future T))
+(defn set-value [(T Droppable)] [(p (Promise T)) (value T)] (-> void)
+  (let [out (.out p)] (Channel::send! out value) 0))
+(defn get [(T Droppable)] [(f (Future T))] (-> T)
+  (let [in (.in f)] (match (Channel::recv in) (Some [v] v) (None [] (panic "a promise was broken")))))
+(defn main [] (-> i64)
+  (let [c (Channel::new [i64])
+        f (Future :in c)]
+    0))

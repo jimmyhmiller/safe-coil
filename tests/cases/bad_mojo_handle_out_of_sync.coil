@@ -1,0 +1,13 @@
+;;; Ovadia's LiveEntityList: an entity taken out of the location map alone. Its
+;;; handle cannot be dropped, so the faction map cannot be left holding the other.
+(module case.bad-mojo-handle-out-of-sync)
+(import "safe.core" :use [Linear destroy])
+(import "safe.vec" :use [Vec])
+(defstruct EntityHandle :safe/ends "give it back, with its pair, to `remove`" [(index i64)])
+(impl Drop EntityHandle (drop [(self (mut EntityHandle))] (-> void) 0))
+(impl Linear EntityHandle)
+(defstruct Placed [(x i64) (h EntityHandle)])
+(defn forget-place [(places (mut (Vec Placed))) (k i64)] (-> i64)
+  (let [p (Vec::remove! (mut places) k)]
+    (.x p)))
+(defn main [] (-> i64) 0)
