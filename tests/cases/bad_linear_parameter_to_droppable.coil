@@ -1,0 +1,10 @@
+;;; A linear parameter given to a generic that may drop its T: the parameter
+;;; travels by address, and is still the linear value the callee would drop.
+(module case.bad-linear-parameter-to-droppable)
+(import "safe.core" :use [Linear Droppable destroy])
+(defstruct Tx [(n i64)])
+(impl Drop Tx (drop [(self (mut Tx))] (-> void) 0))
+(impl Linear Tx)
+(defn toss [(T Droppable)] [(x T)] (-> i64) 0)
+(defn pass [(t Tx)] (-> i64) (toss t))
+(defn main [] (-> i64) (pass (Tx :n 1)))

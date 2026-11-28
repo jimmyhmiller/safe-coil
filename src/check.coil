@@ -2360,7 +2360,13 @@
 ;;; `Droppable` (DROPS): not in the type of the argument ARG for a parameter
 ;;; declared PARAM, nor among explicit type arguments.
 (defn linear-for-droppable? [(g Generics) (param Code) (t Code) (drops Code)] (-> bool)
-  (cond (and (primitive/code-sym? param) (name-in? param drops)) (linear? g t `())
+  (cond ; an owner given by value travels by address: its type is seen as
+        ; `(mut T)` where the parameter says T
+        (and (primitive/code-list? t) (= (len t) 2) (or (ref-type? t) (head-is? t `ptr))
+             (not (and (primitive/code-list? param) (= (len param) 2)
+                       (or (ref-type? param) (head-is? param `ptr) (head-is? param `slice)))))
+          (linear-for-droppable? g param (get t 1) drops)
+        (and (primitive/code-sym? param) (name-in? param drops)) (linear? g t `())
         ; a reference or pointer parameter, given the value or a pointer to it
         (and (primitive/code-list? param) (= (len param) 2)
              (or (ref-type? param) (head-is? param `ptr) (head-is? param `slice)))
