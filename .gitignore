@@ -4,3 +4,4 @@ compiled/
 /.coil
 .DS_Store
 .claude/settings.local.json
+/bench/h2h/rust/target

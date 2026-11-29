@@ -1,0 +1,52 @@
+;;; fannkuch-redux (the Computer Language Benchmarks Game): every permutation
+;;; of N, flipped until its first element is 0. Indexed reads and writes.
+(module h2h.fannkuch)
+(import "safe.vec" :use [Vec])
+
+(defn filled [(n i64)] (-> (Vec i64))
+  (let [(mut v) (Vec::new [i64])]
+    (for i (range 0 n) (Vec::push! (mut v) i))
+    v))
+
+(defn main [] (-> i64)
+  (let [n 10
+        (mut perm) (filled n)
+        (mut perm1) (filled n)
+        (mut count) (filled n)
+        (mut max-flips) 0
+        (mut checksum) 0
+        (mut perm-count) 0
+        (mut r) n
+        (mut done) false]
+    (while (not done)
+      (while (!= r 1)
+        (set! (mut count) (- r 1) r)
+        (set! r (- r 1)))
+      (for i (range 0 n) (set! (mut perm) i (get perm1 i)))
+      (let [(mut flips) 0
+            (mut k) (get perm 0)]
+        (while (!= k 0)
+          (let [(mut lo) 0 (mut hi) k]
+            (while (< lo hi)
+              (Vec::swap! (mut perm) lo hi)
+              (set! lo (+ lo 1))
+              (set! hi (- hi 1))))
+          (set! flips (+ flips 1))
+          (set! k (get perm 0)))
+        (when (> flips max-flips) (set! max-flips flips))
+        (set! checksum (if (= (% perm-count 2) 0) (+ checksum flips) (- checksum flips))))
+      (let [(mut next) false]
+        (while (and (not next) (not done))
+          (if (= r n)
+              (set! done true)
+              (let [first (get perm1 0)]
+                (for i (range 0 r) (set! (mut perm1) i (get perm1 (+ i 1))))
+                (set! (mut perm1) r first)
+                (set! (mut count) r (- (get count r) 1))
+                (if (> (get count r) 0)
+                    (set! next true)
+                    (set! r (+ r 1)))))))
+      (set! perm-count (+ perm-count 1)))
+    (println "{}" checksum)
+    (println "Pfannkuchen({}) = {}" n max-flips)
+    0))

@@ -1,0 +1,14 @@
+;;; A reference bound inside a loop's body is made anew each time round: its loan
+;;; ends at its last use there, so the body may then lend the place exclusively.
+(module case.ok-loop-local-loan)
+(import "safe.vec" :use [Vec])
+(defstruct P [(x i64) (v i64)])
+(defn main [] (-> i64)
+  (let [(mut ps) (Vec::new [P])]
+    (Vec::push! (mut ps) (P :x 1 :v 0))
+    (for j (range 0 3)
+      (let [b (Vec::at ps 0)
+            dx (.x b)]
+        (let [a (Vec::at-mut (mut ps) 0)]
+          (set! (.v a) (+ (.v a) dx)))))
+    (.v (Vec::at ps 0))))

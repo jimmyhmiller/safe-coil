@@ -463,6 +463,63 @@ nothing in it is dropped and giving it back is a reset. On the heap, a `Box`'s
 drop moves its value out of the cell before dropping it (Coil has no drop in
 place), which is what the heap list pays over the plain one.
 
+### Head to head with Rust
+
+`bench/h2h/` holds five programs, each written twice, in safe Coil
+(`coil/`) and in safe Rust (`rust/src/bin/`), doing the same work the same way.
+Four are from the Computer Language Benchmarks Game; the fifth counts words in a
+hash table. `python3 bench/h2h/run.py [RUNS]` builds and times them, and holds
+both sides to the same rules:
+
+- **Neither side gives up its guarantees.** The Coil program builds with
+  `--use safe.check` and has no `unsafe` in it; the Rust program says
+  `#![forbid(unsafe_code)]`. The script refuses to run otherwise. On each side
+  the only `unsafe` is in the library (`safe.*` here, `std` there).
+- **The same checks at run time.** Both bounds-check every index. Integer
+  arithmetic wraps on both (Rust's release default). Neither allows fast-math
+  or fused multiply-add, so the float programs compute the same values. Both
+  probe a frame larger than a page, so a deep or large frame hits the guard
+  page. A panic aborts on both.
+- **The same build.** `coil build --release` compiles the whole program as one
+  unit. Rust gets `opt-level = 3`, `lto = "fat"` and `codegen-units = 1` to
+  match, and `panic = "abort"`.
+- **The same answer.** Each pair must print the same bytes, or no time counts.
+  The float programs print their result scaled to an integer, so equal means
+  equal.
+- **The same machine at the same time.** Each Coil run is followed by its Rust
+  twin's. The time is the median CPU time (user + system, from `wait4`) the
+  program itself used. The median wall time is printed beside it.
+
+On an Apple M-series machine, 15 runs each (coil 0cababf5 with LLVM 23.1;
+rustc 1.96.0 with LLVM 22.1.2). Ratios of two runs:
+
+| Program | What it exercises | safe Coil | safe Rust | Coil/Rust |
+|---|---|---|---|---|
+| `binary_trees` | allocation and drop through `Box` | 1194 ms | 961 ms | 1.20–1.24 |
+| `fannkuch` | indexed reads and writes in a `Vec` | 213 ms | 161 ms | 1.28–1.32 |
+| `nbody` | floats in a `Vec` of structs changed in place | 256 ms | 256 ms | 1.00 |
+| `spectral_norm` | float `Vec`s in nested loops | 170 ms | 188 ms | 0.90–0.96 |
+| `word_count` | strings, FNV-1a hashing and a `Map` that owns its keys | 493 ms | 357 ms | 1.38–1.46 |
+
+The machine was shared with other work while these ran, so the absolute times
+move by 10 to 20 percent from run to run. The ratios, from runs taken in turn,
+moved by about 0.05. Why `binary_trees`, `fannkuch` and `word_count` are slower
+has not been looked into yet.
+
+What "the same guarantees" does not cover:
+
+- **How the guarantee is established.** Rust's borrow checker is a type system
+  with a long record and a soundness proof of its core (RustBelt). `safe.check`
+  is checked against the model in `model/` by randomized differential testing
+  and mutation testing (see Testing), which finds counterexamples but proves
+  nothing.
+- **The trusted base.** Rust trusts `std`'s `unsafe` code. Safe Coil trusts the
+  `unsafe` in `safe.*`, and also the Coil library functions the checker lets a
+  safe program call because they take no raw memory, and the expansions of
+  `println` and `panic`.
+- **The compilers.** The two sides are optimized by different LLVM versions.
+  `Map` is not Rust's `HashMap`: both hash with FNV-1a, but the tables differ.
+
 ## Programs
 
 `examples/` holds programs written in safe Coil, none with `unsafe` in it. Each runs
@@ -574,7 +631,7 @@ called once; of those the compiler takes, the two agree on every one. All 50
 weakenings of the checker are caught, by a hand-written case or the
 differential run.
 
-`tests/run.py` has 221 hand-written cases. The programs in `examples/` run clean
+`tests/run.py` has 223 hand-written cases. The programs in `examples/` run clean
 under `--sanitize=address`, and the threaded ones under `--sanitize=thread`.
 
 ### Where Coil and the model differ

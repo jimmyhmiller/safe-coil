@@ -1,0 +1,89 @@
+;;; n-body (the Computer Language Benchmarks Game): the Jovian planets moved by
+;;; their gravity. Floating point through a list of structs changed in place.
+;;; Energies print as integers, scaled by 10^9, to compare exactly.
+(module h2h.nbody)
+(import "coil.math" :as math)
+(import "safe.vec" :use [Vec])
+
+(defstruct Body [(x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64) (mass f64)])
+
+;; 4 pi^2, and days in a year
+(def SOLAR-MASS 39.47841760435743)
+(def DAYS 365.24)
+
+(defn body [(x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64) (m f64)] (-> Body)
+  (Body :x x :y y :z z :vx (* vx DAYS) :vy (* vy DAYS) :vz (* vz DAYS) :mass (* m SOLAR-MASS)))
+
+(defn system [] (-> (Vec Body))
+  (let [(mut v) (Vec::new [Body])]
+    (Vec::push! (mut v) (Body :x 0.0 :y 0.0 :z 0.0 :vx 0.0 :vy 0.0 :vz 0.0 :mass SOLAR-MASS))
+    (Vec::push! (mut v) (body 4.84143144246472090e+00 -1.16032004402742839e+00 -1.03622044471123109e-01
+                              1.66007664274403694e-03 7.69901118419740425e-03 -6.90460016972063023e-05
+                              9.54791938424326609e-04))
+    (Vec::push! (mut v) (body 8.34336671824457987e+00 4.12479856412430479e+00 -4.03523417114321381e-01
+                              -2.76742510726862411e-03 4.99852801234917238e-03 2.30417297573763929e-05
+                              2.85885980666130812e-04))
+    (Vec::push! (mut v) (body 1.28943695621391310e+01 -1.51111514016986312e+01 -2.23307578892655734e-01
+                              2.96460137564761618e-03 2.37847173959480950e-03 -2.96589568540237556e-05
+                              4.36624404335156298e-05))
+    (Vec::push! (mut v) (body 1.53796971148509165e+01 -2.59193146099879641e+01 1.79258772950371181e-01
+                              2.68067772490389322e-03 1.62824170038242295e-03 -9.51592254519715870e-05
+                              5.15138902046611451e-05))
+    v))
+
+;;; The sun given the momentum that leaves the system at rest.
+(defn offset! [(v (mut (Vec Body)))] (-> void)
+  (let [(mut px) 0.0 (mut py) 0.0 (mut pz) 0.0]
+    (for i (range 0 (Vec::len v))
+      (let [b (Vec::at v i)]
+        (set! px (+ px (* (.vx b) (.mass b))))
+        (set! py (+ py (* (.vy b) (.mass b))))
+        (set! pz (+ pz (* (.vz b) (.mass b))))))
+    (let [sun (Vec::at-mut (mut v) 0)]
+      (set! (.vx sun) (/ (- 0.0 px) SOLAR-MASS))
+      (set! (.vy sun) (/ (- 0.0 py) SOLAR-MASS))
+      (set! (.vz sun) (/ (- 0.0 pz) SOLAR-MASS)))))
+
+(defn energy [(v (ref (Vec Body)))] (-> f64)
+  (let [(mut e) 0.0 n (Vec::len v)]
+    (for i (range 0 n)
+      (let [b (Vec::at v i)]
+        (set! e (+ e (* (* 0.5 (.mass b)) (+ (* (.vx b) (.vx b)) (+ (* (.vy b) (.vy b)) (* (.vz b) (.vz b)))))))
+        (for j (range (+ i 1) n)
+          (let [c (Vec::at v j)
+                dx (- (.x b) (.x c)) dy (- (.y b) (.y c)) dz (- (.z b) (.z c))]
+            (set! e (- e (/ (* (.mass b) (.mass c)) (math/sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))))))))))
+    e))
+
+(defn advance! [(v (mut (Vec Body))) (dt f64)] (-> void)
+  (let [n (Vec::len v)]
+    (for i (range 0 n)
+      (for j (range (+ i 1) n)
+        (let [bi (Vec::at v i) bj (Vec::at v j)
+              dx (- (.x bi) (.x bj)) dy (- (.y bi) (.y bj)) dz (- (.z bi) (.z bj))
+              d2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+              mag (/ dt (* d2 (math/sqrt d2)))
+              mi (.mass bi) mj (.mass bj)]
+          (let [a (Vec::at-mut (mut v) i)]
+            (set! (.vx a) (- (.vx a) (* dx (* mj mag))))
+            (set! (.vy a) (- (.vy a) (* dy (* mj mag))))
+            (set! (.vz a) (- (.vz a) (* dz (* mj mag)))))
+          (let [b (Vec::at-mut (mut v) j)]
+            (set! (.vx b) (+ (.vx b) (* dx (* mi mag))))
+            (set! (.vy b) (+ (.vy b) (* dy (* mi mag))))
+            (set! (.vz b) (+ (.vz b) (* dz (* mi mag))))))))
+    (for i (range 0 n)
+      (let [b (Vec::at-mut (mut v) i)]
+        (set! (.x b) (+ (.x b) (* dt (.vx b))))
+        (set! (.y b) (+ (.y b) (* dt (.vy b))))
+        (set! (.z b) (+ (.z b) (* dt (.vz b))))))))
+
+(defn scaled [(e f64)] (-> i64) (cast i64 (math/round (* e 1000000000.0))))
+
+(defn main [] (-> i64)
+  (let [(mut v) (system)]
+    (offset! (mut v))
+    (println "{}" (scaled (energy v)))
+    (for i (range 0 5000000) (advance! (mut v) 0.01))
+    (println "{}" (scaled (energy v)))
+    0))

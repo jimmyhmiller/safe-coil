@@ -1,0 +1,18 @@
+[package]
+name = "h2h"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Matched to `coil build --release`: optimized, the whole program as one unit
+# (Coil compiles every module of a program together), a panic that aborts
+# (Coil's does), and Rust's defaults otherwise: integer overflow wraps in
+# release and every index is bounds-checked.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[workspace]

@@ -1,0 +1,47 @@
+;;; spectral-norm (the Computer Language Benchmarks Game): the spectral norm of
+;;; an infinite matrix, by the power method. Float arrays in nested loops.
+;;; The norm prints as an integer, scaled by 10^9, to compare exactly.
+(module h2h.spectral-norm)
+(import "coil.math" :as math)
+(import "safe.vec" :use [Vec])
+
+(defn a [(i i64) (j i64)] (-> f64)
+  (/ 1.0 (cast f64 (+ (/ (* (+ i j) (+ (+ i j) 1)) 2) (+ i 1)))))
+
+(defn times! [(out (mut (Vec f64))) (v (ref (Vec f64)))] (-> void)
+  (let [n (Vec::len v)]
+    (for i (range 0 n)
+      (let [(mut s) 0.0]
+        (for j (range 0 n) (set! s (+ s (* (a i j) (get v j)))))
+        (set! (mut out) i s)))))
+
+(defn times-transposed! [(out (mut (Vec f64))) (v (ref (Vec f64)))] (-> void)
+  (let [n (Vec::len v)]
+    (for i (range 0 n)
+      (let [(mut s) 0.0]
+        (for j (range 0 n) (set! s (+ s (* (a j i) (get v j)))))
+        (set! (mut out) i s)))))
+
+(defn at-times! [(out (mut (Vec f64))) (v (ref (Vec f64))) (tmp (mut (Vec f64)))] (-> void)
+  (times! (mut tmp) v)
+  (times-transposed! (mut out) tmp))
+
+(defn filled [(n i64) (x f64)] (-> (Vec f64))
+  (let [(mut v) (Vec::new [f64])]
+    (for i (range 0 n) (Vec::push! (mut v) x))
+    v))
+
+(defn main [] (-> i64)
+  (let [n 2000
+        (mut u) (filled n 1.0)
+        (mut v) (filled n 0.0)
+        (mut tmp) (filled n 0.0)]
+    (for i (range 0 10)
+      (at-times! (mut v) u (mut tmp))
+      (at-times! (mut u) v (mut tmp)))
+    (let [(mut vbv) 0.0 (mut vv) 0.0]
+      (for i (range 0 n)
+        (set! vbv (+ vbv (* (get u i) (get v i))))
+        (set! vv (+ vv (* (get v i) (get v i)))))
+      (println "{}" (cast i64 (math/round (* (math/sqrt (/ vbv vv)) 1000000000.0)))))
+    0))

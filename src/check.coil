@@ -535,6 +535,15 @@
          (or (= text "loop")
              (and (> (len text) 0) (= (get text (- (len text) 1)) #\!))))))
 
+;;; Is the occurrence BINDER written somewhere in FORM?
+(defn holds-occurrence? [(form Code) (binder Code)] (-> bool)
+  (cond (same-occurrence? form binder) true
+        (or (primitive/code-list? form) (primitive/code-vector? form))
+          (block :found
+            (for part (iter form) (when (holds-occurrence? part binder) (return-from :found true)))
+            false)
+        :else false))
+
 (defn named-later? [(cx (ref Cx)) (binder Code) (bid i64)] (-> bool)
   (block :found
     (for [k 0 (- (len (.path cx)) 1)]
@@ -542,7 +551,9 @@
             child (get (.path cx) (+ k 1))
             (mut seen) false]
         (when (if (runs-again? parent)
-                  (names? parent binder bid)
+                  ;; what runs again names the binding again only when it was
+                  ;; made before: one made inside it is made anew each time
+                  (and (not (holds-occurrence? parent binder)) (names? parent binder bid))
                   (or (names-after? parent child binder bid (mut seen))
                       ; CHILD is not written in PARENT as it stands: all of it counts
                       (and (not seen) (names? parent binder bid))))

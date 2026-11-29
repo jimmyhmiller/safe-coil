@@ -165,6 +165,9 @@ WEAKENINGS = [
     ("linear-held-unseen", "what holds a linear value is not linear itself",
      "(when (linear? g (primitive/code-field-type t i) more)\n                      (return-from :found true))))\n                (primitive/SumShape []\n                  (for [v 0 (primitive/code-variant-count t)]\n                    (for [i 0 (primitive/code-variant-fields t v)]\n                      (when (linear? g (primitive/code-variant-field-type t v i) more)",
      "(when false\n                      (return-from :found true))))\n                (primitive/SumShape []\n                  (for [v 0 (primitive/code-variant-count t)]\n                    (for [i 0 (primitive/code-variant-fields t v)]\n                      (when false"),
+    ("loop-runs-once", "a loan made before a loop ends within its first turn",
+     "(and (not (holds-occurrence? parent binder)) (names? parent binder bid))",
+     "false"),
 ]
 
 n = sys.argv[1] if len(sys.argv) > 1 else "600"
