@@ -10,7 +10,8 @@ the same way. Both sides keep their safety guarantees:
     library's own `unsafe` is what Rust's standard library is).
   - Rust: every program says `#![forbid(unsafe_code)]`; release mode with Rust's
     defaults, so integer overflow wraps and every index is bounds-checked; one
-    codegen unit and fat LTO, because Coil compiles a whole program together;
+    codegen unit and fat LTO, matched on Coil's side by `--single-module`, which
+    optimizes the program as one LLVM module rather than eight partitions;
     `panic = "abort"`, as Coil's panics abort.
 
 The two outputs must be byte for byte the same before a time counts. Each
@@ -50,7 +51,7 @@ for name in names:
 os.makedirs(out_dir, exist_ok=True)
 for name in names:
     r = subprocess.run([coil, "build", os.path.join(coil_dir, name + ".coil"), "--release",
-                        "--use", "safe.check", "-o", os.path.join(out_dir, name)],
+                        "--single-module", "--use", "safe.check", "-o", os.path.join(out_dir, name)],
                        cwd=root, capture_output=True, text=True)
     if r.returncode != 0:
         fail(f"coil/{name}.coil does not build under safe.check:\n{r.stdout}{r.stderr}")

@@ -480,9 +480,13 @@ both sides to the same rules:
   or fused multiply-add, so the float programs compute the same values. Both
   probe a frame larger than a page, so a deep or large frame hits the guard
   page. A panic aborts on both.
-- **The same build.** `coil build --release` compiles the whole program as one
-  unit. Rust gets `opt-level = 3`, `lto = "fat"` and `codegen-units = 1` to
-  match, and `panic = "abort"`.
+- **The same build.** Rust gets `opt-level = 3`, `lto = "fat"` and
+  `codegen-units = 1`, so the whole program is optimized as one module, and
+  `panic = "abort"`. Coil gets `--release --single-module` to match. Coil's
+  release build splits a program into eight partitions by default, which is
+  Rust's `codegen-units = 8` without LTO: a call between partitions is inlined
+  only when the callee is small, and that alone made `fannkuch` 1.3 times
+  Rust's time.
 - **The same answer.** Each pair must print the same bytes, or no time counts.
   The float programs print their result scaled to an integer, so equal means
   equal.
@@ -490,21 +494,47 @@ both sides to the same rules:
   twin's. The time is the median CPU time (user + system, from `wait4`) the
   program itself used. The median wall time is printed beside it.
 
-On an Apple M-series machine, 15 runs each (coil 0cababf5 with LLVM 23.1;
-rustc 1.96.0 with LLVM 22.1.2). Ratios of two runs:
+On an Apple M-series machine (coil f2196ec9 with LLVM 23.1; rustc 1.96.0 with
+LLVM 22.1.2). Time is the median CPU time of 15 runs, from two runs of the
+script. Cycles and instructions are from `/usr/bin/time -l`, which counts only
+the program's own:
 
-| Program | What it exercises | safe Coil | safe Rust | Coil/Rust |
+| Program | What it exercises | Coil/Rust time | cycles | instructions |
 |---|---|---|---|---|
-| `binary_trees` | allocation and drop through `Box` | 1194 ms | 961 ms | 1.20–1.24 |
-| `fannkuch` | indexed reads and writes in a `Vec` | 213 ms | 161 ms | 1.28–1.32 |
-| `nbody` | floats in a `Vec` of structs changed in place | 256 ms | 256 ms | 1.00 |
-| `spectral_norm` | float `Vec`s in nested loops | 170 ms | 188 ms | 0.90–0.96 |
-| `word_count` | strings, FNV-1a hashing and a `Map` that owns its keys | 493 ms | 357 ms | 1.38–1.46 |
+| `binary_trees` | allocation and drop through `Box` | 1.09–1.10 | 1.09 | 1.06 |
+| `fannkuch` | indexed reads and writes in a `Vec` | 1.05–1.06 | 1.05 | 1.17 |
+| `nbody` | floats in a `Vec` of structs changed in place | 1.07–1.13 | 1.03 | 1.04 |
+| `spectral_norm` | float `Vec`s in nested loops | 0.90–0.97 | 0.97 | 1.40 |
+| `word_count` | strings, FNV-1a hashing and a `Map` that owns its keys | 0.87–0.96 | 0.97 | 0.82 |
 
-The machine was shared with other work while these ran, so the absolute times
-move by 10 to 20 percent from run to run. The ratios, from runs taken in turn,
-moved by about 0.05. Why `binary_trees`, `fannkuch` and `word_count` are slower
-has not been looked into yet.
+Other work shared the machine while these ran, so the times are noisy. The
+cycle counts are the steadier measure.
+
+Where Coil is slower, and why:
+
+- **`binary_trees`: Rust's enum is smaller.** Rust stores `Tree::Leaf` as a
+  null `Box`, so a `Tree` is 16 bytes. Coil's sum has a tag of its own and is
+  24, which the allocator rounds to 32, so every node takes twice the memory
+  (35 MB at peak against 19). Given an explicit tag (`#[repr(C)]`, 24 bytes),
+  the same Rust program takes 15% longer than it does now, and longer than
+  Coil.
+- **`fannkuch`: Rust knows the lengths.** The flip loop is the same
+  instruction for instruction. Rust's inliner pulls `filled` into `main`, so
+  it knows each `Vec` holds 10 elements and unrolls the copy and the rotation
+  around the flips. LLVM unrolls Coil's `filled` into ten pushes, which leaves
+  it too large to inline.
+- **`nbody`: within the noise.** Cycles differ by 3%.
+
+Measuring these turned up three costs in the libraries, now fixed:
+
+- Coil printed an integer by recursing once per digit, with a call through the
+  `Writer` for each. It now writes the digits from a stack buffer in one call
+  (Coil `f2196ec9`).
+- `Str` appended formatted text byte by byte, through a `Vec::push!` that was
+  not inlined. `push!` is now inlined, with its growth in a function of its
+  own, and `Str` reserves room for a whole write first.
+- A bounds check tested `i < 0` and `i >= n` separately. It is now one
+  unsigned compare, as Rust's `usize` index is.
 
 What "the same guarantees" does not cover:
 

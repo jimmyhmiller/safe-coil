@@ -18,9 +18,10 @@
 (defn main [] (-> i64)
   (let [n 18
         least 4
-        most (if (> (+ least 2) n) (+ least 2) n)
-        stretch (make (+ most 1))]
-    (println "stretch tree of depth {} check: {}" (+ most 1) (check stretch))
+        most (if (> (+ least 2) n) (+ least 2) n)]
+    ; the stretch tree is dropped before the long-lived one is made
+    (let [stretch (make (+ most 1))]
+      (println "stretch tree of depth {} check: {}" (+ most 1) (check stretch)))
     (let [long (make most)
           (mut d) least]
       (while (<= d most)

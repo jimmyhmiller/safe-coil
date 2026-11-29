@@ -3,7 +3,7 @@
 (export Map each-entry)
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
-(import "safe.core" :use [unsafe lend lend-mut stop Droppable])
+(import "safe.core" :use [unsafe outside? lend lend-mut stop Droppable])
 (import "safe.end" :use [Ending])
 
 ;;; One place in the table. `state` is 0 when it never held a pair, 1 while it
@@ -78,7 +78,7 @@
 ;;; The pair at place I of M, which a cursor named. Any other place stops the program.
 (defn pair-at [K V] [(m (ref (Map K V))) (i i64)] (-> (ptr (Entry K V)))
   (unsafe
-    (when (or (< i 0) (>= i (len (.entries m))))
+    (when (outside? i (len (.entries m)))
       (stop "a cursor was used with a Map it does not belong to"))
     (let [entry (primitive/index (data (.entries m)) i)]
       (when (!= (load (field entry state)) 1)

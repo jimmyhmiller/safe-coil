@@ -37,11 +37,13 @@
 
   ;;; Add a copy of TEXT at the end.
   (push-text! [(s (mut Str)) (text (slice u8))] (-> void)
+    (Vec::reserve! (mut (.bytes s)) (unsafe (len text)))
     (for i (range 0 (unsafe (len text)))
       (Str::push! (mut s) (unsafe (get text i)))))
 
   ;;; Add a copy of MORE at the end.
   (append! [(s (mut Str)) (more (ref Str))] (-> void)
+    (Vec::reserve! (mut (.bytes s)) (Str::len more))
     (for i (range 0 (Str::len more))
       (Str::push! (mut s) (Str::byte more i))))
 
@@ -58,6 +60,7 @@
 
   ;;; Add a copy of the bytes PART covers at the end.
   (push-slice! [(s (mut Str)) (part (ref (Slice u8)))] (-> void)
+    (Vec::reserve! (mut (.bytes s)) (Slice::len part))
     (for i (range 0 (Slice::len part))
       (Str::push! (mut s) (primitive/load (Slice::at part i)))))
 
@@ -123,6 +126,7 @@
   (unsafe
     (let [s (lend-mut [Str] (primitive/cast (ptr Str) ctx))
           bytes (primitive/cast (ptr u8) buf)]
+      (Vec::reserve! (mut (.bytes s)) n)
       (for i (range 0 n)
         (Str::push! (mut s) (load (primitive/index bytes i))))
       (Ok n))))

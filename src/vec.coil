@@ -3,7 +3,7 @@
 (export Vec VecIn Slice SliceMut Halves)
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
-(import "safe.core" :use [unsafe lend lend-mut View Each EachMut SharedView CrossThread stop-index stop-range Droppable])
+(import "safe.core" :use [unsafe outside? lend lend-mut View Each EachMut SharedView CrossThread stop-index stop-range Droppable])
 (import "safe.alloc" :use [Alloc InArena Heap Arena ArenaRef room-in release-in])
 (import "safe.end" :use [Ending])
 
@@ -59,7 +59,7 @@
 ;;; program.
 (defn within :inline (Always) [T] [(items (ptr T)) (count i64) (i i64)] (-> (ptr T))
   (unsafe
-    (when (or (< i 0) (>= i count))
+    (when (outside? i count)
       (stop-index i "a slice" count))
     (primitive/index items i)))
 
@@ -78,7 +78,7 @@
 ;;; Where element I of V is. An index out of range stops the program.
 (defn slot :inline (Always) [T A] [(v (ref (VecIn T A))) (i i64)] (-> (ptr T))
   (unsafe
-    (when (or (< i 0) (>= i (.count v)))
+    (when (outside? i (.count v))
       (stop-index i "a Vec" (.count v)))
     (primitive/index (data (.items v)) i)))
 
@@ -92,18 +92,36 @@
   (len :inline (Always) [(v (ref (VecIn T A)))] (-> i64)
     (.count v))
 
-  ;;; Add VALUE at the end.
-  (push! [(v (mut (VecIn T A))) (value T)] (-> void)
+  ;;; Add VALUE at the end. Inlined; growing is a call of its own, made only
+  ;;; when the list is full.
+  (push! :inline (Always) [(v (mut (VecIn T A))) (value T)] (-> void)
     (unsafe
       (when (= (.count v) (len (.items v)))
-        (let [bigger (room-in [T A] (field v alloc) (if (= (len (.items v)) 0) 4 (* 2 (len (.items v)))))]
-          (for i (range 0 (.count v))
-            (store! (primitive/index (data bigger) i)
-                    (take! [T] (primitive/index (data (.items v)) i))))
-          (release-in [T A] (field v alloc) (.items v))
-          (set! (.items v) bigger)))
+        (VecIn::grow! (mut v) (+ (.count v) 1)))
       (store! (primitive/index (data (.items v)) (.count v)) value)
       (set! (.count v) (+ (.count v) 1))
+      0))
+
+  ;;; Make room for MORE elements past those it holds, so that many pushes do
+  ;;; not grow it again.
+  (reserve! :inline (Always) [(v (mut (VecIn T A))) (more i64)] (-> void)
+    (unsafe
+      (when (> (+ (.count v) more) (len (.items v)))
+        (VecIn::grow! (mut v) (+ (.count v) more)))
+      0))
+
+  ;;; Move the elements into new room for at least NEED of them: twice what it
+  ;;; had, or NEED if that is more, and at least 4.
+  (grow! :inline (Never) [(v (mut (VecIn T A))) (need i64)] (-> void)
+    (unsafe
+      (let [doubled (* 2 (len (.items v)))
+            size (cond (> need doubled) need (< doubled 4) 4 :else doubled)
+            bigger (room-in [T A] (field v alloc) size)]
+        (for i (range 0 (.count v))
+          (store! (primitive/index (data bigger) i)
+                  (take! [T] (primitive/index (data (.items v)) i))))
+        (release-in [T A] (field v alloc) (.items v))
+        (set! (.items v) bigger))
       0))
 
   ;;; Take the last element off, or None when there is none.
@@ -194,6 +212,9 @@
 
   (pop! :inline (Always) [(v (mut (Vec T)))] (-> (Option T))
     (VecIn::pop! (mut (field v in))))
+
+  (reserve! :inline (Always) [(v (mut (Vec T))) (more i64)] (-> void)
+    (VecIn::reserve! (mut (field v in)) more))
 
   (swap! :inline (Always) [(v (mut (Vec T))) (i i64) (j i64)] (-> void)
     (VecIn::swap! (mut (field v in)) i j))
