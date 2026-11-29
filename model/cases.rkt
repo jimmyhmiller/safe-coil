@@ -427,6 +427,27 @@
      ,(prog '() '(seq (while 1 (let ([t (new (Tx) 1)]) (break))) 0)))
     (reject "a linear value is not held by an owning closure"
      ,(prog '() '(let ([t (new (Tx) 1)]) (let ([f (lamo ([c (Tx) t]) () int 0)]) 0))))
+    (accept "a closure called once ends the linear value it captured"
+     ,(prog '() '(let ([t (new (Tx) 1)])
+                   (let ([f (lam1 ([c (Tx) t]) () int (seq (destroy c) 7))]) (apply1 f)))))
+    (accept "a closure called once is given an argument and ends both"
+     ,(prog '() '(let ([t (new (Tx) 1)])
+                   (let ([f (lam1 ([c (Tx) t]) ((u (Tx))) int (seq (destroy c) (seq (destroy u) 3)))])
+                     (apply1 f (new (Tx) 2))))))
+    (accept "a closure called once that captured nothing linear may be dropped uncalled"
+     ,(prog '() '(let ([f (lam1 ([c (box int) (box 5)]) () int (* c))]) 0)))
+    (accept "a closure called once may move out what it captured and give it back"
+     ,(prog '() '(let ([f (lam1 ([c (box int) (box 5)]) () (box int) c)]) (unbox (apply1 f)))))
+    (reject "a closure called once that captured something linear is not dropped uncalled"
+     ,(prog '() '(let ([t (new (Tx) 1)]) (let ([f (lam1 ([c (Tx) t]) () int (seq (destroy c) 0))]) 0))))
+    (accept "a closure called once that captured only plain data is copied, so called again"
+     ,(prog '() '(let ([f (lam1 ([c int 5]) () int (+ c 1))]) (+ (apply1 f) (apply1 f)))))
+    (reject "a closure called once is not called twice"
+     ,(prog '() '(let ([f (lam1 ([c (box int) (box 5)]) () int (* c))]) (+ (apply1 f) (apply1 f)))))
+    (reject "a closure called once leaves nothing linear it captured behind"
+     ,(prog '() '(let ([t (new (Tx) 1)]) (let ([f (lam1 ([c (Tx) t]) () int 0)]) (apply1 f)))))
+    (reject "a closure called once captures no reference"
+     ,(prog '() '(let ([x 4]) (let ([f (lam1 ([r (ref int) (ref x)]) () int (* r))]) (apply1 f)))))
     (reject "a linear value is moved, never copied"
      ,(prog '() '(let ([t (new (Tx) 1)]) (let ([u t]) (seq (destroy t) (seq (destroy u) 0))))))
     (reject "a linear struct taken apart in part still holds the rest"

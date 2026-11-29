@@ -77,7 +77,8 @@
       (pick base-storables)))
 (define closure-types
   '((fnb shr () int) (fnb mut () int) (fnb shr () (ref int)) (fnb mut () (mut (box int)))
-    (fnb shr ((ref int)) int) (fno () int) (fno ((ref int)) int)))
+    (fnb shr ((ref int)) int) (fno () int) (fno ((ref int)) int)
+    (fn1 lin () int) (fn1 aff () int) (fn1 cp () int) (fn1 aff ((ref int)) int)))
 (define (gen-type)
   (case (random 14)
     [(0 1) `(ref ,(gen-storable))]
@@ -96,6 +97,7 @@
     [`(,(or 'box 'pool 'task) ,_) #f]
     [(list (or 'Tx 'Deal)) #f]
     [`(fno . ,_) #f]
+    [`(fn1 ,l . ,_) (eq? l 'cp)]
     [_ (andmap (λ (part) (plain? (cadr part))) (or (fields σ) (variants σ) '()))]))
 
 (define counter 0)
@@ -179,6 +181,8 @@
        (if (and (pair? here) (zero? (random 3))) (pick here) (gen-closure #f k τs τr))]
       [`(fno ,τs ,τr)
        (if (and (pair? here) (zero? (random 3))) (pick here) (gen-closure #t #f τs τr))]
+      [`(fn1 ,l ,τs ,τr)
+       (if (and (pair? here) (zero? (random 3))) (pick here) (gen-closure 'once l τs τr))]
       ;; a place lent to be filled: usually one that holds a value, which the
       ;; rules refuse; `gen-out` makes the ones that hold nothing
       [`(out ,σ) (let ([ts (of-type σ)]) (if (pair? ts) `(out ,(pick ts)) `(out ,(fresh 'nowhere))))]
@@ -198,9 +202,15 @@
     ;; usually each capture borrows from a variable no other capture does
     (define used-roots '())
     (define caps
-      (for/list ([i (random 3)])
+      (for/list ([i (if (and (eq? own? 'once) (memq k '(lin aff))) (add1 (random 2)) (random 3))])
         (define y (fresh 'c))
         (cond
+          [(eq? own? 'once)
+           (define t (cond [(and (eq? k 'lin) (zero? i)) '(Tx)]
+                           [(and (eq? k 'aff) (zero? i)) (pick '((box int) (Pair) (Opt (box int))))]
+                           [(eq? k 'cp) (pick '(int int (Pt)))]
+                           [else (pick '(int (box int) (Pair) (Tx)))]))
+           (list y t (if (equal? t '(Tx)) `(new (Tx) ,(random 3)) (gen-expr env sigs t 0)))]
           [(and own? (or (null? ts) (< (random 5) 4)))
            (define t (pick '((box int) (box int) int (box (box int)) (Pair) (Opt (box int)))))
            (list y t (gen-expr env sigs t 0))]
@@ -227,11 +237,16 @@
         (define main (gen-expr benv sigs τr (random 3)))
         (define mine (filter (λ (pt) (eq? (cdr pt) 'int)) (places benv)))
         (define moves (if (and own? (pair? caps2) (zero? (random 3)))
-                          (let ([c (pick caps2)]) (if (plain? (cadr c)) '() (list `(seq ,(car c) unit))))
+                          (let ([c (pick caps2)]) (if (or (plain? (cadr c)) (equal? (cadr c) '(Tx))) '() (list `(seq ,(car c) unit))))
                           '()))
-        (for/fold ([b main]) ([r (append moves (if (pair? mine) (list (car (pick mine))) '()))])
+        ;; a closure called once usually ends what linear thing it captured
+        (define ends (if (eq? own? 'once)
+                         (for/list ([c caps2] #:when (and (equal? (cadr c) '(Tx)) (< (random 5) 4)))
+                           `(destroy ,(car c)))
+                         '()))
+        (for/fold ([b main]) ([r (append ends moves (if (pair? mine) (list (car (pick mine))) '()))])
           `(seq ,r ,b))))
-    `(,(if own? 'lamo 'lam) ,(for/list ([c caps2]) (list (car c) (cadr c) (caddr c)))
+    `(,(cond [(eq? own? 'once) 'lam1] [own? 'lamo] [else 'lam]) ,(for/list ([c caps2]) (list (car c) (cadr c) (caddr c)))
                             ,(for/list ([p params]) (list (car p) (cdr p)))
                             ,τr ,body))
   ;; A place with nothing in it (a new variable, or a part just moved away),
@@ -260,7 +275,7 @@
 
   ;; `(apply f args…)` with arguments from what is in scope ENV: a reference
   ;; argument borrows a place there, or one bound around the call
-  (define (apply-with f τs env)
+  (define (apply-with f τs env #:once [once? #f])
     (define outer '())
     (define args
       (for/list ([t τs])
@@ -272,7 +287,7 @@
                        (set! outer (cons (list y (gen-expr env sigs σ 0)) outer))
                        `(,k ,y)])]
           [_ (gen-expr env sigs t 0)])))
-    (for/fold ([e `(apply ,f ,@args)]) ([o outer]) `(let ([,(car o) ,(cadr o)]) ,e)))
+    (for/fold ([e `(,(if once? 'apply1 'apply) ,f ,@args)]) ([o outer]) `(let ([,(car o) ,(cadr o)]) ,e)))
 
   (define (bind)
     (define y (fresh 'v))
@@ -661,14 +676,14 @@
     (define (reads-through y env)
       (define τy (cdr (assq y env)))
       (match τy
-        [`(,(or 'fnb 'fno) . ,_) (apply-through y τy env)]
+        [`(,(or 'fnb 'fno 'fn1) . ,_) (apply-through y τy env)]
         [_ (reads-through-place y env)]))
     ;; call a closure held, with arguments from what is in scope, and read
     ;; through what it gives back
     (define (apply-through y τy env)
-      (define τs (match τy [`(fnb ,_ ,τs ,_) τs] [`(fno ,τs ,_) τs]))
-      (define τr (match τy [`(fnb ,_ ,_ ,τr) τr] [`(fno ,_ ,τr) τr]))
-      (define call (apply-with y τs env))
+      (define τs (match τy [`(fnb ,_ ,τs ,_) τs] [`(fno ,τs ,_) τs] [`(fn1 ,_ ,τs ,_) τs]))
+      (define τr (match τy [`(fnb ,_ ,_ ,τr) τr] [`(fno ,_ ,τr) τr] [`(fn1 ,_ ,_ ,τr) τr]))
+      (define call (apply-with y τs env #:once (eq? (car τy) 'fn1)))
       (define z (fresh 'v))
       (match τr
         [`(,(or 'ref 'mut) int) `(let ([,z ,call]) (* ,z))]
@@ -816,9 +831,9 @@
        [(24) (gen-out)]
        ;; a closure, called once or twice, then the rest
        [(25) (let* ([f (fresh 'v)] [t (pick closure-types)]
-                    [τs (match t [`(fnb ,_ ,τs ,_) τs] [`(fno ,τs ,_) τs])]
+                    [τs (match t [`(fnb ,_ ,τs ,_) τs] [`(fno ,τs ,_) τs] [`(fn1 ,_ ,τs ,_) τs])]
                     [env2 (cons (cons f t) env)]
-                    [call (λ () `(seq ,(apply-with f τs env2) unit))])
+                    [call (λ () `(seq ,(apply-with f τs env2 #:once (eq? (car t) 'fn1)) unit))])
                `(let ([,f ,(leaf-of t)])
                   (seq ,(call) ,(if (zero? (random 2)) `(seq ,(call) ,(in-scope f t τ)) (in-scope f t τ)))))]
        [else (leaf)])]))
@@ -891,7 +906,7 @@
   '(("references" ref mut) ("calls" call) ("fields" :) ("match" match match-ref match-mut)
     ("views" view) ("pools" insert remove at) ("take/unbox" take unbox) ("loops" while)
     ("break" break) ("borrows" borrows) ("arenas" abox) ("globals" with) ("par" par) ("threads" spawn spawn-fn) ("raw pointers" addr)
-    ("closures" lam lamo) ("closure calls" apply) ("out" out) ("return" return)))
+    ("closures" lam lamo lam1) ("closure calls" apply apply1) ("out" out) ("return" return)))
 
 ;; -> the first counterexample, or #f
 (define (search n seed #:quiet [quiet #f])

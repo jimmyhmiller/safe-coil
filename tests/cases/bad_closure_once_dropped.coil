@@ -1,0 +1,11 @@
+;;; A closure called once that captured something linear is linear: dropped
+;;; uncalled, it would drop what it holds.
+(module case.bad-closure-once-dropped)
+(import "safe.core" :use [Linear destroy])
+(import "safe.fn" :use [deffn lambda-once lambda-own])
+(defstruct Tx :safe/ends "call `commit`" [(n i64)])
+(impl Drop Tx (drop [(self (mut Tx))] (-> void) 0))
+(impl Linear Tx)
+(deffn Finish [] [] i64)
+(defn commit [(t Tx)] (-> i64) (let [n (.n t)] (destroy t) n))
+(defn main [] (-> i64) (let [t (Tx :n 4) f (lambda-once Finish [t] [] (commit t))] 0))

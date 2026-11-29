@@ -119,6 +119,7 @@
     (match v
       [`(own ,_) #t]
       [`(oclo ,_) #t]
+      [`(o1clo ,_) #t]
       [`(arena ,_) #t]
       [`(abox ,_) #t]
       ;; a view whose drop runs code is moved, so that the code runs once
@@ -136,7 +137,7 @@
        (unless (cell-live? c) (raise (stuck "double free")))
        (drop-val! (cell-v c))
        (kill! a)]
-      [`(oclo ,a)
+      [(or `(oclo ,a) `(o1clo ,a))
        (define c (hash-ref store a))
        (unless (cell-live? c) (raise (stuck "double free")))
        (match (cell-v c)
@@ -291,6 +292,29 @@
       [`(lamo ([,ys ,_ ,es] ...) ((,ps ,_) ...) ,_ ,body)
        (define vs (ev-list es env))
        `(oclo ,(alloc! `(env ,(for/list ([y ys] [v vs]) (cons y (alloc! v #t))) ,ps ,body) #t))]
+      ;; a closure called once: the call is given its captures, which end with it
+      ;; one whose captures own nothing is plain data itself, and copied
+      [`(lam1 ([,ys ,_ ,es] ...) ((,ps ,_) ...) ,_ ,body)
+       (define vs (ev-list es env))
+       (if (ormap owning? vs)
+           `(o1clo ,(alloc! `(env ,(for/list ([y ys] [v vs]) (cons y (alloc! v #t))) ,ps ,body) #t))
+           `(p1clo ,(map cons ys vs) ,ps ,body))]
+      [`(apply1 ,e1 ,args ...)
+       (define f (ev e1 env))
+       (define vs (with-handlers ([(λ (x) (or (brk? x) (ret? x))) (λ (b) (drop-val! f) (raise b))])
+                    (ev-list args env)))
+       (match f
+         [`(o1clo ,a)
+          (define c (hash-ref store a))
+          (unless (cell-live? c) (raise (stuck "a call of a closure already called")))
+          (match-define `(env ,caps ,ps ,body) (cell-v c))
+          (kill! a)
+          (run-body body (append caps (for/list ([x ps] [v vs]) (cons x (alloc! v #f)))) '())]
+         [`(p1clo ,caps ,ps ,body)
+          (run-body body (append (for/list ([c caps]) (cons (car c) (alloc! (cdr c) #f)))
+                                 (for/list ([x ps] [v vs]) (cons x (alloc! v #f))))
+                    '())]
+         [_ (raise (stuck (format "a call once of ~a" f)))])]
       [`(apply ,p ,args ...)
        (define ad (addr p env))
        (define f (read! ad))

@@ -9,6 +9,7 @@
 (import "coil.thread" :as thread)
 (import "safe.core" :use [unsafe lend lend-mut View Droppable])
 (import "safe.mem" :as mem)
+(import "safe.end" :use [Ending])
 
 (defn must [T] [(memory (Option (slice T)))] (-> (slice T))
   (match memory
@@ -313,7 +314,7 @@
       (store! (field q count) (- (load (field q count)) 1))
       value)))
 
-(impl [(T Droppable)] (Channel T)
+(impl [T] (Channel T)
   ;;; A new, empty queue, and one `Channel` on it.
   (new [] (-> (Channel T))
     (unsafe
@@ -337,15 +338,15 @@
       (atomic/add (field (.queue c) handles) 1)
       (Channel :queue (.queue c))))
 
-  ;;; Put VALUE at the end of the queue. False, and VALUE is dropped, when the
-  ;;; queue is closed.
-  (send! [(c (ref (Channel T))) (value T)] (-> bool)
+  ;;; Put VALUE at the end of the queue: None, or VALUE given back when the
+  ;;; queue is closed. What a linear value is sent with.
+  (offer! [(c (ref (Channel T))) (value T)] (-> (Option T))
     (unsafe
       (let [q (.queue c)]
         (sure (sync/Mutex::lock! (field q lock)))
         (if (load (field q closed))
             (do (sure (sync/Mutex::unlock! (field q lock)))
-                (let [unsent value] false))
+                (Some value))
             (do (when (= (load (field q count)) (len (load (field q items))))
                   (let [old (load (field q items))
                         n (len old)
@@ -362,7 +363,7 @@
                 (store! (field q count) (+ (load (field q count)) 1))
                 (sure (sync/Condition::notify-one! (field q ready)))
                 (sure (sync/Mutex::unlock! (field q lock)))
-                true)))))
+                (None [T]))))))
 
   ;;; Take the oldest value, waiting for one if the queue is empty. None once
   ;;; the queue is closed and empty.
@@ -386,6 +387,41 @@
         (store! (field q closed) true)
         (sure (sync/Condition::notify-all! (field q ready)))
         (sure (sync/Mutex::unlock! (field q lock)))
+        0))))
+
+(impl [(T Droppable)] (Channel T)
+  ;;; Put VALUE at the end of the queue. False, and VALUE is dropped, when the
+  ;;; queue is closed.
+  (send! [(c (ref (Channel T))) (value T)] (-> bool)
+    (match (Channel::offer! c value)
+      (None [] true)
+      (Some [unsent] false))))
+
+;;; A queue of linear values is ended by draining it (`safe.end`): this handle
+;;; takes whatever is queued; the last handle ends the queue, and stops the
+;;; program if a value was sent after the drain rather than drop it.
+(impl [T] Ending (Channel T)
+  (take-next! [(c (mut (Channel T)))] (-> (Option T))
+    (unsafe
+      (let [q (.queue c)]
+        (sure (sync/Mutex::lock! (field q lock)))
+        (let [got (if (> (load (field q count)) 0)
+                      (Some (take-oldest q))
+                      (None [T]))]
+          (sure (sync/Mutex::unlock! (field q lock)))
+          got))))
+  (end-shell [(c (Channel T))] (-> void)
+    (unsafe
+      (let [(mut c) c
+            q (.queue c)]
+        (when (= (atomic/sub (field q handles) 1) 1)
+          (when (> (load (field q count)) 0)
+            (panic "safe: a queue of linear values was ended still holding some"))
+          (mem/release (load (field q items)))
+          (sure (sync/Condition::destroy! (field q ready)))
+          (sure (sync/Mutex::destroy! (field q lock)))
+          (free-one q))
+        (forget c)
         0))))
 
 (impl [(T Droppable)] Drop (Channel T)

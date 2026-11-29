@@ -21,7 +21,7 @@
 (require redex/reduction-semantics)
 (provide Safe chk check-program check-fn mutant mutants
          make-Σ fields-of variants-of subst copy? copy-shape? second-class? exclusive? view-drop
-         droppable-of)
+         droppable-of lin? once-kind)
 
 ;; Testing the tests: with one part of one rule left out, the random search must
 ;; find a program that goes wrong. Never set in a real check. The value is also
@@ -77,7 +77,9 @@
     (linear-overwrite "a linear value may be dropped by set! over it")
     (linear-some-ways "a linear value may be moved on some ways to a join and dropped on the others")
     (linear-generic "a linear type may be given to a type parameter its function may drop")
-    (set-ref-widens "a reference or view local may be given one with loans it does not hold")))
+    (set-ref-widens "a reference or view local may be given one with loans it does not hold")
+    (once-affine "a closure called once that captured something linear may be dropped")
+    (once-copied "a closure called once is copied, so it may be called twice")))
 (define (mutant? m) (eq? (mutant) m))
 
 (define-language Safe
@@ -107,7 +109,10 @@
   ;; It may hold a view, whose loans it then holds too: what an arena holds can
   ;; borrow what else is in it, so a tree can be built there.
   (σ ::= int unit (box σ) (ptr σ) (pool σ) (handle σ) (task σ) (S σ ...) T
-         (fno (τ ...) τ) arena)
+         (fno (τ ...) τ) (fn1 l (τ ...) τ) arena)
+  ;; a closure called once is linear when it captured something linear, and
+  ;; plain data, copied, when all it captured is
+  (l ::= lin aff cp)
   (ρ ::= σ (ref σ) (mut σ) (view V) (abox α))
   ;; a reference to a view: a view lent where it lies, as `(mut (SliceMut T))`
   (τ ::= ρ (ref (view V)) (mut (view V)) (fnb k (τ ...) τ) (out σ))
@@ -123,7 +128,8 @@
          (pool-new σ) (insert p e) (remove p x)
          (call f (σ ...) e ...)
          (lam ([x τ e] ...) ((x τ) ...) τ e) (lamo ([x τ e] ...) ((x τ) ...) τ e)
-         (apply p e ...)
+         (lam1 ([x τ e] ...) ((x τ) ...) τ e)
+         (apply p e ...) (apply1 e e ...)
          (par (call f (σ ...) e ...) (call f (σ ...) e ...))
          (spawn (call f (σ ...) e ...)) (spawn-fn e) (join e)
          (with w g x e)
@@ -208,7 +214,7 @@
     [`(return ,e ,_) (uses e)]
     [`(uninit ,_) '()]
     ;; a closure's body is a function of its own: what it names is not ours
-    [`(,(or 'lam 'lamo) ([,_ ,_ ,es] ...) ,_ ,_ ,_) (append-map uses es)]
+    [`(,(or 'lam 'lamo 'lam1) ([,_ ,_ ,es] ...) ,_ ,_ ,_) (append-map uses es)]
     [(cons (? symbol?) rest) (append-map uses rest)]
     [_ (error 'uses "not an expression: ~a" t)]))
 (define (find-decl Σ kind name)
@@ -223,6 +229,7 @@
     ['() '()]
     [`(fnb ,k ,τs ,τr) `(fnb ,k ,(subst τs Ts σs) ,(subst τr Ts σs))]
     [`(fno ,τs ,τr) `(fno ,(subst τs Ts σs) ,(subst τr Ts σs))]
+    [`(fn1 ,l ,τs ,τr) `(fn1 ,l ,(subst τs Ts σs) ,(subst τr Ts σs))]
     [(cons head args) (cons (if (pair? head) (subst head Ts σs) head)
                             (for/list ([a args]) (subst a Ts σs)))]))
 
@@ -260,6 +267,7 @@
     [`(view ,V) (and (find-decl Σ 'view V) #t)]
     [`(fnb ,k (,τs ...) ,τr) (and (memq k '(shr mut)) (andmap (λ (t) (wf? Σ t)) (cons τr τs)))]
     [`(fno (,τs ...) ,τr) (andmap (λ (t) (wf? Σ t)) (cons τr τs))]
+    [`(fn1 ,l (,τs ...) ,τr) (and (memq l '(lin aff cp)) (andmap (λ (t) (wf? Σ t)) (cons τr τs)))]
     [(cons (? symbol? S) args)
      (let ([d (or (find-decl Σ 'struct S) (find-decl Σ 'sum S))])
        (and d (= (length (caddr d)) (length args)) (andmap (λ (a) (wf? Σ a)) args)))]
@@ -301,10 +309,18 @@
 ;; apart? A struct the program declares linear is, and so is what holds one: a
 ;; struct or sum with a part that is, a box, a pool or a task of one. A type
 ;; parameter is when the function says it may be.
+;; What a closure called once that captured values of types τcs is: linear
+;; when one is, plain data (copied) when all are, else an owner.
+(define (once-kind Σ τcs)
+  (cond [(and (ormap (λ (t) (lin? Σ t)) τcs) (not (mutant? 'once-affine))) 'lin]
+        [(andmap (λ (t) (copy? Σ t)) τcs) 'cp]
+        [else 'aff]))
+
 (define (lin? Σ τ [seen '()])
   (match τ
     [(? symbol? T) (and (memq T (Σ-lin-Ts Σ)) #t)]
     [`(,(or 'box 'pool 'task) ,σ) (lin? Σ σ seen)]
+    [`(fn1 ,l . ,_) (eq? l 'lin)]
     [(cons (? symbol? S) _)
      #:when (find-decl Σ 'linear S)
      #t]
@@ -371,6 +387,7 @@
     [`(,(or 'box 'pool 'task) ,_) #f]
     ['arena #f]
     [`(fno . ,_) #f]
+    [`(fn1 ,l . ,_) (or (eq? l 'cp) (mutant? 'once-copied))]
     [_ (let ([parts (or (fields-of Σ σ) (variants-of Σ σ))])
          (and parts
               (not (member σ seen))
@@ -536,7 +553,7 @@
     [`(view ,_) (and (not (view-drop Σ τ))
                      (for/and ([f (fields-of Σ τ)]) (arena-safe? Σ (cadr f) seen)))]
     [(? symbol?) #f]
-    [`(,(or 'box 'pool 'task 'out 'fnb 'fno) . ,_) #f]
+    [`(,(or 'box 'pool 'task 'out 'fnb 'fno 'fn1) . ,_) #f]
     ['arena #f]
     [_ (or (member τ seen)
            (let ([parts (or (fields-of Σ τ) (variants-of Σ τ))])
@@ -550,7 +567,7 @@
     ['arena #t]
     [(? symbol?) #f]
     [`(,(or 'box 'ref 'mut 'out 'abox 'pool 'ptr 'task) ,σ) (holds-arena? Σ σ seen)]
-    [`(,(or 'fnb 'fno) . ,_) #f]
+    [`(,(or 'fnb 'fno 'fn1) . ,_) #f]
     [_ (and (not (member τ seen))
             (let ([parts (or (fields-of Σ τ) (variants-of Σ τ) '())])
               (for/or ([part parts]) (holds-arena? Σ (cadr part) (cons τ seen)))))]))
@@ -1169,6 +1186,25 @@
    -------------------------------------------- "lamo"
    (chk Σ Γ Λ (lamo ([x_c τ_c e_c] ...) ((x τ) ...) τ_r e_b) (fno (τ ...) τ_r) () Γ_1)]
 
+;; A closure called once owns what it captured, which is moved into it, and
+  ;; the call is given its captures: its body may end them, as a function ends
+  ;; its parameters, and leaves nothing linear behind. One that captured
+  ;; something linear is linear itself: called, never dropped.
+  [(side-condition ,(andmap (λ (t) (not (second-class? t))) (term (τ_c ...))))
+   (chk-args Σ Γ Λ (e_c ...) (τ_c ...) L Γ_1)
+   (side-condition ,(check-closure (term Σ) (term ((x_c τ_c) ...)) (term ((x τ) ...)) (term τ_r) (term e_b) #f))
+   (where l ,(once-kind (term Σ) (term (τ_c ...))))
+   -------------------------------------------- "lam1"
+   (chk Σ Γ Λ (lam1 ([x_c τ_c e_c] ...) ((x τ) ...) τ_r e_b) (fn1 l (τ ...) τ_r) () Γ_1)]
+
+  ;; Calling a closure called once uses it up. Its result can borrow only from
+  ;; the arguments.
+  [(chk ,(Σ+* (term Σ) (term (e_a ...))) Γ Λ e (fn1 l (τ_a ...) τ_r) () Γ_1)
+   (chk-args Σ Γ_1 Λ (e_a ...) (τ_a ...) L Γ_2)
+   (where L_r ,(if (second-class? (term τ_r)) (term L) '()))
+   -------------------------------------------- "apply1"
+   (chk Σ Γ Λ (apply1 e e_a ...) τ_r L_r Γ_2)]
+
   ;; Calling a closure that borrows uses what it borrowed: its result carries
   ;; those loans, and a loan on the closure itself, exclusive when it captured
   ;; something exclusively. It is lent so while its arguments are evaluated.
@@ -1471,7 +1507,7 @@
   (not (let loop ([t e])
          (and (pair? t)
               (or (memq (car t) '(call par spawn spawn-fn join with unsafe while load store alloc free
-                                  lam lamo apply return out))
+                                  lam lamo lam1 apply apply1 return out))
                   (ormap loop t))))))
 
 (define (check-decl decls d)

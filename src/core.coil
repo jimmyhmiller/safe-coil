@@ -9,14 +9,14 @@
 ;;; call keeps only those arguments lent while the result lives.
 (defannotation :safe/borrows (slice u8))
 
-;;; `(defn f [T] :safe/keeps "value" [(arena (ref Arena)) (value T)] (-> (Box T)) (unsafe …))`:
+;;; `(defn f :safe/keeps "value" [T] [(arena (ref Arena)) (value T)] (-> (Box T)) (unsafe …))`:
 ;;; f puts the parameters named only into the view it returns, so a view may be
 ;;; passed for them though their type is a type parameter; the result holds the
 ;;; view's loans. The checker cannot see where the value goes, so the function's
 ;;; whole body is one `(unsafe …)`, which vouches for it.
 (defannotation :safe/keeps (slice u8))
 
-;;; `(defn end [(t Tx)] :safe/destroys "t" (-> void) (unsafe …))`: what the
+;;; `(defn end :safe/destroys "t" [(t Tx)] (-> void) (unsafe …))`: what the
 ;;; parameters named are given ends here, its drop run: the drop a linear value
 ;;; is allowed. The body vouches for it, so it is one `(unsafe …)`. A call gives
 ;;; such a parameter nothing that holds a linear value inside it.

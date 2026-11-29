@@ -8,9 +8,12 @@
 ;;;
 ;;;   coil run examples/linear.coil --use safe.check
 (module example.linear)
+(import "coil.primitive" :as primitive)
 (import "safe.core" :use [Linear Droppable destroy replace!])
-(import "safe.vec" :use [Vec Ends Ends-view end-each])
-(import "safe.fn" :use [deffn lambda lambda-own])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "safe.end" :use [Ends Ends-view end-each end-empty])
+(import "safe.fn" :use [deffn lambda lambda-own lambda-once])
 (import "safe.thread" :use [spawn Task])
 (import "safe.sync" :use [Channel])
 (import "safe.str" :use [Str])
@@ -90,7 +93,8 @@
 ;;   @explicit_destroy("Use get()")      struct Future[T]:  fn get(owned self) -> T
 ;;
 ;; A promise must be kept: the thread that holds it cannot finish without
-;; giving a value, so the future's `get` always has one to take.
+;; giving a value, so the future's `get` always has one to take. T may be
+;; linear itself: a transaction promised from another thread.
 
 (defstruct Promise :safe/ends "keep it with `set-value`" [T] [(out (Channel T))])
 (impl [T] Linear (Promise T))
@@ -98,49 +102,50 @@
 (impl [T] Linear (Future T))
 (defstruct Pledge [T] [(promise (Promise T)) (future (Future T))])
 
-(defn pledge [(T Droppable)] [] (-> (Pledge T))
+(defn pledge [T] [] (-> (Pledge T))
   (let [c (Channel::new [T])]
     (Pledge :promise (Promise :out (Channel::clone c)) :future (Future :in c))))
 
-(defn set-value [(T Droppable)] [(p (Promise T)) (value T)] (-> void)
+(defn set-value [T] [(p (Promise T)) (value T)] (-> void)
   (let [out (.out p)]
-    (Channel::send! out value)
+    (match (Channel::offer! out value)
+      (None [] (end-empty out))
+      (Some [back] (panic "nobody can take what this promise gives")))))
+
+(defn get [T] [(f (Future T))] (-> T)
+  (let [in (.in f)
+        value (match (Channel::recv in)
+                (Some [v] v)
+                (None [] (panic "a promise was broken")))]
+    (end-empty in)
+    value))
+
+;;; Keep P, on another thread, with a transaction of N.
+(defn open-for [(p (Promise Transaction)) (n i64)] (-> i64)
+  (let [(mut t) (begin 4)]
+    (stage! (mut t) n)
+    (set-value p t)
     0))
 
-(defn get [(T Droppable)] [(f (Future T))] (-> T)
-  (let [in (.in f)]
-    (match (Channel::recv in)
-      (Some [v] v)
-      (None [] (panic "a promise was broken")))))
-
-;;; Keep P with what N computes, on another thread.
-(defn compute [(p (Promise i64)) (n i64)] (-> i64)
-  (set-value p (work n))
-  0)
-
 (defn promised [(n i64)] (-> i64)
-  (let [both (pledge [i64])
+  (let [both (pledge [Transaction])
         p (.promise both)
         f (.future both)
-        helper (spawn (compute p n))]
+        helper (spawn (open-for p n))]
     (Task::join helper)
-    (get f)))
+    (match (commit (get f)) (Ok [cents] cents) (Err [_] -1))))
 
-;; ---- A container of something linear (Ovadia's Future[ImportantLinearThing]) -
+;; ---- A future of something linear (Ovadia's Future[ImportantLinearThing]) -----
 ;;
-;; What holds a linear value is linear itself: the value is taken out before
-;; the container ends, never dropped with it.
+;;   fn get(owned self) -> T: self.wait(); v = self.value^; destroy self; return v^
+;;
+;; What holds a linear value is linear itself, and the value is taken out
+;; before the container ends: a task whose call returns a transaction is
+;; joined, never detached or dropped.
 
-(defstruct Ready [T] [(value T)])
-
-(defn ready [T] [(value T)] (-> (Ready T)) (Ready :value value))
-
-;;; The value, and the container ended: taken apart.
-(defn take [T] [(r (Ready T))] (-> T) (.value r))
-
-(defn settle [] (-> i64)
-  (let [r (ready (begin 2))
-        (mut t) (take r)]
+(defn started [] (-> i64)
+  (let [task (spawn (begin 5))
+        (mut t) (Task::join task)]
     (stage! (mut t) 40)
     (match (commit t) (Ok [n] n) (Err [_] -1))))
 
@@ -168,6 +173,17 @@
         (mut undo) (lambda-own (Cleanup Transaction) [] [t] (println "rolled back {}" (rollback t)))]
     (consuming t (mut undo))
     (discard (Str::from "dropped, as any String is"))))
+
+;; A closure called once is given what it captured, so it may end it: the
+;; transaction here is captured, not passed. Holding one, the closure is linear
+;; itself, and is called, never dropped.
+
+(deffn Undo [] [] i64)
+
+(defn deferred [] (-> i64)
+  (let [t (begin 6)
+        undo (lambda-once Undo [t] [] (rollback t))]
+    (Undo-once::call-once undo)))
 
 ;; ---- Tally: a destructor that moves a field out (Mojo's manual) ---------------
 ;;
@@ -236,28 +252,24 @@
       (Some [e] e)
       (None [] (panic "an entity removed twice")))))
 
-;; the location map and the faction map, each an entry per live entity
-(defstruct Placed [(x i64) (h EntityHandle)])
+;; the location map (where each entity is) and the faction map (who is in each
+;; faction), an entry per live entity in each
 (defstruct Member [(faction i64) (h EntityHandle)])
-(defstruct World [(list Entities) (places (Vec Placed)) (members (Vec Member))])
+(defstruct World [(list Entities) (places (Map i64 EntityHandle)) (members (Vec Member))])
 
 (defn world [] (-> World)
   (World :list (Entities :slots (Vec::new [(Option Entity)]))
-         :places (Vec::new [Placed])
+         :places (Map::new [i64 EntityHandle])
          :members (Vec::new [Member])))
 
 (defn spawn! [(w (mut World)) (name (slice u8)) (x i64) (faction i64)] (-> void)
   (let [pair (add (mut (.list w)) (Entity :name (Str::from name) :x x :faction faction))
         at (.at pair)
         in (.in pair)]
-    (Vec::push! (mut (.places w)) (Placed :x x :h at))
+    (match (Map::insert! (mut (.places w)) x at)
+      (None [] 0)
+      (Some [other] (panic "two entities in one place")))
     (Vec::push! (mut (.members w)) (Member :faction faction :h in))))
-
-(defn place-of [(places (ref (Vec Placed))) (index i64)] (-> i64)
-  (let [(mut k) -1]
-    (for i (range 0 (Vec::len places))
-      (when (= (.index (.h (Vec::at places i))) index) (set! k i)))
-    k))
 
 (defn member-of [(members (ref (Vec Member))) (index i64)] (-> i64)
   (let [(mut k) -1]
@@ -265,28 +277,28 @@
       (when (= (.index (.h (Vec::at members i))) index) (set! k i)))
     k))
 
-;;; Take the entity at INDEX out of the world: its handle out of each map,
-;;; both handles back to the list.
-(defn despawn! [(w (mut World)) (index i64)] (-> Entity)
-  (let [p (Vec::remove! (mut (.places w)) (place-of (.places w) index))
-        m (Vec::remove! (mut (.members w)) (member-of (.members w) index))
-        h1 (.h p)
-        h2 (.h m)]
-    (remove (mut (.list w)) h1 h2)))
+;;; Take the entity at X out of the world: its handle out of each map, both
+;;; handles back to the list.
+(defn despawn! [(w (mut World)) (x i64)] (-> Entity)
+  (match (Map::remove! (mut (.places w)) x)
+    (Some [h1]
+      (let [m (Vec::remove! (mut (.members w)) (member-of (.members w) (.index h1)))
+            h2 (.h m)]
+        (remove (mut (.list w)) h1 h2)))
+    (None [] (panic "nobody is there"))))
 
 ;;; End the world: every entity despawned, so both maps are empty.
 (defn end-world [(w World)] (-> i64)
   (let [(mut w) w
         (mut gone) 0]
-    (while (> (Vec::len (.places w)) 0)
-      (let [last (- (Vec::len (.places w)) 1)
-            index (.index (.h (Vec::at (.places w) last)))
-            e (despawn! (mut w) index)]
+    (while (> (Map::len (.places w)) 0)
+      (let [x (primitive/load (Map::key-at (.places w) (Map::first (.places w))))
+            e (despawn! (mut w) x)]
         (set! gone (+ gone 1))))
     (let [places (.places w)
           members (.members w)]
-      (Vec::end-empty places)
-      (Vec::end-empty members))
+      (end-empty places)
+      (end-empty members))
     gone))
 
 (defn entities [] (-> i64)
@@ -294,7 +306,7 @@
     (spawn! (mut w) "fox" 3 1)
     (spawn! (mut w) "rabbit" 5 2)
     (spawn! (mut w) "owl" 8 1)
-    (let [e (despawn! (mut w) 1)]
+    (let [e (despawn! (mut w) 5)]
       (println "despawned {} at {}" (.name e) (.x e)))
     (end-world w)))
 
@@ -305,8 +317,9 @@
   (detach (start 3))
   (println "fan-out: {}" (fan-out 4))
   (println "promised: {}" (promised 6))
-  (println "settled: {}" (settle))
+  (println "started: {}" (started))
   (println "generics: {}" (generics))
+  (println "deferred rollback of {}" (deferred))
   (println "tallied: {}" (tallied))
   (println "entities left at the end: {}" (entities))
   0)

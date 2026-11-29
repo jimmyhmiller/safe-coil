@@ -1,0 +1,34 @@
+;;; Ending a collection of linear values. A linear value is never dropped, so a
+;;; collection that holds them is not dropped either: it is emptied, each
+;;; element given to something that ends it, and then its empty shell ends.
+;;;
+;;;   (end-each threads (mut join-all))   ; each element to an (Ends T) closure
+;;;   (end-empty places)                  ; emptied by hand; stops if it is not
+(module safe.end)
+(export Ending Ends Ends-view Ends-own end-each end-empty)
+(import "safe.core" :use [unsafe])
+(import "safe.fn" :use [deffn])
+
+;;; A collection that can be ended element by element: `take-next!` takes one
+;;; element out, None once there is none; `end-shell` ends the collection, which
+;;; holds nothing, and stops the program if it still does.
+(deftrait Ending [Self Item]
+  (take-next! [(c (mut Self))] (-> (Option Item)))
+  (end-shell [(c Self)] (-> void)))
+
+;;; A closure that ends what it is given.
+(deffn Ends [T] [T] void)
+
+;;; End the collection C, giving each element to the closure F.
+(defn end-each [T (C (Ending T)) (F (Ends T))] [(c C) (f (mut F))] (-> void)
+  (let [(mut c) c]
+    (loop
+      (match (Ending::take-next! (mut c))
+        (Some [x] (Ends::run (mut f) x))
+        (None [] (break))))
+    (Ending::end-shell c)))
+
+;;; End the collection C, emptied by hand. One that still holds something stops
+;;; the program, as a stale handle does, rather than drop what it holds.
+(defn end-empty [T (C (Ending T))] [(c C)] (-> void)
+  (Ending::end-shell c))

@@ -30,7 +30,7 @@
 ;;; The `lambda` macro leaves a marker, and the transform `closures` makes the
 ;;; lambda's type once the compiler knows the types of what it captures.
 (module safe.fn)
-(export deffn lambda lambda-own place-of place-of-mut at at-mut Cap CapMut)
+(export deffn lambda lambda-own lambda-once place-of place-of-mut at at-mut Cap CapMut)
 (import "coil.primitive" :as primitive)
 (import "coil.phase" :as phase)
 (import "coil.meta" :as meta)
@@ -121,6 +121,7 @@
         tramp (name+ name "-view--tramp")
         own-tramp (name+ name "-own--tramp")
         own-free (name+ name "-own--free")
+        once-name (name+ name "-once")
         f-type (primitive/fresh-identifier "F")]
     (unless (primitive/code-vector? params)
       (primitive/error "deffn: expected (deffn NAME [T…] [PARAM-TYPE…] RESULT)"))
@@ -137,6 +138,10 @@
        ;; what every closure of this kind does
        (deftrait ~name [Self ~@tps]
          (run [(self (ptr Self)) ~@xparams] (-> ~result))
+         (call-once [(self Self) ~@xparams] (-> ~result)))
+       ;; what a closure called once does: it is given what it owns, and may end
+       ;; it. Every closure that owns what it captured is one.
+       (deftrait ~once-name [Self ~@tps]
          (call-once [(self Self) ~@xparams] (-> ~result)))
        ;; a closure that borrows, erased: the address of the closure and the
        ;; function that runs it. A view that keeps the closure lent exclusively.
@@ -188,7 +193,10 @@
          (run :inline (Always) [(self (ptr ~own-self)) ~@xparams] (-> ~result)
            (unsafe (let [t (load (field self tramp))] (t (load (field self at)) ~@xargs))))
          (call-once [(self ~own-self) ~@xparams] (-> ~result)
-           (let [(mut g) self] (~(name+ name "::run") (mut g) ~@xargs)))))))
+           (let [(mut g) self] (~(name+ name "::run") (mut g) ~@xargs))))
+       (impl ~@(tparams tps) ~once-name ~own-self
+         (call-once [(self ~own-self) ~@xparams] (-> ~result)
+           (~(name+ name "::call-once") self ~@xargs))))))
 
 ;;; ---- making one -----------------------------------------------------------------
 
@@ -198,11 +206,18 @@
 
 ;;; `(lambda TYPE [CAPTURE…] [PARAM…] BODY…)`
 (defn lambda [(type Code) (captures Code) (params Code) & (body Code)] (-> Code)
-  (closure-marker type captures params body false))
+  (closure-marker type captures params body false false))
 
 ;;; `(lambda-own TYPE [CAPTURE…] [PARAM…] BODY…)`
 (defn lambda-own [(type Code) (captures Code) (params Code) & (body Code)] (-> Code)
-  (closure-marker type captures params body true))
+  (closure-marker type captures params body true false))
+
+;;; `(lambda-once TYPE [CAPTURE…] [PARAM…] BODY…)`: a closure called once,
+;;; `(TYPE-once::call-once f args…)`, which owns what it captured, moved in as
+;;; `lambda-own`'s is, and is given it by the call: BODY may end a captured
+;;; value, a linear one too. One that captured something linear is linear.
+(defn lambda-once [(type Code) (captures Code) (params Code) & (body Code)] (-> Code)
+  (closure-marker type captures params body true true))
 
 ;;; `(closure-site [TYPE-view] OWN CAPTURE… (fn [NAME… PARAM…] BODY…))`: what the
 ;;; transform needs, in a form the compiler resolves and types as far as it can.
@@ -210,7 +225,7 @@
 ;;; capture is what the closure will hold: `(cap x)` or `(cap-mut (mut x))`, or
 ;;; for an owning closure `(owned x)`, the value moved in. `closure-site` is defined nowhere:
 ;;; the transform replaces every one.
-(defn closure-marker [(type Code) (captures Code) (params Code) (body Code) (own bool)] (-> Code)
+(defn closure-marker [(type Code) (captures Code) (params Code) (body Code) (own bool) (once bool)] (-> Code)
   (unless (and (primitive/code-vector? captures) (primitive/code-vector? params))
     (primitive/error "lambda: expected (lambda TYPE [CAPTURE…] [PARAM…] BODY…)"))
   (let [head (type-head type)
@@ -240,7 +255,7 @@
                                       `(cap-mut (mut ~place))
                                       `(cap ~place)))
               (push! (mut names) (if named (get c 0) place))))))
-    `(closure-site [~witness] ~(if own `true `false) ~@values (fn [~@names ~@params] ~@body))))
+    `(closure-site [~witness] ~(cond once `once own `true :else `false) ~@values (fn [~@names ~@params] ~@body))))
 
 ;;; ---- the transform --------------------------------------------------------------
 
@@ -252,7 +267,8 @@
   (and (head-named? f "closure-site") (>= (len f) 4) (primitive/code-vector? (get f 1))
        (match (primitive/code-macro-of f)
          (primitive/ExpandedBy [q] (or (primitive/code-eq q `safe.fn.lambda)
-                                       (primitive/code-eq q `safe.fn.lambda-own)))
+                                       (primitive/code-eq q `safe.fn.lambda-own)
+                                       (primitive/code-eq q `safe.fn.lambda-once)))
          (_ false))))
 
 ;;; A template, which a macro or this transform fills in: nothing in it is code
@@ -318,7 +334,8 @@
 ;;; SCOPE, made a type of its own in MODULE. -> what replaces the marker.
 (defn make-lambda [(f Code) (scope Code) (module Code) (made (mut Made))] (-> Code)
   (let [witness (get (get f 1) 0)
-        own (primitive/code-eq (get f 2) `true)
+        once (primitive/code-eq (get f 2) `once)
+        own (or once (primitive/code-eq (get f 2) `true))
         code (get f (- (len f) 1))
         values (primitive/code-slice f 3 (- (len f) 1))
         n (len values)
@@ -374,11 +391,12 @@
           (push! (mut inits) (primitive/code-symbol ":" fld))
           (push! (mut inits) v)
           ;; an owned capture's name aliases the closure's own copy
-          (push! (mut binds) (if own `(~k-mut ~(get names k)) (get names k)))
+          (push! (mut binds) (if (and own (not once)) `(~k-mut ~(get names k)) (get names k)))
           ;; inside BODY each capture is a reference: to the closure's own copy,
           ;; or to what it borrowed
           (push! (mut binds)
-                 (cond own `(~k-mut (~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid))
+                 (cond once `(~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid)
+                       own `(~k-mut (~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid))
                        excl `(CapMut::get-mut (~k-mut (~k-field ~sid ~fld)))
                        :else `(Cap::get (~k-field ~sid ~fld))))))
       (for k (range 0 (len params))
@@ -390,7 +408,7 @@
             ;; what a transform gives back is never expanded again: core forms only
             run `(run :inline (Always) [(~sid (~k-ptr ~self)) ~@run-params] (~k-arrow ~result)
                    (~k-let [~@binds] ~@body))
-            once `(call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
+            once-call `(call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
                     (~k-let [(~k-mut ~gid) ~sid] (~(primitive/datum->syntax trait-head (primitive/code-symbol trait-head "::run")) (~k-mut ~gid) ~@run-args)))
             drop-self (primitive/fresh-identifier "self")
             (mut defs) (primitive/code-list-new)]
@@ -400,7 +418,20 @@
           (push! (mut defs) `(~k-impl ~@impl-tps QuietDrop ~self))
           (push! (mut defs) `(~k-impl ~@impl-tps ~k-drop-trait ~self
                                (~(in-module module "drop") [(~drop-self (~k-mut ~self))] (~k-arrow ~k-void) 0))))
-        (push! (mut defs) `(~k-impl ~@impl-tps ~trait-head ~self ~run ~once))
+        (let [once-trait (primitive/datum->syntax trait-head (primitive/code-symbol trait-head "-once"))]
+          (if once
+              ;; called once: given itself, taken apart into what it captured
+              (push! (mut defs) `(~k-impl ~@impl-tps ~once-trait ~self
+                                   (call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
+                                     (~k-let [~@binds] ~@body))))
+              (do (push! (mut defs) `(~k-impl ~@impl-tps ~trait-head ~self ~run ~once-call))
+                  ;; one that owns what it captured is also a closure called once
+                  (when own
+                    (push! (mut defs) `(~k-impl ~@impl-tps ~once-trait ~self
+                                         (call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
+                                           (~(primitive/datum->syntax trait-head (primitive/code-symbol trait-head "::call-once"))
+                                            ~sid ~@run-args)))))
+                  0)))
         ;; each form is the lambda's: written where the lambda is, so it is the
         ;; program's code to a checker, and a diagnostic about it points there
         (let [(mut placed) (primitive/code-list-new)]

@@ -192,19 +192,20 @@ operations are allowed.
 | `safe.core` | `unsafe`; `borrow` and `borrow-mut`, a reference as a value; `replace!`, which swaps an owner out of a place; `move`; `each` and `each-mut`, a loop over a list, a slice or a string; `size` and `nth`, a `(slice T)` read with every index checked; the traits `View`, `QuietDrop`, `SharedView`, `CrossThread` and `OneThread`; the annotations `:safe/borrows` and `:safe/keeps` |
 | `safe.alloc` | Where collections get memory. `Heap`, the heap, of no size; `Lease`, any Coil allocator by lease: `Lease::heap`, and `Lease::assume` of a raw `AllocatorLease` inside `unsafe`; `Arena`, an owner that hands out memory by bumping a pointer and gives it all back at once: `Arena::new`, `with-room`, `reset!`, `live`, `reserved`, and `lend`, an `ArenaRef`. The traits `Alloc`, and `InArena`, a collection in an arena, which drops nothing it holds |
 | `safe.loop` | `(for (ref x) xs …)` and `(for (mut x) xs …)` over a safe collection, each element by reference; any other `for` is Coil's |
-| `safe.fn` | `(deffn NAME [T…] [PARAM-TYPE…] RESULT)` declares a closure trait; `(lambda NAME [(ref x) (mut y) (z (ref PLACE))…] [params…] body…)` makes a closure of its own type that borrows what it captures, `(lambda-own NAME [x (y VALUE)…] [params…] body…)` one that owns them; `(NAME::run (mut f) args…)` calls either and `(NAME::call-once f args…)` calls one and drops it. A function takes a closure as `[(F NAME)] [(f (mut F))]`, so the call is direct, and returns the lambda it ends with as `(-> (some NAME))`. Erased, for keeping or choosing among closures: `(NAME-view-of (mut f))` is a `NAME-view` that borrows `f`; `(NAME-own-of f)` puts an owning closure on the heap as a `NAME-own`; both implement `NAME`. `(spawn (NAME-call-once f))` runs an owning closure on a thread |
+| `safe.fn` | `(deffn NAME [T…] [PARAM-TYPE…] RESULT)` declares a closure trait; `(lambda NAME [(ref x) (mut y) (z (ref PLACE))…] [params…] body…)` makes a closure of its own type that borrows what it captures, `(lambda-own NAME [x (y VALUE)…] [params…] body…)` one that owns them; `(NAME::run (mut f) args…)` calls either and `(NAME::call-once f args…)` calls one and drops it. `(lambda-once NAME [x (y VALUE)…] [params…] body…)` is a closure called once, `(NAME-once::call-once f args…)`: it owns what it captured and is given it by the call, so its body may end a captured value, a linear one too; one that captured something linear is linear, and called, never dropped. Every closure that owns what it captured is a `NAME-once`, so `[(F NAME-once)] [(f F)]` takes any of them. A trait from another module is used with its `NAME-view` (and `NAME-once`) imported beside it. A function takes a closure as `[(F NAME)] [(f (mut F))]`, so the call is direct, and returns the lambda it ends with as `(-> (some NAME))`. Erased, for keeping or choosing among closures: `(NAME-view-of (mut f))` is a `NAME-view` that borrows `f`; `(NAME-own-of f)` puts an owning closure on the heap as a `NAME-own`; both implement `NAME`. `(spawn (NAME-call-once f))` runs an owning closure on a thread |
 | `safe.view` | `(defview NAME [T…] [(field TYPE)…])`, a view whose fields may be references or views: `NAME::new`, `NAME::field`, `NAME::field-mut`. `(defsubscript NAME [T…] [params…] (-> (ref R) or (mut R)) before… (yield PLACE) after…)`: `NAME::open` runs `before` and gives a view of `PLACE`, read with `NAME::get` and `NAME::get-mut`; `after` runs when the view is dropped |
 | `safe.box` | `(Box T)`, an owner of one heap value: `Box::new`, `get`, `get-mut`, `into`. `(BoxIn T A)` is one in memory from the allocator A, with the same methods: `BoxIn::new-in [T A] value a` for the heap or a lease, `(BoxIn::in-arena [T] arena value)` for an arena. `(Box T)` is a `(BoxIn T Heap)` and one pointer wide |
 | `safe.own` | `(own Trait value)` makes an `(Own (dyn Trait))`, an owned trait object: a value of any type that implements the trait, on the heap, dropped as its own type drops. `(Own::get-mut (mut o))` lends the `(dyn Trait)` |
 | `safe.maybe` | `(Maybe T)` and `(MaybeMut T)`: a reference or nothing, for a lookup's result (Coil keeps references out of `Option`). `Maybe::found`, `Maybe::nothing`, `found?`, `get`; `(if-found [x m] then else)`, `when-found`, `if-found-mut`. It is a view: it keeps what it was found in lent |
 | `safe.pool` | `(Pool T)`, a collection that owns its elements, and `(Handle T)`, plain data checked when it is used: `insert!`, `remove!`, `at`, `at-mut`, `live?`, `len`, `handles` |
 | `safe.global` | `defglobal`, `with-ref`, `with-mut`: a global lent for a scope, with exclusivity checked when the scope is entered |
-| `safe.vec` | `(Vec T)`, a growable list that owns its elements: `push!`, `pop!`, `at`, `at-mut`, `swap!`, `insert!`, `remove!`, `clear!`; `(len v)`, `(get v i)` (a copy, for plain data) and `(set! (mut v) i x)` as for Coil's own collections. A list may hold linear values: what drops none of its elements (`push!`, `pop!`, `at`, `remove!`, …) takes any T, and such a list is ended by `(end-each v (mut f))`, which gives each element to an `(Ends T)` closure, or by `(Vec::end-empty v)` once it is emptied by hand (a list still holding something stops the program). `(Vec::slice v from to)` is a `(Slice T)`, part of the list lent shared: `len`, `at`, `part`. `(Vec::slice-mut (mut v) from to)` is a `(SliceMut T)`, part of it lent exclusively: `len`, `at`, `at-mut`, `get`, `part`, `part-mut`, and `split`, which gives `(Halves T)`: `left` and `right`, both lent exclusively at once. An index out of range stops the program. `(VecIn T A)` is a list in memory from the allocator A, with the same methods: `VecIn::new-in [T A] a`, `(VecIn::in-arena [T] arena)`. `(Vec T)` holds a `(VecIn T Heap)`. A list takes no memory until something is put in it |
+| `safe.vec` | `(Vec T)`, a growable list that owns its elements: `push!`, `pop!`, `at`, `at-mut`, `swap!`, `insert!`, `remove!`, `clear!`; `(len v)`, `(get v i)` (a copy, for plain data) and `(set! (mut v) i x)` as for Coil's own collections. A list may hold linear values: what drops none of its elements (`push!`, `pop!`, `at`, `remove!`, …) takes any T, and such a list is ended as `safe.end` says. `(Vec::slice v from to)` is a `(Slice T)`, part of the list lent shared: `len`, `at`, `part`. `(Vec::slice-mut (mut v) from to)` is a `(SliceMut T)`, part of it lent exclusively: `len`, `at`, `at-mut`, `get`, `part`, `part-mut`, and `split`, which gives `(Halves T)`: `left` and `right`, both lent exclusively at once. An index out of range stops the program. `(VecIn T A)` is a list in memory from the allocator A, with the same methods: `VecIn::new-in [T A] a`, `(VecIn::in-arena [T] arena)`. `(Vec T)` holds a `(VecIn T Heap)`. A list takes no memory until something is put in it |
 | `safe.str` | `Str`, text that owns its bytes: `Str::from "…"`, `len`, `byte`, `push!`, `push-text!`, `push-int!`, `append!`, `eq?`, `copy`; `Str::slice` is a `(Slice u8)` of its bytes, with `from-slice` and `push-slice!` to copy one. It prints with `{}`. `(str-of "x={} y={}" x y)` is a new `Str` formatted as `println` formats, and `(str-push! (mut s) "…" args…)` adds to one |
-| `safe.map` | `(Map K V)`, a hash table that owns its keys and values; K needs `Hash` and `Eq`: `insert!`, `remove!`, `has?`, `at`, `at-mut`, `len`; `(each-entry [key value table] …)` walks it, as `first`/`next`/`key-at`/`value-at` do by hand |
+| `safe.map` | `(Map K V)`, a hash table that owns its keys and values; K needs `Hash` and `Eq`: `insert!` (which gives back the value it replaces), `remove!`, `has?`, `at`, `at-mut`, `len`; `(each-entry [key value table] …)` walks it, as `first`/`next`/`key-at`/`value-at` do by hand. Its values may be linear: a table of them is ended as `safe.end` says, the keys dropped with their pairs |
+| `safe.end` | Ending what holds linear values: `(end-each c (mut f))` gives each element of a list, each value of a table or what is left in a queue to an `(Ends T)` closure and ends the collection; `(end-empty c)` ends one emptied by hand, and stops the program if it is not. A collection is one of these by implementing `Ending` |
 | `safe.par` | `(par (f a…) (g b…))`: two calls at once, on two threads |
-| `safe.thread` | `(spawn (f a…))` starts a thread and gives a `(Task R)`: `Task::join`, `Task::detach`. `(spawn-do (f a…))` starts a function that returns nothing and gives a `(Task Done)` |
-| `safe.sync` | `(Arc T)`, an owner with many holders; `(Mutex T)` and `with-lock`; `(RwLock T)`, read by many or written by one: `read`, `write`; `Condvar`: `Guard::wait`, `notify-one`, `notify-all`; `(Channel T)`, a queue between threads: `send!`, `recv`, `close!`, `clone` |
+| `safe.thread` | `(spawn (f a…))` starts a thread and gives a `(Task R)`: `Task::join`, `Task::detach`. A task of a linear result is linear: joined, never detached or dropped. `(spawn-do (f a…))` starts a function that returns nothing and gives a `(Task Done)` |
+| `safe.sync` | `(Arc T)`, an owner with many holders; `(Mutex T)` and `with-lock`; `(RwLock T)`, read by many or written by one: `read`, `write`; `Condvar`: `Guard::wait`, `notify-one`, `notify-all`; `(Channel T)`, a queue between threads: `send!`, `recv`, `close!`, `clone`. A queue of linear values sends with `offer!`, which gives a value back when the queue is closed rather than drop it, and is ended as `safe.end` says |
 | `safe.local` | `(deflocal NAME TYPE INIT)`, a value each thread has its own of; `with-local` and `with-local-ref` lend this thread's |
 
 `Vec`, `Str`, `Box`, `Map` and `Arc` implement `Clone` (element by element, or for
@@ -361,7 +362,9 @@ of a scope, by a `set!` over it, thrown away as a statement, left behind by a
 `break` or a return, or moved on only some of the ways that reach a join. What
 holds one is linear too: an `Option`, a struct with such a field, a collection
 of them. Named destructors, a `commit` and a `rollback` say, are functions that
-end in `destroy`. A linear type is an owner, so one made of plain data has a drop
+end in `destroy`. A closure called once, `(lambda-once Undo [t] [] (rollback
+t))`, owns what it captured and is given it by its call, so it may end it; one
+that captured something linear is linear itself. A linear type is an owner, so one made of plain data has a drop
 of its own (Coil would copy it otherwise), and only its own module may say it
 is linear. These are Mojo's explicitly destroyed types (`@explicit_destroy`).
 A type may say how one of it is ended, `(defstruct Thread :safe/ends "call
@@ -373,10 +376,14 @@ Generics follow Mojo too: every type parameter may stand for a linear type, and
 a generic whose body drops a T says `[(T Droppable)]`. That is Mojo's
 `ImplicitlyDestructible`, and no linear type is given to such a T.
 `(defn keep [T] [(x T)] (-> T) x)` takes a `Tx`, and
-`(defn toss [(T Droppable)] [(x T)] (-> i64) 0)` does not. The collections drop
-what they hold, so `Vec`, `Box`, `Map`, `Pool`, `Arc` and `Channel` are
-`Droppable` in their element, and a generic over one of them says so too. An
-allocator parameter `(A Alloc)` is droppable without saying it: only
+`(defn toss [(T Droppable)] [(x T)] (-> i64) 0)` does not. A collection holds
+linear values too: what of it drops no element takes any T (`Vec`'s `push!` and
+`pop!`, `Map`'s `insert!`, which gives back the value it replaces, `Channel`'s
+`offer!` and `recv`, `Task`'s `join`), and only its drop, `clear!`, `set!`,
+`send!` and `detach` say `Droppable`. A collection of linear values is linear,
+and is ended by `safe.end`: `end-each` gives every element to a closure that
+ends it, as Vale's `drop_into` does, and `end-empty` ends one emptied by hand.
+An allocator parameter `(A Alloc)` is droppable without saying it: only
 `safe.alloc` implements `Alloc`, and none of its allocators is linear.
 
 `examples/linear.coil` is Mojo's examples, written in safe Coil: from Mojo's
@@ -384,9 +391,10 @@ manual a transaction committed or rolled back, generic code that passes a
 linear value through or hands it to a destructor closure, and a tally whose
 destructor moves its counters out; from Evan Ovadia's talk on linear types in
 Vale and Mojo, a thread that must be joined or detached (and a list of them,
-ended by joining each), a promise that must be kept and the future it fills, a
-container whose linear value is taken out before it ends, and a list of
-entities whose two handles keep a location map and a faction map in step:
+ended by joining each), a promise that must be kept and the future it fills
+(here a transaction promised from another thread), a task whose result is a
+transaction, joined, never dropped, and a list of entities whose two handles
+keep a location map (a `Map` of handles) and a faction map in step:
 `remove` takes both, so an entity leaves both maps or neither. The programs
 Mojo refuses are `tests/cases/bad_mojo_*.coil`, refused here with Mojo's
 messages:
@@ -554,18 +562,19 @@ run fails if the checker accepts anything the model refuses.
 checker at a time and requires `diff.py` to find a program the weakened checker
 wrongly accepts.
 
-On the model's 232 hand-written cases and 4000 random programs (seed 7), 3343
-can be written as Coil; 889 use something Coil cannot express (most often a
-closure that returns a reference, or one that borrows made where no name holds
-it). The compiler refuses 1121 of them itself. On the other 2222 the checker
-accepts nothing the model refuses: 1399 accepted by both, 798 refused by both,
-19 refused only by the checker, each for one of the differences below, and 6
-that the model refuses only for using an exclusive reference after moving it,
-which Coil never does (it lends again). All 49
+On the model's 241 hand-written cases and 4000 random programs (seed 7), 3432
+can be written as Coil; 809 use something Coil cannot express (most often a
+closure that borrows made where no name holds it, or one that returns a
+reference). The compiler refuses 1169 of them itself. On the other 2263 the
+checker accepts nothing the model refuses: 1396 accepted by both, 844 refused by
+both, 21 refused only by the checker, each for one of the differences below, and
+2 that the model refuses only for using an exclusive reference after moving it,
+which Coil never does (it lends again). 274 of the programs make a closure
+called once; of those the compiler takes, the two agree on every one. All 50
 weakenings of the checker are caught, by a hand-written case or the
 differential run.
 
-`tests/run.py` has 217 hand-written cases. The programs in `examples/` run clean
+`tests/run.py` has 221 hand-written cases. The programs in `examples/` run clean
 under `--sanitize=address`, and the threaded ones under `--sanitize=thread`.
 
 ### Where Coil and the model differ
@@ -633,7 +642,10 @@ Model programs Coil cannot express, which `diff.py` skips: `match-mut` on a
 plain-data payload (a write would change the copy), an exclusive reference
 read out of a view's field as a value, and a reference local given another
 reference (the model's `set-ref` gives one, as it gives a view local another
-view; Coil's `set!` on a reference writes through it).
+view; Coil's `set!` on a reference writes through it), and a closure called
+once passed to a function or stored (Coil writes it as the lambda's own value,
+held where it is made, which has no type to declare; hand-written cases test a
+generic taking one).
 
 ## The model
 
@@ -646,6 +658,7 @@ A small language with everything the rules are about:
 | `(view V)` | a struct with reference fields (a slice, an iterator): treated as a reference. A view may hold a view, and may name a function its drop runs (a lock, a subscript's code after its yield), which keeps its loans until its scope ends |
 | `(lam ([x τ e] …) params τ body)`, `(fnb k (τ…) τ)` | a closure that borrows what it captures: a view of those loans, exclusive when it captured something exclusively; `(apply f args…)` calls it |
 | `(lamo ([x σ e] …) params τ body)`, `(fno (τ…) τ)` | a closure that owns what it captured: storable; `(spawn-fn f)` runs one on a thread |
+| `(lam1 ([x σ e] …) params τ body)`, `(apply1 e e…)`, `(fn1 l (τ…) τ)` | a closure called once: it owns what it captured, which the call is given, so its body may end it. `l` is `lin` when it captured something linear (then it is linear), `cp` when all it captured is plain data (then it is copied), else `aff` |
 | `(: x a)` moved, `(set! (: x a) v)` | parts moved out of a variable, or out of what an exclusive parameter refers to, and given back |
 | `(out σ)`, `(out p)`, `(uninit σ)` | a parameter that fills a place holding nothing; a variable made with nothing in it |
 | `(return e τ)` | leaving a function early |
@@ -685,7 +698,7 @@ racket model/search.rkt teeth       # each rule weakened in turn: the search mus
 racket model/search.rkt teeth 20000 no-union par-split   # only those weakenings
 ```
 
-`teeth` is the check on the search itself. `rules.rkt` lists 49 ways to weaken
+`teeth` is the check on the search itself. `rules.rkt` lists 51 ways to weaken
 one rule (`mutants`), and the machine can drop its run-time check on globals.
 `teeth` fails unless a hand-written case or the search finds a program that goes
 wrong under each one.
@@ -694,7 +707,7 @@ rules refuse is generated again, so `teeth` looks through four seeds before it
 says a weakening was not found.
 
 Four seeds of 20000 programs find no counterexample under the rules as they
-are. All 50 weakenings are found at 5000 programs a seed. Two (an argument's
+are. All 52 weakenings are found at 5000 programs a seed. Two (an argument's
 loans not alive while later arguments run, a later branch's loans forgotten) are
 found only by a hand-written case that goes wrong when run: the search never
 writes a place inside an argument, and since it learned arenas it no longer

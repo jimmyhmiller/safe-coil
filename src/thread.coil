@@ -95,8 +95,10 @@
         (panic "safe: a thread could not be started"))
       (Task [R] :packet packet))))
 
-;;; The thread's last act: leave VALUE for the task, or drop it if nobody will ask.
-(defn deliver [(R Droppable)] [(raw (ptr i8)) (value R)] (-> (ptr i8))
+;;; The thread's last act: leave VALUE for the task, or drop it if nobody will
+;;; ask. Only a task of what may be dropped is detached, so a linear VALUE is
+;;; always left for `join`.
+(defn deliver :safe/destroys "value" [R] [(raw (ptr i8)) (value R)] (-> (ptr i8))
   (unsafe
     (let [packet (primitive/cast (ptr Packet) raw)]
       (alloc/free (alloc/malloc-allocator) (load (field packet slots)))
@@ -107,8 +109,9 @@
         (release [R] packet))
       (primitive/cast (ptr i8) 0))))
 
-(impl [(R Droppable)] (Task R)
-  ;;; Wait for the call to return, and take what it returned.
+(impl [R] (Task R)
+  ;;; Wait for the call to return, and take what it returned. A task of a
+  ;;; linear value is ended only so: it is neither detached nor dropped.
   (join [(task (Task R))] (-> R)
     (unsafe
       (let [packet (.packet task)]
@@ -116,8 +119,9 @@
         (Thread::join (field packet thread))
         (let [value (take! [R] (primitive/cast (ptr R) (load (field packet result))))]
           (release [R] packet)
-          value))))
+          value)))))
 
+(impl [(R Droppable)] (Task R)
   ;;; Let the thread run on by itself. What it returns is dropped.
   (detach [(task (Task R))] (-> void)
     (unsafe

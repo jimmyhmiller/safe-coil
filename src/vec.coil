@@ -1,11 +1,11 @@
 ;;; A growable list that owns its elements.
 (module safe.vec)
-(export Vec VecIn Slice SliceMut Halves Ends Ends-view Ends-own end-each)
+(export Vec VecIn Slice SliceMut Halves)
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "safe.core" :use [unsafe lend lend-mut View Each EachMut SharedView CrossThread stop-index stop-range Droppable])
 (import "safe.alloc" :use [Alloc InArena Heap Arena ArenaRef room-in release-in])
-(import "safe.fn" :use [deffn])
+(import "safe.end" :use [Ending])
 
 ;;; A list of T, in memory from A (see safe.alloc). It owns its elements: they
 ;;; are freed with it. An index out of range stops the program. A list in an
@@ -214,40 +214,23 @@
     (VecIn::slice (field v in) from to))
 
   (slice-mut :inline (Always) [(v (mut (Vec T))) (from i64) (to i64)] (-> (SliceMut T))
-    (VecIn::slice-mut (mut (field v in)) from to))
-
-  ;;; End the list V, which holds nothing: a list of linear values emptied by
-  ;;; hand. One that still holds something stops the program, as a stale
-  ;;; handle does, rather than drop what it holds.
-  (end-empty [(v (Vec T))] (-> void)
-    (unsafe
-      (let [(mut v) v]
-        (unless (= (VecIn::len (field v in)) 0)
-          (panic "safe: Vec::end-empty of a list that still holds values"))
-        (release-in [T Heap] (field (field v in) alloc) (.items (field v in)))
-        (forget v)
-        0))))
+    (VecIn::slice-mut (mut (field v in)) from to)))
 
 (impl [(T Droppable)] (Vec T)
   (clear! :inline (Always) [(v (mut (Vec T)))] (-> void)
     (VecIn::clear! (mut (field v in)))))
 
-;;; A closure that ends what it is given: what `Vec::end-each` hands each
-;;; element to.
-(deffn Ends [T] [T] void)
-
-;;; End the list V, giving each element, last first, to the closure F. A list of linear
-;;; values is ended this way: it drops none of them.
-(defn end-each [T (F (Ends T))] [(v (Vec T)) (f (mut F))] (-> void)
-  (unsafe
-    (let [(mut v) v]
-      (loop
-        (match (VecIn::pop! (mut (field v in)))
-          (Some [x] (Ends::run (mut f) x))
-          (None [] (break))))
-      (release-in [T Heap] (field (field v in) alloc) (.items (field v in)))
-      (forget v)
-      0)))
+;;; A list of linear values is ended element by element (`safe.end`).
+(impl [T] Ending (Vec T)
+  (take-next! [(v (mut (Vec T)))] (-> (Option T)) (VecIn::pop! (mut (field v in))))
+  (end-shell [(v (Vec T))] (-> void)
+    (unsafe
+      (let [(mut v) v]
+        (unless (= (VecIn::len (field v in)) 0)
+          (panic "safe: a list of linear values was ended still holding some"))
+        (release-in [T Heap] (field (field v in) alloc) (.items (field v in)))
+        (forget v)
+        0))))
 
 (impl [T] (Slice T)
   ;;; How many elements it covers.

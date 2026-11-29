@@ -4,6 +4,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "safe.core" :use [unsafe lend lend-mut stop Droppable])
+(import "safe.end" :use [Ending])
 
 ;;; One place in the table. `state` is 0 when it never held a pair, 1 while it
 ;;; holds one, 2 after its pair was removed. `key` and `value` hold values only
@@ -93,7 +94,7 @@
           (return-from :found at)))
       -1)))
 
-(impl [(K Hash Eq Droppable) (V Droppable)] (Map K V)
+(impl [(K Hash Eq Droppable) V] (Map K V)
   ;;; An empty table.
   (new [] (-> (Map K V))
     (unsafe (Map :entries (room [K V] 8) :count 0 :used 0)))
@@ -189,6 +190,28 @@
               0))))
       (alloc/free (alloc/malloc-allocator) (.entries self))
       0)))
+
+;;; A table of linear values is ended value by value (`safe.end`); the keys,
+;;; which may be dropped, go with their pairs.
+(impl [(K Droppable) V] Ending (Map K V)
+  (take-next! [(m (mut (Map K V)))] (-> (Option V))
+    (unsafe
+      (let [at (full-from m 0)]
+        (if (< at 0)
+            (None [V])
+            (let [entry (primitive/index (data (.entries m)) at)
+                  gone (take! [K] (field entry key))]
+              (store! (field entry state) 2)
+              (set! (.count m) (- (.count m) 1))
+              (Some (take! [V] (field entry value))))))))
+  (end-shell [(m (Map K V))] (-> void)
+    (unsafe
+      (let [(mut m) m]
+        (unless (= (.count m) 0)
+          (panic "safe: a table of linear values was ended still holding some"))
+        (alloc/free (alloc/malloc-allocator) (.entries m))
+        (forget m)
+        0))))
 
 ;;; `(each-entry [KEY VALUE TABLE] BODY…)`: BODY once for every pair of TABLE, in
 ;;; no particular order, with KEY and VALUE references to the pair's key and

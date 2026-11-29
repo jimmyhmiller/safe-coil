@@ -62,6 +62,9 @@
                       (format "~a-view" (closure-name τs τr))]
     [`(fno ,τs ,τr) (when (second-class? τr) (bail "a closure that returns a reference"))
                     (format "~a-own" (closure-name τs τr))]
+    ;; a closure called once is the lambda's own value, held where it is made:
+    ;; one passed or stored has no type the translation writes
+    [`(fn1 . ,_) (bail "a closure called once passed or stored")]
     [`(out ,σ) (format "(out ~a)" (coil-type σ))]
     [(? symbol? T) (symbol->string T)]
     [(list S) (type-name S)]
@@ -117,8 +120,9 @@
   (or (for/first ([d (current-decls)] #:when (and (eq? (car d) kind) (eq? (cadr d) name))) d)
       (bail "an ill-typed program")))
 
-;; Arms of different types: the rules refuse the program, and Coil takes a match
-;; used as a statement whatever its arms give.
+;; Arms (or branches) of different types: the rules refuse the program, and the
+;; Coil form agrees on a type anyway (a match used as a statement takes any
+;; arms, and a `unit` branch is written as one that gives 0).
 (define (arms-agree! τs)
   (unless (= (length (remove-duplicates τs)) 1) (bail "an ill-typed program")))
 
@@ -139,6 +143,9 @@
     [`(lam ([,_ ,τcs ,_] ...) ((,_ ,τs) ...) ,τr ,_)
      `(fnb ,(if (ormap (λ (t) (exclusive? Σ t)) τcs) 'mut 'shr) ,τs ,τr)]
     [`(lamo ,_ ((,_ ,τs) ...) ,τr ,_) `(fno ,τs ,τr)]
+    [`(lam1 ([,_ ,τcs ,_] ...) ((,_ ,τs) ...) ,τr ,_) `(fn1 ,(once-kind Σ τcs) ,τs ,τr)]
+    [`(apply1 ,e1 ,_ ...)
+     (match (type-of Σ Γ e1) [`(fn1 ,_ ,_ ,τr) τr] [_ (bail "an ill-typed program")])]
     [`(apply ,p ,_ ...)
      (match (place-type Σ Γ p)
        [`(fnb ,_ ,_ ,τr) τr]
@@ -324,6 +331,7 @@
              (value Σ (cons (cons x τ1) Γ) e2))]
     [`(seq ,e1 ,e2) (format "(do ~a ~a)" (discarded Σ Γ e1) (value Σ Γ e2))]
     [`(if0 ,e1 ,e2 ,e3)
+     (arms-agree! (list (type-of Σ Γ e2) (type-of Σ Γ e3)))
      (format "(if (= ~a 0) ~a ~a)" (plain Σ Γ e1) (value Σ Γ e2) (value Σ Γ e3))]
     [`(+ ,e1 ,e2) (format "(+ ~a ~a)" (plain Σ Γ e1) (plain Σ Γ e2))]
     [`(while ,ec ,eb)
@@ -349,6 +357,17 @@
      (format "(~a-own-of (lambda-own ~a [~a] ~a))" (closure-name τps τr) (closure-name τps τr)
              (string-join (for/list ([x xs] [e1 es]) (format "(~a ~a)" (var-name x) (plain Σ Γ e1))))
              (closure-body Σ (append (map cons xs τcs) (map cons ps τps)) ps τps body))]
+    [`(lam1 ([,xs ,τcs ,es] ...) ((,ps ,τps) ...) ,τr ,body)
+     (when (second-class? τr) (bail "a closure that returns a reference"))
+     (format "(lambda-once ~a [~a] ~a)" (closure-name τps τr)
+             (string-join (for/list ([x xs] [e1 es]) (format "(~a ~a)" (var-name x) (plain Σ Γ e1))))
+             (closure-body Σ (append (map cons xs τcs) (map cons ps τps)) ps τps body))]
+    [`(apply1 ,e1 ,es ...)
+     (match (type-of Σ Γ e1)
+       [`(fn1 ,_ ,τas ,τr)
+        (format "(~a-once::call-once ~a~a)" (closure-name τas τr) (plain Σ Γ e1)
+                (string-append* (for/list ([τa τas] [ea es]) (format " ~a" (argument Σ Γ τa ea)))))]
+       [_ (bail "an ill-typed program")])]
     [`(apply ,p ,es ...)
      (define-values (name τas place)
        (match (place-type Σ Γ p)
@@ -516,7 +535,7 @@
 (define (mentions-return? e)
   (match e
     [`(return . ,_) #t]
-    [`(,(or 'lam 'lamo) . ,_) #f]
+    [`(,(or 'lam 'lamo 'lam1) . ,_) #f]
     [(? pair?) (ormap mentions-return? e)]
     [_ #f]))
 (define (returning body text)
@@ -681,7 +700,7 @@
              "(import \"safe.global\" :use [defglobal with-ref with-mut Global])\n"
              "(import \"safe.par\" :use [par])\n"
              "(import \"safe.thread\" :use [spawn Task])\n"
-             "(import \"safe.fn\" :use [deffn lambda lambda-own])\n"
+             "(import \"safe.fn\" :use [deffn lambda lambda-own lambda-once])\n"
              closure-text
              decl-text
              main-text)

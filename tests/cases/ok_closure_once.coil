@@ -1,0 +1,20 @@
+;;; A closure called once is given what it captured: it ends a captured linear
+;;; value, is given one as an argument too, and a generic takes any closure
+;;; called once, one that owns what it captured included.
+(module case.ok-closure-once)
+(import "safe.core" :use [Linear destroy])
+(import "safe.fn" :use [deffn lambda-once lambda-own])
+(defstruct Tx :safe/ends "call `commit`" [(n i64)])
+(impl Drop Tx (drop [(self (mut Tx))] (-> void) 0))
+(impl Linear Tx)
+(deffn Finish [] [] i64)
+(defn commit [(t Tx)] (-> i64) (let [n (.n t)] (destroy t) n))
+(deffn Add [] [i64] i64)
+(defn run-once [(F Finish-once)] [(f F)] (-> i64) (Finish-once::call-once f))
+(defn main [] (-> i64)
+  (let [t (Tx :n 4)
+        f (lambda-once Finish [t] [] (commit t))
+        g (lambda-once Add [(u (Tx :n 2))] [x] (+ x (commit u)))
+        h (lambda-own Finish [(k 3)] [] k)]
+    (println "{} {} {}" (run-once f) (Add-once::call-once g 10) (run-once h))
+    0))
