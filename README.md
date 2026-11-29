@@ -194,7 +194,7 @@ operations are allowed.
 | `safe.loop` | `(for (ref x) xs …)` and `(for (mut x) xs …)` over a safe collection, each element by reference; any other `for` is Coil's |
 | `safe.fn` | `(deffn NAME [T…] [PARAM-TYPE…] RESULT)` declares a closure trait; `(lambda NAME [(ref x) (mut y) (z (ref PLACE))…] [params…] body…)` makes a closure of its own type that borrows what it captures, `(lambda-own NAME [x (y VALUE)…] [params…] body…)` one that owns them; `(NAME::run (mut f) args…)` calls either and `(NAME::call-once f args…)` calls one and drops it. `(lambda-once NAME [x (y VALUE)…] [params…] body…)` is a closure called once, `(NAME-once::call-once f args…)`: it owns what it captured and is given it by the call, so its body may end a captured value, a linear one too; one that captured something linear is linear, and called, never dropped. Every closure that owns what it captured is a `NAME-once`, so `[(F NAME-once)] [(f F)]` takes any of them. A trait from another module is used with its `NAME-view` (and `NAME-once`) imported beside it. A function takes a closure as `[(F NAME)] [(f (mut F))]`, so the call is direct, and returns the lambda it ends with as `(-> (some NAME))`. Erased, for keeping or choosing among closures: `(NAME-view-of (mut f))` is a `NAME-view` that borrows `f`; `(NAME-own-of f)` puts an owning closure on the heap as a `NAME-own`; both implement `NAME`. `(spawn (NAME-call-once f))` runs an owning closure on a thread |
 | `safe.view` | `(defview NAME [T…] [(field TYPE)…])`, a view whose fields may be references or views: `NAME::new`, `NAME::field`, `NAME::field-mut`. `(defsubscript NAME [T…] [params…] (-> (ref R) or (mut R)) before… (yield PLACE) after…)`: `NAME::open` runs `before` and gives a view of `PLACE`, read with `NAME::get` and `NAME::get-mut`; `after` runs when the view is dropped |
-| `safe.box` | `(Box T)`, an owner of one heap value: `Box::new`, `get`, `get-mut`, `into`. `(BoxIn T A)` is one in memory from the allocator A, with the same methods: `BoxIn::new-in [T A] value a` for the heap or a lease, `(BoxIn::in-arena [T] arena value)` for an arena. `(Box T)` is a `(BoxIn T Heap)` and one pointer wide |
+| `safe.box` | `(Box T)`, an owner of one heap value: `Box::new`, `get`, `get-mut`, `into`. `(BoxIn T A)` is one in memory from the allocator A, with the same methods: `BoxIn::new-in [T A] value a` for the heap or a lease, `(BoxIn::in-arena [T] arena value)` for an arena. `(Box T)` is a `(BoxIn T Heap)` and one pointer wide. That pointer is a `(nonnull T)`, so a sum of one empty variant and one holding a box has no tag: `(Option (Box T))` is one pointer, and a tree of boxes is as small as Rust's |
 | `safe.own` | `(own Trait value)` makes an `(Own (dyn Trait))`, an owned trait object: a value of any type that implements the trait, on the heap, dropped as its own type drops. `(Own::get-mut (mut o))` lends the `(dyn Trait)` |
 | `safe.maybe` | `(Maybe T)` and `(MaybeMut T)`: a reference or nothing, for a lookup's result (Coil keeps references out of `Option`). `Maybe::found`, `Maybe::nothing`, `found?`, `get`; `(if-found [x m] then else)`, `when-found`, `if-found-mut`. It is a view: it keeps what it was found in lent |
 | `safe.pool` | `(Pool T)`, a collection that owns its elements, and `(Handle T)`, plain data checked when it is used: `insert!`, `remove!`, `at`, `at-mut`, `live?`, `len`, `handles` |
@@ -494,39 +494,42 @@ both sides to the same rules:
   twin's. The time is the median CPU time (user + system, from `wait4`) the
   program itself used. The median wall time is printed beside it.
 
-On an Apple M-series machine (coil f2196ec9 with LLVM 23.1; rustc 1.96.0 with
+On an Apple M-series machine (coil b3972949 with LLVM 23.1; rustc 1.96.0 with
 LLVM 22.1.2). Time is the median CPU time of 15 runs, from two runs of the
 script. Cycles and instructions are from `/usr/bin/time -l`, which counts only
 the program's own:
 
 | Program | What it exercises | Coil/Rust time | cycles | instructions |
 |---|---|---|---|---|
-| `binary_trees` | allocation and drop through `Box` | 1.09–1.10 | 1.09 | 1.06 |
-| `fannkuch` | indexed reads and writes in a `Vec` | 1.05–1.06 | 1.05 | 1.17 |
-| `nbody` | floats in a `Vec` of structs changed in place | 1.07–1.13 | 1.03 | 1.04 |
-| `spectral_norm` | float `Vec`s in nested loops | 0.90–0.97 | 0.97 | 1.40 |
-| `word_count` | strings, FNV-1a hashing and a `Map` that owns its keys | 0.87–0.96 | 0.97 | 0.82 |
+| `binary_trees` | allocation and drop through `Box` | 0.96–1.00 | 0.98 | 0.99 |
+| `fannkuch` | indexed reads and writes in a `Vec` | 1.02–1.03 | 1.05–1.08 | 1.17 |
+| `nbody` | floats in a `Vec` of structs changed in place | 1.07–1.08 | 0.97–1.06 | 1.03 |
+| `spectral_norm` | float `Vec`s in nested loops | 0.93–0.97 | 0.92 | 1.40 |
+| `word_count` | strings, FNV-1a hashing and a `Map` that owns its keys | 0.95–0.96 | 0.86–0.96 | 0.82 |
 
 Other work shared the machine while these ran, so the times are noisy. The
 cycle counts are the steadier measure.
 
 Where Coil is slower, and why:
 
-- **`binary_trees`: Rust's enum is smaller.** Rust stores `Tree::Leaf` as a
-  null `Box`, so a `Tree` is 16 bytes. Coil's sum has a tag of its own and is
-  24, which the allocator rounds to 32, so every node takes twice the memory
-  (35 MB at peak against 19). Given an explicit tag (`#[repr(C)]`, 24 bytes),
-  the same Rust program takes 15% longer than it does now, and longer than
-  Coil.
 - **`fannkuch`: Rust knows the lengths.** The flip loop is the same
   instruction for instruction. Rust's inliner pulls `filled` into `main`, so
   it knows each `Vec` holds 10 elements and unrolls the copy and the rotation
   around the flips. LLVM unrolls Coil's `filled` into ten pushes, which leaves
   it too large to inline.
-- **`nbody`: within the noise.** Cycles differ by 3%.
+- **`nbody`: within the noise.** Its cycles came out on either side of Rust's.
 
-Measuring these turned up three costs in the libraries, now fixed:
+Measuring these turned up four costs, now fixed:
 
+- **A `Tree` was half again as big as Rust's.** Rust stores `Tree::Leaf` as a
+  null `Box`, so a `Tree` is 16 bytes. Coil's sum had a tag of its own and was
+  24, which the allocator rounds to 32, so every node took twice the memory
+  (35 MB at peak against 19). Coil now has `(nonnull T)`, a pointer that is
+  never 0, and a sum of one empty variant and one holding such a pointer uses
+  that 0 as its empty variant in place of a tag (Coil `b3972949`). A `Box`
+  holds a `(nonnull T)`, so `Tree` is 16 bytes, and the two programs peak at
+  19 MB each. Given an explicit tag (`#[repr(C)]`, 24 bytes), the Rust program
+  took 15% longer.
 - Coil printed an integer by recursing once per digit, with a call through the
   `Writer` for each. It now writes the digits from a stack buffer in one call
   (Coil `f2196ec9`).

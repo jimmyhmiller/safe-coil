@@ -199,7 +199,12 @@
   (or (head-is? t `dyn) (primitive/code-sym? (primitive/code-dyn-trait t))))
 
 (defn raw-type? [(t Code)] (-> bool)
-  (or (head-is? t `ptr) (head-is? t `slice) (head-is? t `fnptr) (head-is? t `dyn)))
+  (or (raw-pointer? t) (head-is? t `slice) (head-is? t `fnptr) (head-is? t `dyn)))
+
+;;; A raw pointer: `(ptr T)`, or `(nonnull T)`, one that is never null. Following
+;;; either is `unsafe`; the second only says it is not null.
+(defn raw-pointer? [(t Code)] (-> bool)
+  (or (head-is? t `ptr) (head-is? t `nonnull)))
 
 (defn pointee [(t Code)] (-> Code)
   (if (ref-type? t) (get t 1) t))
@@ -1057,7 +1062,7 @@
 (defn eval-mut [(cx (mut Cx)) (e Code)] (-> Res)
   (let [q (place-of (mut cx) (get e 1))
         ; a field of `self` is typed as a pointer to it: what it holds is the field
-        held (if (and (trusted-field? (mut cx) (get e 1)) (head-is? (type-of (get e 1)) `ptr))
+        held (if (and (trusted-field? (mut cx) (get e 1)) (raw-pointer? (type-of (get e 1))))
                  (get (type-of (get e 1)) 1)
                  (pointee (type-of (get e 1))))]
     ; a field that is a view is lent like any place: a view is never stored, so
@@ -1573,7 +1578,7 @@
 (defn check-trait-self! [(cx (mut Cx)) (e Code) (signature Code)] (-> i64)
   (if (and (primitive/code-list? signature) (> (len signature) 3)
            (primitive/code-list? (get signature 0)) (> (len (get signature 0)) 0)
-           (head-is? (get (get signature 0) 0) `ptr)
+           (raw-pointer? (get (get signature 0) 0))
            (> (len e) 1))
       (let [(mut at) 1]
         (while (and (< at (len e)) (type-arguments? (get e at))) (set! at (+ at 1)))
@@ -2050,7 +2055,7 @@
    ;; what a trait's method works on is the type's own: `(Step::run (mut f) …)`
    ;; takes `(ptr Self)`, which the call gives as the closure's own type
    (and (primitive/code-list? param) (= (len param) 2)
-        (or (ref-type? param) (form-is? param `ptr))
+        (or (ref-type? param) (or (form-is? param `ptr) (form-is? param `nonnull)))
         (or (= (meta/source (get param 1)) "Self")
             (primitive/code-eq (get param 1) (pointee (type-of arg)))))
    (closure-param-accepts? cx pairs param arg)))
@@ -2112,7 +2117,7 @@
               (if (and (primitive/code-list? p) (= (len p) 2) (primitive/code-sym? (get p 0)))
                   (let [t (written-type (get p 1))
                         ; a trait method's `(ptr Self)`: an exclusive reference
-                        self (and (= k 0) (head-is? t `ptr) (primitive/code-list? self-type)
+                        self (and (= k 0) (raw-pointer? t) (primitive/code-list? self-type)
                                   (> (len self-type) 0) (primitive/code-eq (get t 1) (written-type (get self-type 0))))
                         excl (or (head-is? t `mut) (dyn-type? t) self)
                         serial (push-local! (mut cx) (get p 0) (or (ref-type? t) (dyn-type? t) self))]
@@ -2424,17 +2429,17 @@
 (defn linear-for-droppable? [(g Generics) (param Code) (t Code) (drops Code)] (-> bool)
   (cond ; an owner given by value travels by address: its type is seen as
         ; `(mut T)` where the parameter says T
-        (and (primitive/code-list? t) (= (len t) 2) (or (ref-type? t) (head-is? t `ptr))
+        (and (primitive/code-list? t) (= (len t) 2) (or (ref-type? t) (raw-pointer? t))
              (not (and (primitive/code-list? param) (= (len param) 2)
-                       (or (ref-type? param) (head-is? param `ptr) (head-is? param `slice)))))
+                       (or (ref-type? param) (raw-pointer? param) (head-is? param `slice)))))
           (linear-for-droppable? g param (get t 1) drops)
         (and (primitive/code-sym? param) (name-in? param drops)) (linear? g t `())
         ; a reference or pointer parameter, given the value or a pointer to it
         (and (primitive/code-list? param) (= (len param) 2)
-             (or (ref-type? param) (head-is? param `ptr) (head-is? param `slice)))
+             (or (ref-type? param) (raw-pointer? param) (head-is? param `slice)))
           (linear-for-droppable? g (get param 1)
                                  (if (and (primitive/code-list? t) (= (len t) 2)
-                                          (or (ref-type? t) (head-is? t `ptr) (head-is? t `slice)))
+                                          (or (ref-type? t) (raw-pointer? t) (head-is? t `slice)))
                                      (get t 1)
                                      t)
                                  drops)

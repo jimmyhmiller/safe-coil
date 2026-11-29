@@ -84,7 +84,9 @@
 ;;; `with-mut`.
 (defn defglobal [(name Code) (type Code) (init Code)] (-> Code)
   (let [cell (primitive/fresh-identifier "cell")]
-    `(do (def ~cell (primitive/alloc-static (Cell ~type) (primitive/zeroed (Cell ~type))))
+    ; static storage with no initializer is zero: no borrowers, not yet filled,
+    ; and a value that is not there until `fill!` writes it
+    `(do (def ~cell (primitive/alloc-static (Cell ~type)))
          (defn ~name [] (-> (Global ~type))
            (let [global (unsafe (Global :cell ~cell))]
              (when (first-use? global) (fill! global ~init))

@@ -9,7 +9,7 @@
 ;;; A value of type T in memory from A, freed when its box leaves scope. A box
 ;;; cannot be copied: naming one moves it. A box in an arena, `(BoxIn T
 ;;; ArenaRef)`, is a view: it keeps the arena lent while it lives.
-(defstruct BoxIn [T A] [(at (ptr T)) (alloc A)])
+(defstruct BoxIn [T A] [(at (nonnull T)) (alloc A)])
 
 (impl [T] View (BoxIn T ArenaRef))
 
@@ -21,9 +21,11 @@
 (defstruct Box [T] [(in (BoxIn T Heap))])
 
 ;;; Room for one T from A, holding VALUE.
-(defn put :inline (Always) [T (A Alloc)] [(a (ref A)) (value T)] (-> (ptr T))
+(defn put :inline (Always) [T (A Alloc)] [(a (ref A)) (value T)] (-> (nonnull T))
+  ; `room-in` stops the program when memory runs out, and gives a zero-sized T its
+  ; alignment as an address: what it gives is never null
   (unsafe
-    (let [at (data (room-in [T A] a 1))]
+    (let [at (cast (nonnull T) (data (room-in [T A] a 1)))]
       (store! at value)
       at)))
 
@@ -63,7 +65,7 @@
   ;;; box never drops it (see safe.alloc's InArena).
   (in-arena :safe/keeps "value" [(arena (ref Arena)) (value T)] (-> (BoxIn T ArenaRef))
     (unsafe
-      (let [at (data (room-in-arena [T] arena 1))]
+      (let [at (cast (nonnull T) (data (room-in-arena [T] arena 1)))]
         (store! at value)
         (BoxIn :at at :alloc (Arena::lend arena))))))
 

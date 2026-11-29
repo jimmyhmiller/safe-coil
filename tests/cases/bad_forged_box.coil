@@ -3,5 +3,5 @@
 (import "safe.box" :use [Box BoxIn])
 (import "safe.alloc" :use [Heap])
 (defn main [] (-> i64)
-  (let [b (Box :in (BoxIn :at (primitive/cast (ptr i64) 16) :alloc (Heap)))]
+  (let [b (Box :in (BoxIn :at (primitive/cast (nonnull i64) 16) :alloc (Heap)))]
     (primitive/load (Box::get b))))

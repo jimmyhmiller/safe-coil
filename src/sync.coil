@@ -16,8 +16,9 @@
     (Some [m] m)
     (None [] (panic "safe: out of memory"))))
 
-(defn one [T] [] (-> (ptr T))
-  (unsafe (data (must (alloc/alloc [T] (alloc/malloc-allocator) 1)))))
+(defn one [T] [] (-> (nonnull T))
+  ; `must` stops the program when there is no memory, so what it gives is never null
+  (unsafe (cast (nonnull T) (data (must (alloc/alloc [T] (alloc/malloc-allocator) 1))))))
 
 (defn free-one [T] [(at (ptr T))] (-> void)
   (unsafe
@@ -37,7 +38,7 @@
 ;;; One holder of a shared value. `Arc::clone` makes another, for another thread
 ;;; or another owner; the value is freed when its last holder is. A holder lends
 ;;; the value shared only, so what changes behind an `Arc` is a `Mutex`.
-(defstruct Arc [T] [(held (ptr (Held T)))])
+(defstruct Arc [T] [(held (nonnull (Held T)))])
 
 (impl [T] (Arc T)
   ;;; VALUE, held by one `Arc`.
