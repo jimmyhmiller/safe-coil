@@ -17,6 +17,12 @@
   (new [] (-> Str)
     (Str :bytes (Vec::new [u8])))
 
+  ;;; An empty string with room for N bytes before it grows.
+  (with-capacity [(n i64)] (-> Str)
+    (let [(mut s) (Str::new)]
+      (Vec::reserve! (mut (.bytes s)) n)
+      s))
+
   ;;; A copy of TEXT.
   (from [(text (slice u8))] (-> Str)
     (let [(mut s) (Str::new)]

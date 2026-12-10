@@ -1511,7 +1511,10 @@
                                         (closure-accepts? cx closure-params param arg)))
               (check-crossing! cx e name arg)
               (check-par-result! cx e arg)
-              (check-dyn-argument! (mut cx) arg param)
+              (check-dyn-argument! (mut cx) arg param
+                                   (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                        (= (- i 1 before) 0)
+                                        (self-param? param)))
               (when (linear-for-droppable? (generics-of cx) param (type-of arg) drop-params)
                 (fail! arg "safe: this is linear, and the callee may drop what this parameter is given (its type parameter is bounded Droppable)"))
               (when (match destroys
@@ -1632,8 +1635,16 @@
       (fail! value "safe: a trait object is stored; it is an exclusive reference: a local, an argument or a result")
       0))
 
-(defn check-dyn-argument! [(cx (mut Cx)) (arg Code) (param Code)] (-> i64)
-  (if (and (dyn-value? (mut cx) arg) (not (dyn-type? param)) (not (primitive/code-eq param `unknown)))
+;;; Is the parameter type T the trait's own `Self`, or a pointer or reference to it?
+(defn self-param? [(t Code)] (-> bool)
+  (or (primitive/code-eq t `Self)
+      (and (primitive/code-list? t) (= (len t) 2) (primitive/code-eq (get t 1) `Self))))
+
+;;; A trait object goes only where a `(dyn …)` is asked for. The receiver of a
+;;; method called through one (RECEIVER) is the exception: the call dispatches
+;;; on it, and the method is given the object it holds, not the trait object.
+(defn check-dyn-argument! [(cx (mut Cx)) (arg Code) (param Code) (receiver bool)] (-> i64)
+  (if (and (dyn-value? (mut cx) arg) (not receiver) (not (dyn-type? param)) (not (primitive/code-eq param `unknown)))
       (fail! arg "safe: a trait object is passed where it could be stored; it can only be a local, an argument declared (dyn …), or a result")
       0))
 
