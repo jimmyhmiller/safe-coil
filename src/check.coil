@@ -790,7 +790,13 @@
                     (do (fail! e "safe: internal error: no local in scope has this name") `())))
               `())
         (field-form? e)
-          (let [base (place-of (mut cx) (field-base e))]
+          (let [b (field-base e)
+                ; a field of a name the compiler binds nothing to would be no place,
+                ; so a loan on it would go unseen: say so rather than let it through
+                _ (when (and (primitive/code-sym? b) (= (primitive/binding-of b) 0)
+                             (not (primitive/code-eq b `self)))
+                    (fail! b "safe: internal error: the compiler binds nothing to this name, so the loans on its field cannot be followed"))
+                base (place-of (mut cx) b)]
             (if (and (= (len base) 1)
                      (or (not (raw-held? (type-of (field-base e)))) (trusted-base? (mut cx) (field-base e))))
                 `((fld ~(get base 0) ~(field-name e)))

@@ -708,11 +708,12 @@ Found by the differential run:
   the model gives it; a lambda made anywhere else has no name to be erased from,
   and the program is not written as Coil. Closures given to generic functions
   are tested by the hand-written cases.
-- **A view of what is in an arena is not put in an arena when it has a drop.**
-  Coil moves a view that gives exclusive access only if its type has a `Drop`,
-  and the translation gives such a view an empty one. What is put in an arena
-  is never dropped, so the checker lets in no type with a drop of its own,
-  though that drop does nothing.
+- **A view is moved by a drop, or by what it holds.** Coil moves a view that
+  gives exclusive access only if its type has a `Drop` or holds an owner. The
+  translation gives one that holds only references an empty `Drop`; one that
+  holds a box in an arena is moved already, as the box is, and gets none, so it
+  may be put in an arena as the model lets it. What is put in an arena is never
+  dropped, so the checker lets in no type with a drop of its own.
 - **`par` takes a view only by reference, and only one that may cross
   threads.** The model lets a view be an argument of a `par` call. `safe.par`
   passes each argument through a type parameter, which the checker never lets a
