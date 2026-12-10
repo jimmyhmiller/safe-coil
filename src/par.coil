@@ -21,7 +21,7 @@
 (import "coil.alloc" :as alloc)
 (import "coil.thread" :use [Thread])
 (import "coil.meta" :as meta)
-(import "coil.str" :use [substr])
+(import "coil.string" :use *)
 (import "safe.core" :use [unsafe lend lend-mut move])
 
 ;;; A call running on its own thread, and the addresses of its arguments.
@@ -83,7 +83,7 @@
 
 ;;; ---- the macro ---------------------------------------------------------------
 
-(defn headed? [(form Code) (name (slice u8))] (-> bool)
+(defn headed? [(form Code) (name String)] (-> bool)
   (and (primitive/code-list? form)
        (> (len form) 0)
        (primitive/code-sym? (get form 0))
@@ -91,7 +91,7 @@
              n (len name)]
          (or (= text name)
              (and (> (len text) n)
-                  (= (substr text (- (len text) n) (len text)) name)
+                  (= (sub text (- (len text) n) (len text)) name)
                   (= (get text (- (len text) n 1)) #\/))))))
 
 ;;; Is FORM a place as written: a name, or a field of one?
@@ -132,7 +132,9 @@
     (for i (range (first-argument first) (len first))
       (let [arg (get first i)
             name (primitive/fresh-identifier "argument")
-            type (primitive/fresh-identifier "A")
+            ; a type parameter's name of its own: type parameters are told
+            ; apart by spelling, so fresh identifiers alike in it would clash
+            type (primitive/fresh-identifier (unsafe (format (meta/expansion-allocator) "A{}" i)))
             parameter (primitive/fresh-identifier "parameter")]
         (push! (mut type-names) type)
         (cond (headed? arg "mut")

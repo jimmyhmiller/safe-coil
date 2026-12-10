@@ -34,7 +34,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.phase" :as phase)
 (import "coil.meta" :as meta)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.cc" :as cc)
 (import "safe.core" :use [unsafe lend lend-mut View QuietDrop SharedView Droppable])
 (import "safe.mem" :as mem)
@@ -94,7 +94,7 @@
 ;;; ---- the closure trait and its erased forms -------------------------------------
 
 ;;; NAME with SUFFIX added, bound where NAME is: the user's module.
-(defn name+ [(name Code) (suffix (slice u8))] (-> Code)
+(defn name+ [(name Code) (suffix String)] (-> Code)
   (primitive/datum->syntax name (primitive/code-symbol name suffix)))
 
 ;;; A type parameter list to splice in: nothing when there are none.
@@ -259,7 +259,7 @@
 
 ;;; ---- the transform --------------------------------------------------------------
 
-(defn head-named? [(f Code) (text (slice u8))] (-> bool)
+(defn head-named? [(f Code) (text String)] (-> bool)
   (and (primitive/code-list? f) (> (len f) 0) (primitive/code-sym? (get f 0))
        (= (meta/source (get f 0)) text)))
 
@@ -306,20 +306,16 @@
             false)
         :else false))
 
-(defn type-of-or-fail [(node Code) (what (slice u8))] (-> Code)
+(defn type-of-or-fail [(node Code) (what String)] (-> Code)
   (match (primitive/type-of node)
     (primitive/TypeIs [t] t)
     (_ (do (primitive/report node (text3 "lambda: the type of " what " is not known; a closure captures a place whose type the compiler has settled"))
            `unknown))))
 
 ;; The transform's text: Coil's own string buffers, which take raw memory.
-(defn text3 [(a (slice u8)) (b (slice u8)) (c (slice u8))] (-> (slice u8))
+(defn text3 [(a String) (b String) (c String)] (-> String)
   (unsafe
-    (let [(mut sb) (StrBuf::new (meta/expansion-allocator))]
-      (push-str! (mut sb) a)
-      (push-str! (mut sb) b)
-      (push-str! (mut sb) c)
-      (str sb))))
+    (format (meta/expansion-allocator) "{}{}{}" a b c)))
 
 ;;; What the transform carries through a module: the forms it adds, and how
 ;;; many lambdas it has made.
@@ -346,7 +342,7 @@
         view-head (if (primitive/code-list? witness) (get witness 0) witness)
         view-text (meta/source view-head)
         trait-head (primitive/datum->syntax view-head
-                                            (primitive/code-symbol (substr view-text 0 (- (len view-text) 5))))
+                                            (primitive/code-symbol (sub view-text 0 (- (len view-text) 5))))
         ; the closure's parameter and result types, from its erased form's
         ; function pointer: `(fnptr CC [(ptr u8) PARAM…] RESULT)`
         tramp-type (primitive/code-field-type witness 1)
@@ -444,22 +440,12 @@
         `(~name ~@impl-tps ~@inits))))))
 
 ;;; The word TEXT as the module record MODULE's own code would spell it.
-(defn in-module [(module Code) (text (slice u8))] (-> Code)
+(defn in-module [(module Code) (text String)] (-> Code)
   (primitive/datum->syntax (get module 0) (primitive/code-symbol text)))
 
 ;;; N, not negative, in decimal.
-(defn int-text [(n i64)] (-> (slice u8))
-  (unsafe
-    (let [(mut sb) (StrBuf::new (meta/expansion-allocator))]
-      (push-digits! (mut sb) n)
-      (str sb))))
-
-(defn push-digits! [(sb (mut StrBuf)) (n i64)] (-> void)
-  (unsafe
-    (when (>= n 10) (push-digits! (mut sb) (/ n 10)))
-    (let [d (% n 10)]
-      (push-str! (mut sb) (substr "0123456789" d (+ d 1))))
-    0))
+(defn int-text [(n i64)] (-> String)
+  (unsafe (format (meta/expansion-allocator) "{}" n)))
 
 ;;; F with every marker in it replaced, inside definitions whose type
 ;;; parameters are SCOPE.
@@ -612,12 +598,5 @@
                  (contains? (meta/source (get f 1)) "--lambda"))
         (set! n (+ n 1))))
     n))
-
-(defn contains? [(text (slice u8)) (part (slice u8))] (-> bool)
-  (unsafe
-    (block :found
-      (for [i 0 (+ (- (len text) (len part)) 1)]
-        (when (= (substr text i (+ i (len part))) part) (return-from :found true)))
-      false)))
 
 (transform closures :modules (phase/OwnModules))

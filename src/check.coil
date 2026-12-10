@@ -20,7 +20,7 @@
 (import "coil.slice" :as slice)
 (import "coil.meta" :as meta)
 (import "coil.arraylist" :use [ArrayList])
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 
 ;;; ---- the state of one function's check ------------------------------------
 
@@ -96,17 +96,14 @@
 
 ;;; ---- small things ------------------------------------------------------------
 
-(defn fail! [(node Code) (message (slice u8))] (-> i64)
+(defn fail! [(node Code) (message String)] (-> i64)
   (primitive/report node message)
   0)
 
-(defn text2 [(a (slice u8)) (b (slice u8))] (-> (slice u8))
-  (let [(mut sb) (StrBuf::new (meta/expansion-allocator))]
-    (push-str! (mut sb) a)
-    (push-str! (mut sb) b)
-    (str sb)))
+(defn text2 [(a String) (b String)] (-> String)
+  (format (meta/expansion-allocator) "{}{}" a b))
 
-(defn text3 [(a (slice u8)) (b (slice u8)) (c (slice u8))] (-> (slice u8))
+(defn text3 [(a String) (b String) (c String)] (-> String)
   (text2 (text2 a b) c))
 
 (defn head-is? [(e Code) (name Code)] (-> bool)
@@ -121,7 +118,7 @@
         (mut start) 0]
     (for [i 0 (len text)]
       (when (and (= (get text i) #\/) (< (+ i 1) (len text))) (set! start (+ i 1))))
-    (primitive/code-symbol (substr text start (len text)))))
+    (primitive/code-symbol (sub text start (len text)))))
 
 ;;; Is E a form whose head spells the core form or primitive NAME, under any alias
 ;;; of its module? The compiler reads these heads itself, so no function of the
@@ -316,7 +313,7 @@
                (mut dot) -1]
            (for [i 0 (len text)]
              (when (= (get text i) #\.) (set! dot i)))
-           (and (> dot 0) (name-in? (primitive/code-symbol (substr text 0 dot)) (.user cx)))))))
+           (and (> dot 0) (name-in? (primitive/code-symbol (sub text 0 dot)) (.user cx)))))))
 
 (defn raw-parts? [(cx (ref Cx)) (t Code) (depth i64) (inside bool)] (-> bool)
   (match (primitive/code-type-shape t)
@@ -463,6 +460,13 @@
          (primitive/bound-identifier=? name binder)
          (not (same-occurrence? name binder)))))
 
+;;; Does a match arm's pattern vector PATTERN bind BINDER?
+(defn pattern-binds? [(pattern Code) (binder Code)] (-> bool)
+  (block :binds
+    (for b (iter pattern)
+      (when (binds? b binder) (return-from :binds true)))
+    false))
+
 ;;; The parts of the form CODE that can name BINDER's binding: all of them,
 ;;; unless CODE binds the same identifier again. In a `let` (the checker sees
 ;;; `let*`, what it expands to) that is the
@@ -494,10 +498,7 @@
             (for [i 2 (len code)]
               (let [arm (get code i)]
                 (unless (and (primitive/code-list? arm) (> (len arm) 1) (primitive/code-vector? (get arm 1))
-                             (block :binds
-                               (for b (iter (get arm 1))
-                                 (when (binds? b binder) (return-from :binds true)))
-                               false))
+                             (pattern-binds? (get arm 1) binder))
                   (push! (mut out) arm))))
             `(~@out))
         :else code))
@@ -606,7 +607,7 @@
       (fail! node "safe: this is read while it is lent exclusively")
       0))
 
-(defn check-write! [(cx (ref Cx)) (node Code) (q Code) (what (slice u8))] (-> i64)
+(defn check-write! [(cx (ref Cx)) (node Code) (q Code) (what String)] (-> i64)
   (if (lent? cx q true)
       (fail! node (text3 "safe: this is " what " while it is lent"))
       0))
@@ -741,7 +742,7 @@
 (defn raw-ok? [(cx (ref Cx)) (node Code)] (-> bool)
   (or (.unsafe cx) (trusted? node)))
 
-(defn need-unsafe! [(cx (ref Cx)) (node Code) (what (slice u8))] (-> i64)
+(defn need-unsafe! [(cx (ref Cx)) (node Code) (what String)] (-> i64)
   (if (raw-ok? cx node)
       0
       (fail! node (text3 "safe: " what " is allowed only inside (unsafe …)"))))
@@ -804,7 +805,7 @@
 (defn field-name [(e Code)] (-> Code)
   (if (form-is? e `field)
       (get e 2)
-      (primitive/code-symbol (substr (meta/source (get e 0)) 1 (len (meta/source (get e 0)))))))
+      (primitive/code-symbol (sub (meta/source (get e 0)) 1 (len (meta/source (get e 0)))))))
 
 ;;; The place Q is used as NODE says, by a consumer that wants WANT.
 (defn use-place [(cx (mut Cx)) (node Code) (q Code) (want Want)] (-> Res)
@@ -1233,7 +1234,7 @@
               (mut start) 0]
           (for [i 0 (len text)]
             (when (and (= (get text i) #\.) (< (+ i 1) (len text))) (set! start (+ i 1))))
-          (primitive/code-symbol (substr text start (len text))))
+          (primitive/code-symbol (sub text start (len text))))
         `unknown-type)))
 
 ;;; A view is passed only where the callee asked for that view by name. A
@@ -1870,7 +1871,7 @@
 
 ;;; The text of the `:safe/borrows` among the forms PARTS from FROM up to TO,
 ;;; read as `:key value` pairs, if there is one.
-(defn annotation-in [(parts Code) (from i64) (to i64) (key (slice u8))] (-> (Option (slice u8)))
+(defn annotation-in [(parts Code) (from i64) (to i64) (key String)] (-> (Option String))
   (block :found
     (let [(mut i) from]
       (while (< (+ i 1) to)
@@ -1880,10 +1881,10 @@
                      (primitive/code-string? (get parts (+ i 1))))
             (return-from :found (Some (primitive/code-str (get parts (+ i 1)))))))
         (set! i (+ i 1))))
-    (None [(slice u8)])))
+    (None [String])))
 
 ;;; Is NAME one of the space-separated words of TEXT?
-(defn word-of? [(text (slice u8)) (name (slice u8))] (-> bool)
+(defn word-of? [(text String) (name String)] (-> bool)
   (block :found
     (let [(mut start) 0]
       (for i (range 0 (+ (len text) 1))
@@ -1896,7 +1897,7 @@
 ;;; The `:safe/borrows` of the function NAME, if it has one.
 ;;; For each parameter of PARAMS, a definition's parameter vector, whether the
 ;;; `:safe/borrows` TEXT names it: `(t f …)`.
-(defn borrow-flags [(params Code) (text (slice u8))] (-> Code)
+(defn borrow-flags [(params Code) (text String)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
     (for p (iter params)
       (push! (mut out)
@@ -1907,7 +1908,7 @@
     `(~@out)))
 
 ;;; TEXT after its last `.`: `at` for `safe.map.at`.
-(defn last-segment [(text (slice u8))] (-> (slice u8))
+(defn last-segment [(text String)] (-> String)
   (let [(mut start) 0]
     (for [i 0 (len text)]
       (when (= (get text i) #\.) (set! start (+ i 1))))
@@ -1915,7 +1916,7 @@
 
 ;;; The name of the type a method takes first, as its last segment: `Map` for
 ;;; `(ref (safe.map.Map K V))`.
-(defn receiver-name [(t Code)] (-> (slice u8))
+(defn receiver-name [(t Code)] (-> String)
   (let [inner (if (or (head-is? t `ref) (head-is? t `mut)) (get t 1) t)
         head (if (and (primitive/code-list? inner) (> (len inner) 0)) (get inner 0) inner)]
     (if (primitive/code-sym? head) (last-segment (meta/source head)) "")))
@@ -1978,7 +1979,7 @@
 
 ;;; The callee's annotation KEY, as one flag per parameter: does the annotation
 ;;; name it?
-(defn callee-flags [(kind primitive/DeclKind) (module Code) (name Code) (signature Code) (key (slice u8))] (-> (Option Code))
+(defn callee-flags [(kind primitive/DeclKind) (module Code) (name Code) (signature Code) (key String)] (-> (Option Code))
   (match (callee-form kind module name signature)
     (Some [found]
       (let [form (get found 0)
@@ -1989,7 +1990,7 @@
                    (primitive/FunctionDecl []
                      (match (meta/annotations name)
                        (primitive/Answer [pairs] (annotation-in pairs 0 (len pairs) key))
-                       (_ (None [(slice u8)]))))
+                       (_ (None [String]))))
                    (_ (annotation-in form (primitive/code-int (get found 1)) (- arrow 1) key)))]
         (match text
           (Some [words] (Some (borrow-flags (get form (- arrow 1)) words)))
@@ -2318,7 +2319,7 @@
 
 ;;; The paths of MOVED (`a`, `a.b`, as symbols) inside the field NAME, relative
 ;;; to it; `whole` alone when the field itself was moved.
-(defn moved-in [(moved Code) (name (slice u8))] (-> Code)
+(defn moved-in [(moved Code) (name String)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
     (block :done
       (for m (iter moved)
@@ -2374,18 +2375,18 @@
 
 ;;; What the type T says ends a value of it (`:safe/ends`), read off the form
 ;;; that defines it.
-(defn ends-said [(t Code)] (-> (Option (slice u8)))
+(defn ends-said [(t Code)] (-> (Option String))
   (let [head (if (primitive/code-list? t) (get t 0) t)]
     (if (primitive/code-sym? head)
         (match (meta/definition-form head)
           (primitive/Answer [form] (if (primitive/code-list? form)
                                        (annotation-in form 2 (len form) "safe/ends")
-                                       (None [(slice u8)])))
-          (_ (None [(slice u8)])))
-        (None [(slice u8)]))))
+                                       (None [String])))
+          (_ (None [String])))
+        (None [String]))))
 
 ;;; A linear type, and what it says ends a value of it.
-(defstruct EndsSaid [(holder Code) (how (slice u8))])
+(defstruct EndsSaid [(holder Code) (how String)])
 
 ;;; The linear type inside T, through its type arguments and fields, whose
 ;;; ending its type says, with what it says; DEPTH bounds the search.
@@ -2413,7 +2414,7 @@
 
 ;;; Why the linear value of type T may not be dropped: what its type says ends
 ;;; one (`:safe/ends`), or that of a linear value it holds, or every way there is.
-(defn dropped-message [(t Code)] (-> (slice u8))
+(defn dropped-message [(t Code)] (-> String)
   (let [said (text3 "safe: a linear `" (meta/source t) "` is dropped here")]
     (match (ends-said t)
       (Some [how] (text3 said ": " how))

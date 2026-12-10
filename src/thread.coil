@@ -23,6 +23,8 @@
 (import "coil.thread" :use [Thread])
 (import "safe.core" :use [unsafe Droppable])
 (import "safe.mem" :as mem)
+(import "coil.meta" :as meta)
+(import "coil.string" :use [format])
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
 
@@ -169,7 +171,9 @@
         (mut taken) (primitive/code-list-new)
         (mut arguments) (primitive/code-list-new)]
     (for i (range 0 count)
-      (let [type (primitive/fresh-identifier "A")
+      ; a type parameter's name of its own: type parameters are told apart
+      ; by spelling, so fresh identifiers alike in it would clash
+      (let [type (primitive/fresh-identifier (unsafe (format (meta/expansion-allocator) "A{}" i)))
             parameter (primitive/fresh-identifier "argument")]
         (push! (mut types) type)
         (push! (mut parameters) `(~parameter ~type))
@@ -178,27 +182,38 @@
         (push! (mut arguments) (get call (+ from i)))))
     (let [site (primitive/code-call-site)
           task-type (if quiet `Done result-type)
-          worker (primitive/code-hoist `(spawn-worker ~site)
-                                       (if quiet
-                                           `(defn _ [~@types ~result-type] [(~raw (ptr i8))] (-> (ptr i8))
-                                              (let [~code (primitive/cast (fnptr (cc/C) [~@types] ~result-type) (callee-of ~raw))]
-                                                (~code ~@taken)
-                                                (deliver ~raw (Done))))
-                                           `(defn _ [~@types ~result-type] [(~raw (ptr i8))] (-> (ptr i8))
-                                              (let [~code (primitive/cast (fnptr (cc/C) [~@types] ~result-type) (callee-of ~raw))]
-                                                (deliver ~raw (~code ~@taken))))))
-          launch (primitive/code-hoist `(spawn-launch ~site)
-                                       `(defn _ [~@types ~result-type]
-                                          [(callee (fnptr (cc/C) [~@types] ~result-type))
-                                           ~@parameters] (-> (Task ~task-type))
-                                          (unsafe
-                                            (let [~slots (slots-for ~count)]
-                                              ~@kept-values
-                                              (begin [~task-type]
-                                                     (primitive/fnptr-of ~worker [~@types ~result-type])
-                                                     (primitive/cast (ptr i8) callee)
-                                                     ~slots)))))]
-      `(~launch (primitive/fnptr-of ~@callee) ~@arguments))))
+          ; what the call returns: nothing for spawn-do, which is no type
+          ; argument, and otherwise R, inferred
+          returns (if quiet `void result-type)
+          (mut tparams) (primitive/code-list-new)]
+      (for [i 0 count] (push! (mut tparams) (get `(~@types) i)))
+      (unless quiet (push! (mut tparams) result-type))
+      (let [generic (or (> count 0) (not quiet))
+            ; `[T…]` before a definition's parameters or a function's address,
+            ; or nothing when there are none
+            tps (if generic `([~@tparams]) `())
+            worker (primitive/code-hoist `(spawn-worker ~site)
+                                         (if quiet
+                                             `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
+                                                (let [~code (primitive/cast (fnptr (cc/C) [~@types] void) (callee-of ~raw))]
+                                                  ; through the address the launch kept
+                                                  (unsafe (~code ~@taken))
+                                                  (deliver ~raw (Done))))
+                                             `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
+                                                (let [~code (primitive/cast (fnptr (cc/C) [~@types] ~result-type) (callee-of ~raw))]
+                                                  (deliver ~raw (unsafe (~code ~@taken)))))))
+            launch (primitive/code-hoist `(spawn-launch ~site)
+                                         `(defn _ ~@tps
+                                            [(callee (fnptr (cc/C) [~@types] ~returns))
+                                             ~@parameters] (-> (Task ~task-type))
+                                            (unsafe
+                                              (let [~slots (slots-for ~count)]
+                                                ~@kept-values
+                                                (begin [~task-type]
+                                                       (primitive/fnptr-of ~worker ~@tps)
+                                                       (primitive/cast (ptr i8) callee)
+                                                       ~slots)))))]
+        `(~launch (primitive/fnptr-of ~@callee) ~@arguments)))))
 
 ;;; `(spawn (f a b))`: start the call on a new thread. A `(Task R)`, where R is
 ;;; what `f` returns.

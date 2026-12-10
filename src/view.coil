@@ -24,7 +24,7 @@
 (import "safe.core" :use [unsafe lend lend-mut borrow borrow-mut View QuietDrop])
 (import "safe.fn" :use [place-of place-of-mut at at-mut])
 
-(defn name+ [(name Code) (suffix (slice u8))] (-> Code)
+(defn name+ [(name Code) (suffix String)] (-> Code)
   (primitive/datum->syntax name (primitive/code-symbol name suffix)))
 
 ;;; A type parameter list to splice in: nothing when there are none.

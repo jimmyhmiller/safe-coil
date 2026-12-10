@@ -7,25 +7,25 @@
 ;;; the reference f returns borrows only from what the parameters named were lent,
 ;;; not from every reference argument. The checker holds the body to it, and a
 ;;; call keeps only those arguments lent while the result lives.
-(defannotation :safe/borrows (slice u8))
+(defannotation :safe/borrows String)
 
 ;;; `(defn f :safe/keeps "value" [T] [(arena (ref Arena)) (value T)] (-> (Box T)) (unsafe …))`:
 ;;; f puts the parameters named only into the view it returns, so a view may be
 ;;; passed for them though their type is a type parameter; the result holds the
 ;;; view's loans. The checker cannot see where the value goes, so the function's
 ;;; whole body is one `(unsafe …)`, which vouches for it.
-(defannotation :safe/keeps (slice u8))
+(defannotation :safe/keeps String)
 
 ;;; `(defn end :safe/destroys "t" [(t Tx)] (-> void) (unsafe …))`: what the
 ;;; parameters named are given ends here, its drop run: the drop a linear value
 ;;; is allowed. The body vouches for it, so it is one `(unsafe …)`. A call gives
 ;;; such a parameter nothing that holds a linear value inside it.
-(defannotation :safe/destroys (slice u8))
+(defannotation :safe/destroys String)
 
 ;;; `(defstruct Thread :safe/ends "call `join` or `detach`" [...])`: how a value of
 ;;; a linear type is ended, said where the checker refuses one dropped, as Mojo's
 ;;; `not Deinitable else "call 'commit()' or 'rollback()'"`.
-(defannotation :safe/ends (slice u8))
+(defannotation :safe/ends String)
 
 ;;; `(unsafe FORM…)`: the forms may follow raw memory. Every other rule still
 ;;; applies inside. The checker recognizes the `do` this expands to by the macro
@@ -111,13 +111,13 @@
 (defn outside? :inline (Always) [(i i64) (n i64)] (-> bool)
   (unsafe (>= (primitive/cast u64 i) (primitive/cast u64 n))))
 
-(defn stop-index :inline (Never) [(i i64) (what (slice u8)) (n i64)] (-> never)
+(defn stop-index :inline (Never) [(i i64) (what String) (n i64)] (-> never)
   (panic "safe: index {} is out of range for {} of {}" i what n))
 
 (defn stop-range :inline (Never) [(from i64) (to i64) (n i64)] (-> never)
   (panic "safe: the range {} to {} is not inside {} elements" from to n))
 
-(defn stop :inline (Never) [(message (slice u8))] (-> never)
+(defn stop :inline (Never) [(message String)] (-> never)
   (panic "safe: {}" message))
 
 ;;; ---- Coil's slices, read safely ----------------------------------------------
