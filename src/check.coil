@@ -1516,7 +1516,11 @@
                   r (eval-arg (mut cx) arg param (callee-result kind name signature) e)
                   carried (.loans (use-value cx arg r (WShared)))]
               (check-view-argument! cx e arg param
-                                    (or (match keeps
+                                    (or ; `borrow` and `borrow-mut` give back the reference
+                                        ; they are given, so the view stays where it is
+                                        (primitive/code-eq name `safe.core.borrow)
+                                        (primitive/code-eq name `safe.core.borrow-mut)
+                                        (match keeps
                                           (Some [flags] (and (< (- i 1 before) (len flags))
                                                              (primitive/code-eq (get flags (- i 1 before)) `t)))
                                           (None [] false))

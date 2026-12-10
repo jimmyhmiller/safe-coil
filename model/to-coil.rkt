@@ -606,12 +606,18 @@
                                     (format "(~a ~a)" f (if (ref? t) (format "(ptr ~a)" (coil-type (cadr t))) (coil-type t))))))
              (format "(impl View ~a)" W))
        ;; a view that gives exclusive access is moved, never copied
-       ;; a drop of its own runs the function the model names, given the view
+       ;; a drop of its own runs the function the model names, given the view.
+       ;; One without that holds a box in an arena is already moved, as the box
+       ;; is: an empty drop would be a drop of its own, which keeps it out of
+       ;; an arena (the model lets a view with none in)
        (if moved?
-           (list (match drop
-                   [(list f) (format "(impl Drop ~a (drop [(self (mut ~a))] (-> void) (~a self) 0))" W W (fn-name f))]
-                   [_ (format "(impl Drop ~a (drop [(self (mut ~a))] (-> void) 0))" W W)])
-                 (format "(defn drop-~a [(v ~a)] (-> i64) 0)" W W))
+           (append
+            (match drop
+              [(list f) (list (format "(impl Drop ~a (drop [(self (mut ~a))] (-> void) (~a self) 0))" W W (fn-name f)))]
+              [_ (if (for/or ([t ts]) (match t [`(abox ,_) #t] [_ #f]))
+                     '()
+                     (list (format "(impl Drop ~a (drop [(self (mut ~a))] (-> void) 0))" W W)))])
+            (list (format "(defn drop-~a [(v ~a)] (-> i64) 0)" W W)))
            '())
        (list (format "(defn new-~a [~a] (-> ~a)\n  (unsafe (~a~a)))" W
                      (string-join (for/list ([f flds] [t ts]) (format "(~a ~a)" f (coil-type t))))
