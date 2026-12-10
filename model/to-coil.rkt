@@ -307,10 +307,21 @@
     [(? integer? n) (if (negative? n) (format "(- 0 ~a)" (- n)) (number->string n))]
     ['unit "0"]
     [(? place? p)
-     (if (behind-reference? Σ Γ p)
-         (format "(primitive/load ~a)" (shared-place Σ Γ p))
-         (shared-place Σ Γ p))]
+     (cond [(moved-out-of-box? Σ Γ p)
+            ;; the box is given up for what it holds, an owner a load would copy
+            (format "(Box::into ~a)" (plain Σ Γ (cadr p)))]
+           [(behind-reference? Σ Γ p)
+            (format "(primitive/load ~a)" (shared-place Σ Γ p))]
+           [else (shared-place Σ Γ p)])]
     [_ (compound Σ Γ e)]))
+
+;; is p `(* q)`, an owner read out of a box that q owns, not one behind a reference?
+(define (moved-out-of-box? Σ Γ p)
+  (match p
+    [`(* ,q) (match (place-type Σ Γ q)
+               [`(box ,τ) (and (not (copy? Σ τ)) (not (behind-reference? Σ Γ q)))]
+               [_ #f])]
+    [_ #f]))
 
 (define (unit-after s) (format "(do ~a 0)" s))
 
