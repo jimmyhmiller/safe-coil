@@ -180,6 +180,15 @@
 
 ;;; ---- types ------------------------------------------------------------------
 
+;;; The shape of T, a struct or a sum, when T names a type or instantiates one;
+;;; any other part of a type (a calling convention, a parameter vector) has an
+;;; unknown shape.
+(defn type-shape [(t Code)] (-> primitive/TypeShape)
+  (if (or (primitive/code-sym? t)
+          (and (primitive/code-list? t) (> (len t) 0) (primitive/code-sym? (get t 0))))
+      (primitive/code-type-shape t)
+      (primitive/UnknownShape)))
+
 (defn type-of [(node Code)] (-> Code)
   (match (primitive/type-of node)
     (primitive/TypeIs [t] t)
@@ -269,7 +278,7 @@
 ;;; Does every part of T satisfy PART? T is a struct or a sum; anything else is
 ;;; not known to.
 (defn copy-parts? [(cx (ref Cx)) (t Code) (depth i64)] (-> bool)
-  (match (primitive/code-type-shape t)
+  (match (type-shape t)
     (primitive/StructShape []
       (block :all
         (for [i 0 (primitive/code-field-count t)]
@@ -316,7 +325,7 @@
            (and (> dot 0) (name-in? (primitive/code-symbol (sub text 0 dot)) (.user cx)))))))
 
 (defn raw-parts? [(cx (ref Cx)) (t Code) (depth i64) (inside bool)] (-> bool)
-  (match (primitive/code-type-shape t)
+  (match (type-shape t)
     (primitive/StructShape []
       (block :any
         (for [i 0 (primitive/code-field-count t)]
@@ -362,7 +371,7 @@
 
 ;;; Has the struct type T a field that is itself raw memory?
 (defn struct-holds-raw? [(t Code)] (-> bool)
-  (match (primitive/code-type-shape t)
+  (match (type-shape t)
     (primitive/StructShape []
       (block :any
         (for [i 0 (primitive/code-field-count t)]
@@ -375,7 +384,7 @@
 (defn parameter-raw? [(cx (ref Cx)) (t Code)] (-> bool)
   (cond (primitive/code-sym? t)
           (cond (scalar-name? t) false
-                (match (primitive/code-type-shape t) (primitive/UnknownShape [] true) (_ false)) false
+                (match (type-shape t) (primitive/UnknownShape [] true) (_ false)) false
                 :else (raw-carrying? cx t 0))
         (raw-type? t) true
         (or (ref-type? t) (head-is? t `array)) (parameter-raw? cx (get t 1))
@@ -910,7 +919,7 @@
 ;;; `unknown-type`.
 (defn payload-type [(sum Code) (arm Code) (field i64)] (-> Code)
   (block :found
-    (match (primitive/code-type-shape sum)
+    (match (type-shape sum)
       (primitive/SumShape []
         (for [v 0 (primitive/code-variant-count sum)]
           (when (and (primitive/code-eq (primitive/code-variant-name sum v) (base-name (get arm 0)))
@@ -1118,7 +1127,10 @@
 (defn eval-store-place [(cx (mut Cx)) (e Code)] (-> Res)
   (let [target (get e 1)]
     (guard-raw-flow! cx e (get e 2))
-    (refuse-stored-view! cx (get e 2))
+    ; a store through raw memory is made only in `unsafe`, which vouches for
+    ; where what it stores goes, as a :safe/keeps body does
+    (unless (and (.unsafe cx) (through-raw? target (type-of (get e 2))))
+      (refuse-stored-view! cx (get e 2)))
     (refuse-stored-dyn! (mut cx) (get e 2))
     (eval (mut cx) (get e 2) (WValue))
     (if (and (through-raw? target (type-of (get e 2))) (not (trusted-field? (mut cx) target)))
@@ -1283,7 +1295,7 @@
         (has-drop? t) false
         :else
           (let [more `(~t ~@seen)]
-            (match (primitive/code-type-shape t)
+            (match (type-shape t)
               (primitive/StructShape []
                 (block :all
                   (for [i 0 (primitive/code-field-count t)]
@@ -1335,7 +1347,7 @@
               (when (primitive/code-list? t)
                 (for [i 1 (len t)]
                   (when (reaches-one-thread? cx (get t i) more) (return-from :found true))))
-              (match (primitive/code-type-shape t)
+              (match (type-shape t)
                 (primitive/StructShape []
                   (for [i 0 (primitive/code-field-count t)]
                     (when (reaches-one-thread? cx (primitive/code-field-type t i) more)
@@ -2034,10 +2046,10 @@
         ;; a name in a declaration parsed again from text is the trait its module
         ;; declares by that name, when it declares one
         named (if (and (primitive/code-sym? head) (primitive/code-sym? module)
-                       (match (primitive/code-decl (primitive/code-symbol module "." head))
+                       (match (primitive/code-decl (primitive/datum->syntax head (primitive/code-symbol module "." head)))
                          (primitive/Declared [_ kind _ _] (match kind (primitive/TraitDecl [] true) (_ false)))
                          (_ false)))
-                  (primitive/code-symbol module "." head)
+                  (primitive/datum->syntax head (primitive/code-symbol module "." head))
                   head)]
     (if (not (primitive/code-sym? head))
         (None [Code])
@@ -2045,7 +2057,7 @@
           (primitive/Declared [_ kind q _]
             (match kind
               (primitive/TraitDecl []
-                (let [erased-name (primitive/code-symbol q "-view")
+                (let [erased-name (primitive/datum->syntax head (primitive/code-symbol q "-view"))
                       erased (if (primitive/code-list? bound)
                                  `(~erased-name ~@(primitive/code-slice bound 1 (len bound)))
                                  erased-name)]
@@ -2070,6 +2082,9 @@
         (or (ref-type? param) (or (form-is? param `ptr) (form-is? param `nonnull)))
         (or (= (meta/source (get param 1)) "Self")
             (primitive/code-eq (get param 1) (pointee (type-of arg)))))
+   ;; and `(Step::call-once f …)` takes `Self` itself: the closure is given to
+   ;; its own method, which ends it
+   (and (primitive/code-sym? param) (= (meta/source param) "Self"))
    (closure-param-accepts? cx pairs param arg)))
 
 (defn closure-param-accepts? [(cx (ref Cx)) (pairs Code) (param Code) (arg Code)] (-> bool)
@@ -2221,7 +2236,7 @@
     (and (primitive/code-sym? head)
          (or (decl-is? head q)
              (and (primitive/code-sym? module)
-                  (decl-is? (primitive/code-symbol module "." head) q))))))
+                  (decl-is? (primitive/datum->syntax head (primitive/code-symbol module "." head)) q))))))
 
 ;;; The type parameters a definition's vectors (FORM's parts FROM up to TO)
 ;;; bound by `safe.core.Droppable`, or by `safe.alloc.Alloc`: only safe.alloc
@@ -2277,7 +2292,7 @@
                                    (name-in? (primitive/code-lift i) dropped))
                                (linear? g (get t i) more))
                       (return-from :found true)))))
-              (match (primitive/code-type-shape t)
+              (match (type-shape t)
                 (primitive/StructShape []
                   (for [i 0 (primitive/code-field-count t)]
                     (when (linear? g (primitive/code-field-type t i) more)
@@ -2357,7 +2372,7 @@
         (declared-linear? t) true
         :else
           (block :found
-            (match (primitive/code-type-shape t)
+            (match (type-shape t)
               (primitive/StructShape []
                 (for [i 0 (primitive/code-field-count t)]
                   (let [inside (moved-in moved (primitive/code-str (primitive/code-field-name t i)))]
@@ -2409,7 +2424,7 @@
           (match (ends-of (get t i) (- depth 1))
             (Some [x] (return-from :found (Some x)))
             (None [] 0))))
-      (match (primitive/code-type-shape t)
+      (match (type-shape t)
         (primitive/StructShape []
           (for [i 0 (primitive/code-field-count t)]
             (match (ends-of (primitive/code-field-type t i) (- depth 1))
@@ -2509,10 +2524,12 @@
 
 ;;; ARG ends in a function that says `:safe/destroys` for it: its drop runs,
 ;;; which drops what it holds, so it holds nothing linear but itself. Of a type
-;;; parameter that may be linear nothing is known of what it holds.
+;;; parameter that may be linear nothing is known of what it holds. Inside
+;;; `unsafe` the code vouches for it, as for what it stores through raw memory.
 (defn check-destroyed! [(cx (ref Cx)) (arg Code)] (-> i64)
   (let [t (pointee (type-of arg))]
-    (cond (and (primitive/code-sym? t) (name-in? t (.tparams cx)) (not (name-in? t (.droppable cx))))
+    (cond (.unsafe cx) 0
+          (and (primitive/code-sym? t) (name-in? t (.tparams cx)) (not (name-in? t (.droppable cx))))
             (fail! arg "safe: what this holds is not known, so destroying it could drop a linear value inside it")
           (linear-parts? (generics-of cx) t `() false)
             (fail! arg "safe: destroying this would drop the linear values it holds; take them out first")

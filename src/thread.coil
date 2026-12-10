@@ -201,11 +201,16 @@
                                                   (deliver ~raw (Done))))
                                              `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
                                                 (let [~code (primitive/cast (fnptr (cc/C) [~@types] ~result-type) (callee-of ~raw))]
-                                                  (deliver ~raw (unsafe (~code ~@taken)))))))
+                                                  ; deliver drops the value only for a task that
+                                                  ; was detached or dropped, which R Droppable
+                                                  ; alone may be (Task's detach and Drop)
+                                                  (unsafe (deliver ~raw (~code ~@taken)))))))
             launch (primitive/code-hoist `(spawn-launch ~site)
                                          `(defn _ ~@tps
-                                            [(callee (fnptr (cc/C) [~@types] ~returns))
-                                             ~@parameters] (-> (Task ~task-type))
+                                            [~@parameters
+                                             ; last, so that the arguments have told the
+                                             ; types a generic callee is taken at
+                                             (callee (fnptr (cc/C) [~@types] ~returns))] (-> (Task ~task-type))
                                             (unsafe
                                               (let [~slots (slots-for ~count)]
                                                 ~@kept-values
@@ -213,7 +218,7 @@
                                                        (primitive/fnptr-of ~worker ~@tps)
                                                        (primitive/cast (ptr i8) callee)
                                                        ~slots)))))]
-        `(~launch (primitive/fnptr-of ~@callee) ~@arguments)))))
+        `(~launch ~@arguments (primitive/fnptr-of ~@callee))))))
 
 ;;; `(spawn (f a b))`: start the call on a new thread. A `(Task R)`, where R is
 ;;; what `f` returns.
