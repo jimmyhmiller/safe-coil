@@ -1,62 +1,151 @@
 ;;; Text that owns its bytes.
 (module safe.str)
-(export Str str-of str-push! writer-for)
+(export StrIn Str Text str-of str-push!)
 (import "coil.primitive" :as primitive)
 (import "coil.fmt" :use [Display Formatter display-fmt])
 (import "safe.core" :use [unsafe Each lend-mut])
 (import "coil.io" :as io)
-(import "safe.vec" :use [Vec Slice])
+(import "safe.alloc" :use [Alloc Heap])
+(import "safe.vec" :use [VecIn Slice])
 
-;;; A string of bytes, UTF-8 by convention. It owns them: they are freed with it.
-;;; Text between quotes is a slice, which is raw memory; `(Str::from "…")` copies
-;;; one into a string safe code can keep, pass and print.
-(defstruct Str [(bytes (Vec u8))])
+;;; A string of bytes, UTF-8 by convention, in memory from A: the heap (`Heap`)
+;;; or a Lease. It owns them: they are given back with it. Text between quotes
+;;; is a slice, which is raw memory; `(StrIn::from-in a "…")` copies one into a
+;;; string safe code can keep, pass and print.
+(defstruct StrIn [A] [(bytes (VecIn u8 A))])
+
+(impl [(A Alloc)] (StrIn A)
+  ;;; An empty string in memory from A.
+  (new-in [(a A)] (-> (StrIn A))
+    (StrIn :bytes (VecIn::new-in [u8 A] a)))
+
+  ;;; A copy of TEXT, in memory from A.
+  (from-in [(a A) (text (slice u8))] (-> (StrIn A))
+    (let [(mut s) (StrIn::new-in [A] a)]
+      (StrIn::push-text! (mut s) text)
+      s))
+
+  ;;; How many bytes it holds.
+  (len [(s (ref (StrIn A)))] (-> i64)
+    (VecIn::len (field s bytes)))
+
+  ;;; Byte I. An index out of range stops the program.
+  (byte [(s (ref (StrIn A))) (i i64)] (-> u8)
+    (primitive/load (VecIn::at (field s bytes) i)))
+
+  ;;; Room for N more bytes before it grows.
+  (reserve! [(s (mut (StrIn A))) (n i64)] (-> void)
+    (VecIn::reserve! (mut (.bytes s)) n))
+
+  ;;; Add one byte at the end.
+  (push! [(s (mut (StrIn A))) (b u8)] (-> void)
+    (VecIn::push! (mut (.bytes s)) b))
+
+  ;;; Add a copy of TEXT at the end.
+  (push-text! [(s (mut (StrIn A))) (text (slice u8))] (-> void)
+    (StrIn::reserve! (mut s) (unsafe (len text)))
+    (for i (range 0 (unsafe (len text)))
+      (StrIn::push! (mut s) (unsafe (get text i)))))
+
+  ;;; Add a copy of MORE at the end.
+  (append! [(s (mut (StrIn A))) (more (ref (StrIn A)))] (-> void)
+    (StrIn::reserve! (mut s) (StrIn::len more))
+    (for i (range 0 (StrIn::len more))
+      (StrIn::push! (mut s) (StrIn::byte more i))))
+
+  ;;; The bytes from FROM up to TO, lent shared. A range that is not inside the
+  ;;; string stops the program.
+  (slice [(s (ref (StrIn A))) (from i64) (to i64)] (-> (Slice u8))
+    (VecIn::slice (field s bytes) from to))
+
+  ;;; Add a copy of the bytes PART covers at the end.
+  (push-slice! [(s (mut (StrIn A))) (part (ref (Slice u8)))] (-> void)
+    (StrIn::reserve! (mut s) (Slice::len part))
+    (for i (range 0 (Slice::len part))
+      (StrIn::push! (mut s) (primitive/load (Slice::at part i)))))
+
+  ;;; Add N in decimal at the end.
+  (push-int! [(s (mut (StrIn A))) (n i64)] (-> void)
+    (if (< n 0)
+        (do (StrIn::push! (mut s) #\-)
+            ; the digits of a negative number, without negating it: the least one has no positive
+            (when (< n -9) (StrIn::push-int! (mut s) (- 0 (/ n 10))))
+            (StrIn::push! (mut s) (primitive/cast u8 (+ 48 (- 0 (% n 10))))))
+        (do (when (> n 9) (StrIn::push-int! (mut s) (/ n 10)))
+            (StrIn::push! (mut s) (primitive/cast u8 (+ 48 (% n 10)))))))
+
+  ;;; Do A and B hold the same bytes?
+  (eq? [(a (ref (StrIn A))) (b (ref (StrIn A)))] (-> bool)
+    (and (= (StrIn::len a) (StrIn::len b))
+         (block :same
+           (for i (range 0 (StrIn::len a))
+             (when (!= (StrIn::byte a i) (StrIn::byte b i)) (return-from :same false)))
+           true)))
+
+  ;;; The bytes, as raw memory, for as long as S is lent: what the library's
+  ;;; formatting and I/O take.
+  (raw [(s (ref (StrIn A)))] (-> (slice u8))
+    (unsafe (slice::new [u8] (data (.items (.bytes s))) (StrIn::len s)))))
+
+(impl [(A Alloc Clone)] (StrIn A)
+  ;;; A copy, with bytes of its own, from the same allocator.
+  (copy [(s (ref (StrIn A)))] (-> (StrIn A))
+    (let [(mut out) (StrIn::new-in [A] (clone (field (field s bytes) alloc)))]
+      (StrIn::append! (mut out) s)
+      out)))
+
+;;; `each` over a string visits its bytes.
+(impl [(A Alloc)] Each (StrIn A)
+  (count [(xs (ref (StrIn A)))] (-> i64) (StrIn::len xs))
+  (item [(xs (ref (StrIn A))) (i i64)] (-> (ref u8)) (VecIn::at (field xs bytes) i)))
+
+;;; `(clone s)`: the same text, owned anew.
+(impl [(A Alloc Clone)] Clone (StrIn A)
+  (clone [(s (ref (StrIn A)))] (-> (StrIn A)) (StrIn::copy s)))
+
+;;; Strings are equal when their bytes are.
+(impl [(A Alloc)] Eq (StrIn A)
+  (= [(a (ref (StrIn A))) (b (ref (StrIn A)))] (-> bool)
+    (StrIn::eq? a b)))
+
+;;; FNV-1a over the bytes.
+(impl [(A Alloc)] Hash (StrIn A)
+  (hash [(s (ref (StrIn A)))] (-> i64)
+    (let [(mut h) -3750763034362895579]
+      (for i (range 0 (StrIn::len s))
+        (set! h (primitive/imul (primitive/ixor h (primitive/cast i64 (StrIn::byte s i))) 1099511628211)))
+      h)))
+
+(impl [(A Alloc)] Display (StrIn A)
+  (display-fmt [(s (ref (StrIn A))) (f (ptr Formatter))] (-> i64)
+    (unsafe (display-fmt (StrIn::raw s) f))))
+
+;;; ---- strings on the heap -------------------------------------------------------
+
+;;; A string on the heap: the string a program that is handed no allocator uses.
+(defstruct Str [(in (StrIn Heap))])
 
 (impl Str
   ;;; An empty string.
   (new [] (-> Str)
-    (Str :bytes (Vec::new [u8])))
+    (Str :in (StrIn::new-in [Heap] (Heap))))
 
   ;;; An empty string with room for N bytes before it grows.
   (with-capacity [(n i64)] (-> Str)
     (let [(mut s) (Str::new)]
-      (Vec::reserve! (mut (.bytes s)) n)
+      (StrIn::reserve! (mut (.in s)) n)
       s))
 
   ;;; A copy of TEXT.
   (from [(text (slice u8))] (-> Str)
-    (let [(mut s) (Str::new)]
-      (Str::push-text! (mut s) text)
-      s))
+    (Str :in (StrIn::from-in [Heap] (Heap) text)))
 
-  ;;; How many bytes it holds.
-  (len [(s (ref Str))] (-> i64)
-    (Vec::len (field s bytes)))
-
-  ;;; Byte I. An index out of range stops the program.
-  (byte [(s (ref Str)) (i i64)] (-> u8)
-    (primitive/load (Vec::at (field s bytes) i)))
-
-  ;;; Add one byte at the end.
-  (push! [(s (mut Str)) (b u8)] (-> void)
-    (Vec::push! (mut (.bytes s)) b))
-
-  ;;; Add a copy of TEXT at the end.
-  (push-text! [(s (mut Str)) (text (slice u8))] (-> void)
-    (Vec::reserve! (mut (.bytes s)) (unsafe (len text)))
-    (for i (range 0 (unsafe (len text)))
-      (Str::push! (mut s) (unsafe (get text i)))))
-
-  ;;; Add a copy of MORE at the end.
-  (append! [(s (mut Str)) (more (ref Str))] (-> void)
-    (Vec::reserve! (mut (.bytes s)) (Str::len more))
-    (for i (range 0 (Str::len more))
-      (Str::push! (mut s) (Str::byte more i))))
-
-  ;;; The bytes from FROM up to TO, lent shared. A range that is not inside the
-  ;;; string stops the program.
-  (slice [(s (ref Str)) (from i64) (to i64)] (-> (Slice u8))
-    (Vec::slice (field s bytes) from to))
+  (len [(s (ref Str))] (-> i64) (StrIn::len (field s in)))
+  (byte [(s (ref Str)) (i i64)] (-> u8) (StrIn::byte (field s in) i))
+  (push! [(s (mut Str)) (b u8)] (-> void) (StrIn::push! (mut (.in s)) b))
+  (push-text! [(s (mut Str)) (text (slice u8))] (-> void) (StrIn::push-text! (mut (.in s)) text))
+  (append! [(s (mut Str)) (more (ref Str))] (-> void) (StrIn::append! (mut (.in s)) (field more in)))
+  (slice [(s (ref Str)) (from i64) (to i64)] (-> (Slice u8)) (StrIn::slice (field s in) from to))
 
   ;;; A copy of the bytes PART covers.
   (from-slice [(part (ref (Slice u8)))] (-> Str)
@@ -64,29 +153,9 @@
       (Str::push-slice! (mut s) part)
       s))
 
-  ;;; Add a copy of the bytes PART covers at the end.
-  (push-slice! [(s (mut Str)) (part (ref (Slice u8)))] (-> void)
-    (Vec::reserve! (mut (.bytes s)) (Slice::len part))
-    (for i (range 0 (Slice::len part))
-      (Str::push! (mut s) (primitive/load (Slice::at part i)))))
-
-  ;;; Add N in decimal at the end.
-  (push-int! [(s (mut Str)) (n i64)] (-> void)
-    (if (< n 0)
-        (do (Str::push! (mut s) #\-)
-            ; the digits of a negative number, without negating it: the least one has no positive
-            (when (< n -9) (Str::push-int! (mut s) (- 0 (/ n 10))))
-            (Str::push! (mut s) (primitive/cast u8 (+ 48 (- 0 (% n 10))))))
-        (do (when (> n 9) (Str::push-int! (mut s) (/ n 10)))
-            (Str::push! (mut s) (primitive/cast u8 (+ 48 (% n 10)))))))
-
-  ;;; Do A and B hold the same bytes?
-  (eq? [(a (ref Str)) (b (ref Str))] (-> bool)
-    (and (= (Str::len a) (Str::len b))
-         (block :same
-           (for i (range 0 (Str::len a))
-             (when (!= (Str::byte a i) (Str::byte b i)) (return-from :same false)))
-           true)))
+  (push-slice! [(s (mut Str)) (part (ref (Slice u8)))] (-> void) (StrIn::push-slice! (mut (.in s)) part))
+  (push-int! [(s (mut Str)) (n i64)] (-> void) (StrIn::push-int! (mut (.in s)) n))
+  (eq? [(a (ref Str)) (b (ref Str))] (-> bool) (StrIn::eq? (field a in) (field b in)))
 
   ;;; A copy, with bytes of its own.
   (copy [(s (ref Str))] (-> Str)
@@ -94,55 +163,54 @@
       (Str::append! (mut out) s)
       out)))
 
-;;; `each` over a string visits its bytes.
 (impl Each Str
   (count [(xs (ref Str))] (-> i64) (Str::len xs))
-  (item [(xs (ref Str)) (i i64)] (-> (ref u8)) (Vec::at (field xs bytes) i)))
+  (item [(xs (ref Str)) (i i64)] (-> (ref u8)) (VecIn::at (field (field xs in) bytes) i)))
 
-;;; Strings are equal when their bytes are.
-;;; `(clone s)`: the same text, owned anew.
 (impl Clone Str
   (clone [(s (ref Str))] (-> Str) (Str::copy s)))
 
 (impl Eq Str
-  (= [(a (ref Str)) (b (ref Str))] (-> bool)
-    (Str::eq? a b)))
+  (= [(a (ref Str)) (b (ref Str))] (-> bool) (Str::eq? a b)))
 
-;;; FNV-1a over the bytes.
 (impl Hash Str
-  (hash [(s (ref Str))] (-> i64)
-    (let [(mut h) -3750763034362895579]
-      (for i (range 0 (Str::len s))
-        (set! h (primitive/imul (primitive/ixor h (primitive/cast i64 (Str::byte s i))) 1099511628211)))
-      h)))
+  (hash [(s (ref Str))] (-> i64) (hash (field s in))))
 
 (impl Display Str
   (display-fmt [(s (ref Str)) (f (ptr Formatter))] (-> i64)
-    (unsafe
-      (display-fmt (slice::new [u8] (data (.items (.in (.bytes s)))) (Str::len s)) f))))
+    (display-fmt (field s in) f)))
 
 ;;; ---- formatted text ----------------------------------------------------------------
 ;;;
 ;;; `(str-of "x={} y={}" x y)` is a new Str, formatted as `println` formats;
-;;; `(str-push! (mut s) "…" args…)` adds the text to S. The arguments are lent, as
-;;; `println` lends them.
+;;; `(str-push! (mut s) "…" args…)` adds the text to S, a Str or a StrIn. The
+;;; arguments are lent, as `println` lends them.
 
-;;; Add the N bytes at BUF to the Str CTX: a Writer's write.
-(defn write-into [(ctx (ptr i8)) (buf (ptr i8)) (n i64)] (-> (Result i64 io/IoError))
+;;; Text that formatted output can be added to.
+(deftrait Text [Self]
+  ;;; A Writer that adds what is written to S. Only the formatting macros use
+  ;;; it, for as long as one statement.
+  (writer-for [(s (mut Self))] (-> io/Writer)))
+
+;;; Add the N bytes at BUF to the string CTX: a Writer's write.
+(defn write-into [(A Alloc)] [(ctx (ptr i8)) (buf (ptr i8)) (n i64)] (-> (Result i64 io/IoError))
   (unsafe
-    (let [s (lend-mut [Str] (primitive/cast (ptr Str) ctx))
+    (let [s (lend-mut [(StrIn A)] (primitive/cast (ptr (StrIn A)) ctx))
           bytes (primitive/cast (ptr u8) buf)]
-      (Vec::reserve! (mut (.bytes s)) n)
+      (StrIn::reserve! (mut s) n)
       (for i (range 0 n)
-        (Str::push! (mut s) (load (primitive/index bytes i))))
+        (StrIn::push! (mut s) (load (primitive/index bytes i))))
       (Ok n))))
 
-;;; A Writer that adds what is written to S. Only the formatting macros use it,
-;;; for as long as one statement.
-(defn writer-for [(s (mut Str))] (-> io/Writer)
-  (unsafe
-    (io/Writer :write-fn (primitive/fnptr-of write-into)
-               :ctx (primitive/cast (ptr i8) (primitive/cast (ptr Str) (mut s))))))
+(impl [(A Alloc)] Text (StrIn A)
+  (writer-for [(s (mut (StrIn A)))] (-> io/Writer)
+    (unsafe
+      (io/Writer :write-fn (primitive/fnptr-of write-into [A])
+                 :ctx (primitive/cast (ptr i8) (primitive/cast (ptr (StrIn A)) (mut s)))))))
+
+(impl Text Str
+  (writer-for [(s (mut Str))] (-> io/Writer)
+    (writer-for (mut (.in s)))))
 
 (defn str-push! [(s Code) (format Code) & (args Code)] (-> Code)
   (let [target (if (and (primitive/code-list? s) (= (len s) 2)) (get s 1) s)

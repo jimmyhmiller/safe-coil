@@ -1,6 +1,7 @@
 (module case.ok-str)
-(import "safe.str" :use [Str])
+(import "safe.str" :use [Str StrIn str-push!])
 (import "safe.vec" :use [Vec])
+(import "safe.alloc" :use [Lease])
 (defstruct Person [(name Str) (age i64)])
 (defn describe [(p (ref Person))] (-> Str)
   (let [(mut out) (Str::copy (field p name))]
@@ -14,4 +15,10 @@
     (for i (range 0 (Vec::len people))
       (let [line (describe (Vec::at people i))]
         (println "{} ({} bytes)" line (Str::len line))))
+    ; a string in memory a Lease gives, formatted into and copied from the same lease
+    (let [mem (Lease::heap)
+          (mut tag) (StrIn::from-in [Lease] (clone mem) "first: ")]
+      (str-push! (mut tag) "{}" (field (Vec::at people 0) name))
+      (let [again (clone tag)]
+        (println "{} = {}" tag again)))
     (if (Str::eq? (field (Vec::at people 0) name) (Str::from "Ada")) 7 0)))
