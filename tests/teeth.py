@@ -3,7 +3,7 @@
 
     python3 tests/teeth.py [N [NAME…]]
 
-Each weakening below removes one rule from src/check.coil. With it applied,
+Each weakening below removes one rule from src/checking.coil. With it applied,
 either a hand-written case (tests/run.py) must be wrongly accepted, or diff.py
 over N random programs (default 600) must find a program the checker accepts
 and the model refuses. The checker's source is restored afterwards.
@@ -11,7 +11,7 @@ and the model refuses. The checker's source is restored afterwards.
 import os, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-checker = os.path.join(root, "src", "check.coil")
+checker = os.path.join(root, "src", "checking.coil")
 
 # (name, what is lost, text in the checker, its replacement)
 WEAKENINGS = [
@@ -157,7 +157,7 @@ WEAKENINGS = [
      '(fail! p "safe: an impl for a type that may be linear takes by value what its trait takes by value: a call through a bound gives it up")',
      "0"),
     ("by-address-unseen", "a linear owner passed by address is not seen by a Droppable type parameter",
-     "(and (primitive/code-list? t) (= (len t) 2) (or (ref-type? t) (head-is? t `ptr))\n             (not",
+     "(and (primitive/code-list? t) (= (len t) 2) (or (ref-type? t) (raw-pointer? t))\n             (not",
      "(and false\n             (not"),
     ("view-assign-widens", "a view local may be given a view of what it does not borrow",
      '(fail! (get e 2) "safe: a view local is given only a view of what it already borrows; this one borrows what the local does not")',
@@ -179,7 +179,7 @@ try:
         if only and name not in only:
             continue
         if original.count(text) != 1:
-            sys.exit(f"{name}: the text to replace occurs {original.count(text)} times in src/check.coil")
+            sys.exit(f"{name}: the text to replace occurs {original.count(text)} times in src/checking.coil")
         open(checker, "w").write(original.replace(text, replacement))
         cases = subprocess.run([sys.executable, os.path.join(root, "tests", "run.py")],
                                cwd=root, capture_output=True, text=True)

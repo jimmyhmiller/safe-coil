@@ -2,9 +2,14 @@
 
 A memory-safe mode for Coil, as a metaprogram that restricts the language.
 
-- `src/check.coil` is the checker. A program compiled with `--use safe.check` (or
-  that imports `safe.check`, or lists it under `[metaprograms] use` in its
-  `Coil.toml`) has every function of its own modules checked.
+- `src/checking.coil` holds the rules, as a library: `check-modules` checks the
+  modules it is given, and names those that may vouch with `(unsafe …)`.
+- `src/check.coil` is the checker that applies them to a whole program. A
+  program compiled with `--use safe.check` (or that lists it under
+  `[metaprograms] use` in its `Coil.toml`) has every function of its own modules
+  checked, and any of them may vouch. A Roc-style platform calls
+  `check-modules` itself, on its application, which may not vouch (see
+  coil-experiments' `src/experiments/platforms`).
 - `src/` also holds the small library safe code is written with. The checker
   checks the library too: what it does with raw memory sits inside `(unsafe …)`.
 - `model/` is where the rules were worked out first, in PLT Redex, and the
