@@ -612,6 +612,12 @@ exclusively to one call can reach the other. A global's borrow count is atomic.
   (with-lock (Arc::get total) n (println "{}" n)))      ; 40000
 ```
 
+To return a number or a flag from a lock, read it inside the guard's
+lifetime. For example, `(with-lock m n (primitive/load n))` returns the
+number. Ending the body with just `n` would hand its consumer a reference
+and release the lock before the consumer reads it. The checker rejects
+that later read, including when a `let` binding would copy the number.
+
 `(spawn (f a b))` runs `(f a b)` on a new thread. The thread owns what it is
 given: `f` takes every argument by value, so each is moved or copied to the
 thread and no reference crosses. The thread calls `f` through a pointer, so `f`
@@ -662,7 +668,7 @@ the compiler itself refuses is set aside, because the checker never saw it. The
 run fails if the checker accepts anything the model refuses.
 
 `tests/teeth.py` changes one rule at a time in a private copy. The
-hand-written or differential tests catch all 51 weakenings by finding a
+hand-written or differential tests catch all 52 weakenings by finding a
 program wrongly accepted. A separate mutation removes the diagnostic at a
 `par` call. The generated worker still rejects the dropped linear result,
 so that test requires both diagnostics on the unmodified checker.
@@ -685,8 +691,8 @@ a live owner through an `out` parameter. Both test runners report compiler
 crashes separately from normal refusals. The differences below explain
 why the checker can reject programs accepted by the model.
 
-`tests/run.py` has 224 hand-written cases. `tests/runtime.py` checks output and
-exit status for trait objects, closures, literals and map collisions. It also
+`tests/run.py` has 226 hand-written cases. `tests/runtime.py` checks output and
+exit status for trait objects, closures, literals, locks and map collisions. It also
 compares each example's release output with its output under the address and
 undefined behavior sanitizers. Programs that use the concurrency libraries run
 under the thread sanitizer too.

@@ -1846,6 +1846,20 @@
     (pop! (mut (.path cx)))
     r))
 
+;;; When a scope produces a reference, a consumer that copies its value
+;;; does so *after* the scope ends. First check that the loan can leave.
+;;; A load inside the scope, including a join that reads its arms, instead
+;;; gives the scope a value type. Views still carry loans after a copy.
+(defn reads-after-scope? [(cx (ref Cx)) (e Code) (want Want)] (-> bool)
+  (and (or (head-is? e `let*) (head-is? e `match)
+           (head-is? e `block*) (head-is? e `loop))
+       (let [t (type-of e) content (pointee t)]
+         (and (ref-type? t) (copy-type? cx content 0) (not (view-type? cx content))
+              (match want
+                (WValue [] true)
+                (WBind [mutable] (or mutable (word-type? content)))
+                (_ false))))))
+
 (defn eval-form [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (cond (primitive/code-sym? e)
           (if (> (primitive/binding-of e) 0)
@@ -1868,6 +1882,8 @@
             (let [r (eval-list (mut cx) e want)]
               (set! (.unsafe cx) before)
               r))
+        (reads-after-scope? cx e want)
+          (do (eval-list (mut cx) e (WShared)) (fresh))
         :else (use-value cx e (eval-list (mut cx) e want) want)))
 
 ;;; ---- functions -------------------------------------------------------------------

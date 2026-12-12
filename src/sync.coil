@@ -133,7 +133,8 @@
 
 ;;; `(with-lock MUTEX NAME BODY…)`: wait for the lock, and NAME is an exclusive
 ;;; reference to the value behind it for BODY. The lock is given up when BODY
-;;; ends. NAME cannot leave BODY.
+;;; ends. NAME cannot leave BODY. To return the scalar it refers to, read
+;;; it here with `(primitive/load NAME)` while the guard still holds the lock.
 (defn with-lock [(mutex Code) (name Code) & (body Code)] (-> Code)
   `(let [(mut guard) (Mutex::lock ~mutex)
          ~name (Guard::get-mut (mut guard))]

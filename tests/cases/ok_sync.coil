@@ -6,8 +6,10 @@
 (import "safe.box" :use [Box])
 (defn add-many [(total (Arc (Mutex i64))) (times i64)] (-> i64)
   (for i (range 0 times)
-    (with-lock (Arc::get total) n
-      (set! n (+ n 1))))
+    (let [after (with-lock (Arc::get total) n
+                   (set! n (+ n 1))
+                   (primitive/load n))]
+      (assert (> after 0))))
   0)
 (defn produce [(out (Channel (Box i64))) (from i64) (count i64)] (-> i64)
   (for i (range 0 count)

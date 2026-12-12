@@ -16,6 +16,9 @@ source = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # (name, what is lost, text in the checker, its replacement)
 WEAKENINGS = [
+    ("late-load", "a consumer reads through a reference after the scope drops its owner",
+     "(reads-after-scope? cx e want)",
+     "false"),
     ("no-exclusive", "nothing is checked against the loans alive",
      "(when (and (or any (.excl l))\n                   (overlap? (.place l) q)",
      "(when (and false\n                   (overlap? (.place l) q)"),
