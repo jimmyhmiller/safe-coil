@@ -1,0 +1,144 @@
+;;; Ranked, path-only and compact JSON reports use one selection of
+;;; rows. Human-readable display and JSON percentage rounding are separate.
+(module race.dureport)
+
+(export json! ranked! extensions! quote! kind)
+
+(import "safe.core" :use [borrow])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "race.entry" :use [File Link Folder])
+(import "race.jqtext" :as text)
+(import "race.duargs" :use [Options])
+(import "race.dutree" :as tree :use [Tree node])
+(import "race.dufmt" :as fmt :use [put! number!])
+(import "race.durank" :as rank :use [View Selection value])
+
+(defn kind [(k i64)] (-> Str)
+  (Str::from (cond (= k Folder) "dir" (= k File) "file" (= k Link) "symlink" :else "other")))
+
+(defn quote! [(out (mut Str)) (s (ref Str))] (-> void)
+  (text/quote! (mut out) s 0 (Str::len s)))
+
+(defn rows! [(out (mut Str)) (v (ref View)) (ids (ref (Vec i64))) (total i64)] (-> void)
+  (let [t (borrow (.tree v))]
+    (Str::push! (mut out) 91)
+    (for i (range 0 (Vec::len ids))
+      (let [id (Vec::at ids i)
+            n (node t id)
+            size (value v id)]
+        (when (> i 0) (Str::push! (mut out) 44))
+        (Str::push-text! (mut out) "{\"path\":")
+        (quote! (mut out) (tree/path t id))
+        (Str::push-text! (mut out) ",\"name\":")
+        (text/quote! (mut out) (tree/names t id) (.base n) (.hi n))
+        (put! (mut out)
+              (str-of ",\"kind\":\"{}\",\"bytes\":{},\"disk_bytes\":{},\"apparent_bytes\":{},\"share_pct\":"
+                      (kind (.kind n))
+                      size
+                      (.disk n)
+                      (.apparent n)))
+        (fmt/pct! (mut out) size total)
+        (put! (mut out) (str-of ",\"items\":{},\"depth\":{}" (.items n) (.depth n)))
+        (Str::push! (mut out) 125)))
+    (Str::push! (mut out) 93)))
+
+(defn extensions! [(out (mut Str)) (v (ref View)) (o (ref Options))] (-> void)
+  (let [ext (rank/extensions v o)
+        total (tree/totals (.tree v) (.apparent v))
+        count (Vec::len (.order ext))
+        json (.json o)]
+    (cond
+      json (Str::push-text! (mut out) ",\"by_ext\":[")
+      (and (> count 0) (> (.top o) 0)) (Str::push-text! (mut out) "\nBy extension:\n")
+      :else 0)
+    (for i (range 0 count)
+      (when (>= i (.top o)) (break))
+      (let [r (Vec::at (.rows ext) (Vec::at (.order ext) i))]
+        (if json
+            (do
+              (when (> i 0) (Str::push! (mut out) 44))
+              (Str::push-text! (mut out) "{\"ext\":")
+              (quote! (mut out) (.ext r))
+              (put! (mut out) (str-of ",\"bytes\":{},\"count\":{}" (.bytes r) (.count r)))
+              (Str::push! (mut out) 125))
+            (do
+              (fmt/row! (mut out) (.bytes r) total (.si o) false)
+              (fmt/padded! (mut out) (str-of "{}" (.count r)) 7)
+              (put! (mut out) (str-of "  {}\n" (.ext r)))))))
+    (when json (Str::push! (mut out) 93)))
+  0)
+
+(defn json! [(out (mut Str)) (v (ref View)) (o (ref Options)) (root (ref Str))] (-> void)
+  (let [t (borrow (.tree v))
+        r (rank/select v o)
+        total (tree/totals t (.apparent v))]
+    (Str::push-text! (mut out) "{\"root\":")
+    (quote! (mut out) root)
+    (when (> (Str::len (.error t)) 0)
+      (Str::push-text! (mut out) ",\"error\":")
+      (quote! (mut out) (.error t)))
+    (put! (mut out)
+          (str-of ",\"total_bytes\":{},\"disk_bytes\":{},\"apparent_bytes\":{}"
+                  total
+                  (tree/totals t false)
+                  (tree/totals t true)))
+    (put! (mut out)
+          (str-of ",\"file_count\":{},\"symlink_count\":{},\"dir_count\":{},\"error_count\":{},\"scan_ms\":{}"
+                  (.files t)
+                  (.links t)
+                  (.dirs t)
+                  (.errors t)
+                  (.ms t)))
+    (Str::push-text! (mut out) ",\"top_dirs\":")
+    (rows! (mut out) v (.dirs r) total)
+    (Str::push-text! (mut out) ",\"top_files\":")
+    (rows! (mut out) v (.files r) total)
+    (Str::push-text! (mut out) ",\"entries\":")
+    (rows! (mut out) v (.entries r) total)
+    (Str::push-text! (mut out) ",\"total_entries\":")
+    (number! (mut out) (.total r))
+    (when (> (.total r) (Vec::len (.entries r))) (Str::push-text! (mut out) ",\"truncated\":true"))
+    (when (.by-ext o) (extensions! (mut out) v o))
+    (Str::push! (mut out) 125)))
+
+(defn group! [(out (mut Str))
+              (v (ref View))
+              (o (ref Options))
+              (ids (ref (Vec i64)))
+              (heading (slice u8))
+              (group i64)] (-> void)
+  (let [t (borrow (.tree v))
+        total (tree/totals t (.apparent v))
+        (mut shown) false]
+    (for i (range 0 (Vec::len ids))
+      (let [id (Vec::at ids i)
+            n (node t id)
+            link (= (.kind n) Link)]
+        (when (or (and (= group 1) link) (and (= group 2) (not link))) (continue))
+        (unless shown
+          (Str::push-text! (mut out) heading)
+          (set! shown true))
+        (fmt/row! (mut out) (value v id) total (.si o) true)
+        (put! (mut out) (tree/path t id))
+        (when (= (.kind n) Folder) (put! (mut out) (str-of "/ ({})" (.items n))))
+        (Str::push! (mut out) 10))))
+  0)
+
+(defn ranked! [(out (mut Str)) (v (ref View)) (o (ref Options)) (root (ref Str))] (-> void)
+  (unless (.paths o) (fmt/header! (mut out) root (.tree v) o))
+  (unless (.only-ext o)
+    (let [r (rank/select v o)]
+      (cond
+        (.paths o)
+        (for i (range 0 (Vec::len (.entries r)))
+          (put! (mut out) (tree/path (.tree v) (Vec::at (.entries r) i)))
+          (Str::push! (mut out) (if (.zero o) 0 10)))
+        (.flat o) (group! (mut out) v o (.entries r) "\nTop entries:\n" 0)
+        :else
+        (do
+          (group! (mut out) v o (.dirs r) "\nLargest directories:\n" 0)
+          (group! (mut out) v o (.files r) "\nLargest files:\n" 1)
+          (group! (mut out) v o (.files r) "\nLargest symlinks:\n" 2)))))
+  (when (and (.by-ext o) (not (.paths o))) (extensions! (mut out) v o))
+  0)

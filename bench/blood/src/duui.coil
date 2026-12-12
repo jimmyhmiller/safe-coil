@@ -1,0 +1,825 @@
+;;; Read-only terminal browser. The event loop owns the terminal. A scan
+;;; task owns its directory workers, constructs the hierarchy, and returns
+;;; the complete tree by move. Names in imported scans are display data.
+(module race.duui)
+
+(export run)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [borrow])
+(import "safe.sync" :use [Arc with-lock])
+(import "safe.thread" :use [spawn Task])
+(import "race.io" :as io)
+(import "race.entry" :as ent :use [Folder Link])
+(import "race.jqtext" :as utf)
+(import "race.options" :as opt)
+(import "race.order" :as order)
+(import "race.darwin" :as dar)
+(import "race.duargs" :as args :use [Options ByName BySize ByCount Activity])
+(import "race.duterm" :as term :use [Terminal Size])
+(import "race.dutree" :as tree :use [Tree Scan node bytes])
+(import "race.durank" :use [View])
+(import "race.dubranch" :as branch :use [Family])
+(import "race.duscan" :as fs)
+(import "race.duncdu" :as ncdu)
+(import "race.dufmt" :as fmt :use [put! padded! human])
+
+(const Up 256)
+
+(const Down 257)
+
+(const Left 258)
+
+(const Right 259)
+
+(const Home 260)
+
+(const End 261)
+
+(const PageUp 262)
+
+(const PageDown 263)
+
+(const Paste 264)
+
+(const PasteEnd 265)
+
+(const Unknown 266)
+
+(const Rescan -2)
+
+(const Continue -1)
+
+;;; Escape on its own is a key. If a second ordinary byte is already
+;;; queued, leave it for the next event instead of swallowing it.
+(defstruct Keyboard [(pending i64 :default -1)])
+
+(defn escape-key! [(tty (ref Terminal)) (keyboard (mut Keyboard))] (-> i64)
+  (block :done
+    (let [first (term/read tty 20)]
+      (when (= first term/Idle) (return-from :done 27))
+      (when (< first 0) (return-from :done first))
+      (unless (or (= first 91) (= first 79))
+        (set! (.pending keyboard) first)
+        (return-from :done 27))
+      (let [(mut code) 0
+            (mut modifier) false]
+        (for i (range 16)
+          (let [k (term/read tty 20)]
+            (cond
+              (= k term/Idle) (return-from :done Unknown)
+              (< k 0) (return-from :done k)
+              (= k 59) (set! modifier true)
+              (and (>= k 48) (<= k 57)) (unless modifier (set! code (+ (* code 10) (- k 48))))
+              (= k 126)
+              (return-from
+                :done
+                  (case code
+                    1 Home
+                    4 End
+                    5 PageUp
+                    6 PageDown
+                    7 Home
+                    8 End
+                    200 Paste
+                    201 PasteEnd
+                    Unknown))
+              :else (return-from :done (case k 65 Up 66 Down 67 Right 68 Left 72 Home 70 End Unknown)))))))
+    Unknown))
+
+(defn read-key! [(tty (ref Terminal)) (keyboard (mut Keyboard)) (timeout i64)] (-> i64)
+  (let [b (if (>= (.pending keyboard) 0) (.pending keyboard) (term/read tty timeout))]
+    (set! (.pending keyboard) -1)
+    (if (= b 27) (escape-key! tty (mut keyboard)) b)))
+
+(defn interrupt [(key i64)] (-> i64)
+  (cond
+    (or (= key term/Interrupt) (= key 3)) 130
+    (= key 28) 131
+    (= key term/End) 0
+    :else Continue))
+
+;;; Frame composition. Dynamic text is always decoded and clipped to the
+;;; available columns. Strip control and bidi formatting characters from
+;;; filenames, paths, filter input and diagnostics before sending them.
+(defn dangerous? [(cp i64)] (-> bool)
+  (or (< cp 32)
+      (and (>= cp 127) (< cp 160))
+      (= cp 0x061c)
+      (and (>= cp 0x200e) (<= cp 0x200f))
+      (and (>= cp 0x2028) (<= cp 0x202e))
+      (and (>= cp 0x2066) (<= cp 0x2069))))
+
+(defn columns [(x i64)] (-> i64)
+  ; Conservative cell widths for wide CJK characters and emoji. Counting
+  ; a combining mark as one cell also bounds the bytes in a rendered row.
+  (if (or (and (>= x 0x1100) (<= x 0x115f))
+          (and (>= x 0x2329) (<= x 0x232a))
+          (and (>= x 0x2e80) (<= x 0xa4cf))
+          (and (>= x 0xac00) (<= x 0xd7a3))
+          (and (>= x 0xf900) (<= x 0xfaff))
+          (and (>= x 0xfe10) (<= x 0xfe6f))
+          (and (>= x 0xff01) (<= x 0xff60))
+          (and (>= x 0xffe0) (<= x 0xffe6))
+          (and (>= x 0x1f000) (<= x 0x1faff))
+          (>= x 0x20000))
+      2
+      1))
+
+(defn clipped! [(out (mut Str)) (s (ref Str)) (width i64)] (-> void)
+  (let [(mut at) 0
+        (mut left) width
+        end (Str::len s)]
+    (while (and (< at end) (> left 0))
+      (let [cp (utf/scalar s at end)
+            n (utf/width cp)
+            x (if (dangerous? cp) 0xfffd cp)
+            cells (columns x)]
+        (when (or (> cells left) (and (= cells left) (< (+ at n) end)))
+          (Str::push-text! (mut out) "…")
+          (break))
+        (utf/put-scalar! (mut out) x)
+        (set! left (- left cells))
+        (set! at (+ at n))))))
+
+(defn path! [(out (mut Str)) (s (ref Str)) (width i64)] (-> void)
+  ; Preserve the end of long paths. Skip any partial leading scalar.
+  (if (and (> width 2) (> (Str::len s) width))
+      (let [(mut at) (+ 1 (- (Str::len s) width))]
+        (while (and (< at (Str::len s)) (= (& (Str::byte s at) 192) 128)) (set! at (+ at 1)))
+        (Str::push-text! (mut out) "…")
+        (clipped! (mut out) (ent/copy-range s at (Str::len s)) (- width 1)))
+      (clipped! (mut out) s width)))
+
+(defn line! [(out (mut Str)) (row i64)] (-> void)
+  (put! (mut out) (str-of "\x1b;[0m\x1b;[{};1H\x1b;[2K" row)))
+
+(defn title! [(out (mut Str)) (path (ref Str)) (width i64)] (-> void)
+  (line! (mut out) 1)
+  (Str::push-text! (mut out) "\x1b;[1;36m cdu \x1b;[0;2m[read-only]  \x1b;[0;1m")
+  (path! (mut out) path (- width 19)))
+
+(defn text! [(out (mut Str)) (row i64) (s (ref Str)) (width i64)] (-> void)
+  (line! (mut out) row)
+  (clipped! (mut out) s (- width 1)))
+
+(defn enough? [(out (mut Str)) (size Size)] (-> bool)
+  (if (and (>= (.width size) 32) (>= (.height size) 8))
+      true
+      (do
+        (Str::push-text! (mut out) "\x1b;[2J")
+        (text! (mut out) 1 (Str::from "q quit  ·  resize to 32 × 8") (.width size))
+        false)))
+
+(defn present! [(out (mut Str))] (-> bool)
+  (Str::push-text! (mut out) "\x1b;[0m")
+  (let [ok (io/write! 1 out)]
+    (io/clear! (mut out))
+    ok))
+
+;;; During a scan each lock covers only a small copy. Cancellation is
+;;; cooperative between directories. On exit a blocked filesystem operation
+;;; can finish independently of restoring the terminal.
+(defstruct Snapshot [(view View) (family Family)])
+
+(defn worker [(config (Arc Options))] (-> Snapshot)
+  (let [o (Arc::get config)
+        root (Vec::at (.roots o) 0)
+        (mut state) (Scan :lca (.lca o))
+        t
+          (if (= (Str::len (.source o)) 0)
+              (fs/scan config root (mut state))
+              (match (ncdu/read (.source o) o)
+                (Some [tree] tree)
+                (None [] (Tree :errors 1 :error (Str::from "cannot read an ncdu v1 scan")))))
+        v
+          (View
+            :tree t
+            :sort (.sort o)
+            :apparent (.apparent o))
+        family (branch/index v false)]
+    (with-lock (Vec::at (.activity o) 0) a (set! (.done a) true))
+    (Snapshot :view v :family family)))
+
+(defn reset! [(o (ref Options))] (-> void)
+  (for i (range (len (.activity o)))
+    (with-lock (Vec::at (.activity o) i) a (set! a (Activity)))))
+
+(defn cancel! [(o (ref Options))] (-> void)
+  (for i (range (len (.activity o)))
+    (with-lock (Vec::at (.activity o) i) a (set! (.cancel a) true))))
+
+(defn ready? [(o (ref Options))] (-> bool)
+  (with-lock (Vec::at (.activity o) 0) a (.done a)))
+
+(defn progress [(o (ref Options))] (-> Activity)
+  (let [(mut totals) (Activity)]
+    (for i (range (len (.activity o)))
+      (with-lock (Vec::at (.activity o) i)
+                 a
+                 (set! (.files totals) (+ (.files totals) (.files a)))
+                 (set! (.dirs totals) (+ (.dirs totals) (.dirs a)))
+                 (set! (.errors totals) (+ (.errors totals) (.errors a)))
+                 (set! (.bytes totals) (tree/sum-bytes (.bytes totals) (.bytes a)))
+                 (when (and (> (.since a) 0) (or (= (.since totals) 0) (< (.since a) (.since totals))))
+                   (set! (.since totals) (.since a))
+                   (set! (.path totals) (clone (.path a))))))
+    totals))
+
+(defn scanning! [(out (mut Str)) (size Size) (o (ref Options)) (start i64)] (-> bool)
+  (when (enough? (mut out) size)
+    (let [a (progress o)
+          w (.width size)
+          now (dar/now-ns)
+          imported (> (Str::len (.source o)) 0)
+          elapsed (fmt/decimal (/ (- now start) 100000000))]
+      (Str::push-text! (mut out) "\x1b;[2J")
+      (title! (mut out) (if imported (borrow (.source o)) (Vec::at (.roots o) 0)) w)
+      (text! (mut out)
+             3
+             (str-of " {}  {} s  ·  {}"
+                     (if imported "Loading scan" "Scanning")
+                     elapsed
+                     (human (.bytes a) (.si o) false))
+             w)
+      (text! (mut out)
+             4
+             (str-of " {} files  ·  {} dirs  ·  {} errors" (.files a) (.dirs a) (.errors a))
+             w)
+      ; A root stat or an import can block before the first worker
+      ; receives a directory. Identify that path in the same way.
+      (let [worker (> (.since a) 0)
+            since (if worker (.since a) start)]
+        (when (and (or worker (= (.dirs a) 0)) (> (- now since) 2000000000))
+          (line! (mut out) 6)
+          (Str::push-text! (mut out) " Waiting for ")
+          (path! (mut out)
+                 (cond
+                   worker (borrow (.path a))
+                   imported (borrow (.source o))
+                   :else (Vec::at (.roots o) 0))
+                 (- w 14))))
+      (text! (mut out) (.height size) (Str::from " q / Esc  cancel scan") w)))
+  (present! (mut out)))
+
+(defn wait! [(tty (ref Terminal)) (out (mut Str)) (o (ref Options)) (start i64)] (-> i64)
+  (let [(mut next) (+ start 90000000)
+        (mut keyboard) (Keyboard)]
+    (loop (when (ready? o) (break Continue))
+      (let [key (read-key! tty (mut keyboard) 10)
+            status (interrupt key)]
+        (when (!= status Continue) (break status))
+        (when (or (= key 113) (= key 27)) (break 0)))
+      (when (>= (dar/now-ns) next)
+        (unless (scanning! (mut out) (term/size tty) o start) (break 1))
+        (set! next (+ next 90000000))))))
+
+(defn scan [(tty (ref Terminal)) (config (ref (Arc Options))) (out (mut Str))]
+  (-> (Result Snapshot i64))
+  (block
+    :done
+      (let [o (Arc::get config)
+            start (dar/now-ns)]
+        (reset! o)
+        (unless (scanning! (mut out) (term/size tty) o start) (return-from :done (Err 1)))
+        (let [task (spawn (worker (Arc::clone config)))
+              status (wait! tty (mut out) o start)]
+          (if (= status Continue)
+              (Ok (Task::join task))
+              (do (cancel! o) (Task::detach task) (Err status)))))))
+
+;;; Selection stores an index into rows. Both rows and order contain
+;;; stable node IDs. The synthetic parent row has ID -1. Keep display
+;;; units independent of the column used for sorting.
+(defstruct Browser
+  [(dir i64 :default -1)
+   (order (Vec i64) :default (Vec::new [i64]))
+   (rows (Vec i64) :default (Vec::new [i64]))
+   (cursor i64 :default 0)
+   (offset i64 :default 0)
+   (sort i64)
+   (by-app bool)
+   (logical bool)
+   (si bool)
+   (reverse bool :default false)
+   (folders bool :default true)
+   (graph i64 :default 0)
+   (filter Str :default (Str::new))
+   (editing bool :default false)
+   (changed bool :default false)
+   (help bool :default false)
+   (details bool :default false)
+   (paste bool :default false)
+   (notice Str :default (Str::new))
+   (location Str :default (Str::new))
+   (selection Str :default (Str::new))])
+
+(defn selected [(b (ref Browser))] (-> i64)
+  (if (< (.cursor b) (len (.rows b))) (get (.rows b) (.cursor b)) -1))
+
+(defn move! [(b (mut Browser)) (at i64)] (-> void)
+  (let [n (len (.rows b))]
+    (set! (.cursor b) (cond (or (= n 0) (< at 0)) 0 (>= at n) (- n 1) :else at))))
+
+(defn scroll! [(b (mut Browser)) (visible i64)] (-> void)
+  (let [end (- (len (.rows b)) visible)]
+    (when (> (.offset b) end) (set! (.offset b) (if (> end 0) end 0)))
+    (when (< (.cursor b) (.offset b)) (set! (.offset b) (.cursor b)))
+    (when (>= (.cursor b) (+ (.offset b) visible))
+      (set! (.offset b) (+ 1 (- (.cursor b) visible))))))
+
+;;; Collapse a chain of directories containing only another directory.
+;;; Sizes and sorting still use the complete entry at the head of the chain.
+(defn deepest [(t (ref Tree)) (id i64)] (-> i64)
+  (let [(mut here) id]
+    (loop (let [child (.only (node t here))]
+            (when (< child 0) (break here))
+            (set! here child)))))
+
+(defn label [(t (ref Tree)) (id i64)] (-> Str)
+  (let [end (deepest t id)]
+    (if (= id end)
+        (tree/name t id)
+        (let [parent (node t (.parent (node t id)))
+              skip (- (.hi parent) (.lo parent))
+              n (node t end)
+              s (tree/names t end)
+              at (+ (.lo n) skip)
+              start (if (and (< at (.hi n)) (= (Str::byte s at) 47)) (+ 1 at) at)]
+          (ent/copy-range s start (.hi n))))))
+
+(defn includes? [(s (ref Str)) (lo i64) (hi i64) (key (ref Str))] (-> bool)
+  (block :found
+    (let [n (Str::len key)]
+      (for start (range lo (+ 1 (- hi n)))
+        (let [(mut i) 0]
+          (while (< i n)
+            (let [c (Str::byte s (+ start i))
+                  folded (if (and (>= c 65) (<= c 90)) (| c 32) c)]
+              (unless (= folded (Str::byte key i)) (break)))
+            (set! i (+ i 1)))
+          (when (= i n) (return-from :found true)))))
+    false))
+
+(defn matches? [(t (ref Tree)) (id i64) (key (ref Str))] (-> bool)
+  (let [n (node t id)]
+    (cond
+      (= (Str::len key) 0) true
+      (< (.only n) 0) (includes? (tree/names t id) (.base n) (.hi n) key)
+      :else (let [s (label t id)] (includes? s 0 (Str::len s) key)))))
+
+(defn filter! [(b (mut Browser)) (t (ref Tree)) (keep i64)] (-> void)
+  (Vec::clear! (mut (.rows b)))
+  (let [up (>= (.parent (node t (.dir b))) 0)
+        key (opt/lower (.filter b))]
+    (when up (Vec::push! (mut (.rows b)) -1))
+    (set! (.cursor b) (if (and up (!= keep -1)) 1 0))
+    (for pass (range (if (.folders b) 2 1))
+      (for i (range (len (.order b)))
+        (let [id (get (.order b) i)
+              dir (= (.kind (node t id)) Folder)]
+          (when (and (.folders b) (!= dir (= pass 0))) (continue))
+          (when (matches? t id key)
+            (when (= id keep) (set! (.cursor b) (len (.rows b))))
+            (Vec::push! (mut (.rows b)) id)))))
+    (move! (mut b) (.cursor b))))
+
+(defn sort! [(b (mut Browser)) (v (mut View)) (keep i64)] (-> void)
+  (set! (.sort v) (.sort b))
+  (set! (.apparent v) (.by-app b))
+  (order/sort! v (mut (.order b)) (.reverse b))
+  (filter! (mut b) (.tree v) keep))
+
+(defn load! [(b (mut Browser)) (scan (mut Snapshot)) (dir i64) (keep i64)] (-> void)
+  (set! (.dir b) dir)
+  (set! (.offset b) 0)
+  (Vec::clear! (mut (.order b)))
+  (unless (= (.kind (node (.. scan view tree) dir)) Folder)
+    (Vec::push! (mut (.order b)) dir))
+  (let [ids (branch/children (.family scan) dir)]
+    (for i (range (len ids))
+      (let [id (get ids i)]
+        (when (>= (.kind (node (.. scan view tree) id)) 0) (Vec::push! (mut (.order b)) id)))))
+  (sort! (mut b) (mut (.view scan)) keep))
+
+(defn up! [(b (mut Browser)) (scan (mut Snapshot))] (-> void)
+  (let [(mut child) (.dir b)
+        parent
+          (loop (let [t (borrow (.. scan view tree))
+                      p (.parent (node t child))]
+                  (when (or (< p 0) (= p (.root t)) (!= (.only (node t p)) child)) (break p))
+                  (set! child p)))]
+    (if (< parent 0)
+        (set! (.notice b) (Str::from "At scan root"))
+        (do (io/clear! (mut (.filter b))) (load! (mut b) (mut scan) parent child)))))
+
+(defn open! [(b (mut Browser)) (scan (mut Snapshot))] (-> void)
+  (let [id (selected b)]
+    (cond
+      (= (len (.rows b)) 0) 0
+      (< id 0) (up! (mut b) (mut scan))
+      (= (.kind (node (.. scan view tree) id)) Folder)
+      (let [dir (deepest (.. scan view tree) id)]
+        (io/clear! (mut (.filter b)))
+        (load! (mut b) (mut scan) dir -2))
+      :else (set! (.details b) true))))
+
+;;; A rescan gives every node a fresh ID. Resolve saved names against
+;;; the next snapshot and stay inside the original scan root.
+(defn remember! [(b (mut Browser)) (t (ref Tree))] (-> void)
+  (let [id (selected b)]
+    (set! (.location b) (tree/path t (.dir b)))
+    (set! (.selection b) (if (< id 0) (Str::new) (tree/name t id)))))
+
+(defn locate [(t (ref Tree)) (path (ref Str))] (-> i64)
+  (block :found
+    (when (= (Str::len path) 0) (return-from :found (.root t)))
+    (for w (range (len (.parts t)))
+      (let [p (Vec::at (.parts t) w)]
+        (for i (range (len (.dirs p)))
+          (let [id (get (.dirs p) i)
+                n (node t id)]
+            (when (= (ent/compare-range (.text p) (.lo n) (.hi n) path 0 (Str::len path)) 0)
+              (return-from :found id))))))
+    (.root t)))
+
+(defn restore! [(b (mut Browser)) (scan (mut Snapshot))] (-> void)
+  (let [dir (locate (.. scan view tree) (.location b))]
+    (when (and (> (Str::len (.location b)) 0)
+               (not (= (tree/path (.. scan view tree) dir) (.location b))))
+      (io/clear! (mut (.filter b)))
+      (set! (.notice b) (Str::from "Directory changed, showing scan root")))
+    (load! (mut b) (mut scan) dir -2)
+    (when (> (Str::len (.selection b)) 0)
+      (for i (range (len (.rows b)))
+        (let [id (get (.rows b) i)]
+          (when (and (>= id 0) (= (.selection b) (tree/name (.. scan view tree) id)))
+            (set! (.cursor b) i)
+            (break)))))))
+
+;;; The table sheds optional columns on narrow terminals. Its height
+;;; follows the current window so paging and painting agree on row counts.
+(defn page-size [(s Size)] (-> i64)
+  (if (> (.height s) 5) (- (.height s) 5) 1))
+
+(defn sort-name [(b (ref Browser))] (-> Str)
+  (let [key
+          (Str::from (cond
+                       (= (.sort b) ByName) "name"
+                       (= (.sort b) ByCount) "count"
+                       (.by-app b) "apparent"
+                       :else "size"))
+        ascending (!= (= (.sort b) ByName) (.reverse b))]
+    (str-of "{}{}" key (if ascending "↑" "↓"))))
+
+(defn graph-name [(b (ref Browser))] (-> Str)
+  (Str::from (case (.graph b) 0 "bar + %" 1 "bar" 2 "percent" "no bars")))
+
+(defn heat! [(out (mut Str)) (fraction i64)] (-> void)
+  (let [eighths (fmt/ratio fraction 1000 96)]
+    (Str::push! (mut out) 32)
+    (Str::push-text! (mut out)
+                     (cond
+                       (>= fraction 500) "\x1b;[31m"
+                       (>= fraction 200) "\x1b;[33m"
+                       :else "\x1b;[36m"))
+    (for i (range 12)
+      (let [value (- eighths (* 8 i))]
+        (Str::push-text! (mut out)
+                         (cond
+                           (<= value 0) " "
+                           (= value 1) "▏"
+                           (= value 2) "▎"
+                           (= value 3) "▍"
+                           (= value 4) "▌"
+                           (= value 5) "▋"
+                           (= value 6) "▊"
+                           (= value 7) "▉"
+                           :else "█"))))
+    (Str::push-text! (mut out) "\x1b;[39m")))
+
+(defn row! [(out (mut Str))
+            (t (ref Tree))
+            (b (ref Browser))
+            (id i64)
+            (width i64)
+            (total i64)
+            (active bool)] (-> void)
+  (Str::push-text! (mut out) (if active "\x1b;[7m▍ " "  "))
+  (if (< id 0)
+      (Str::push-text! (mut out) "\x1b;[36m../  parent")
+      (let [n (node t id)
+            k (.kind n)
+            amount (bytes n (.logical b))
+            fraction (if (> amount total) 0 (fmt/ratio amount total 1000))
+            bar (and (>= width 62) (<= (.graph b) 1))
+            pct (and (>= width 44) (or (= (.graph b) 0) (= (.graph b) 2)))
+            count (>= width 82)
+            available (- width 16 (if bar 13 0) (if pct 7 0) (if count 11 0))]
+        (padded! (mut out) (human amount (.si b) false) 10)
+        (when bar (heat! (mut out) fraction))
+        (when pct
+          ; A shared inode charged to a common ancestor can be larger
+          ; than its direct parent's total. Its local share is undefined.
+          (if (> amount total)
+              (Str::push-text! (mut out) "      –")
+              (do
+                (padded! (mut out) (fmt/decimal fraction) 6)
+                (Str::push! (mut out) 37))))
+        (when count
+          (padded! (mut out) (if (= k Folder) (str-of "{}" (.items n)) (Str::from "·")) 11))
+        (Str::push-text! (mut out)
+                         (cond
+                           (= k Folder) "  \x1b;[1;36m/"
+                           (= k Link) "  \x1b;[33m@"
+                           :else "   "))
+        (clipped! (mut out) (label t id) available))))
+
+(defn header! [(out (mut Str)) (t (ref Tree)) (b (ref Browser)) (width i64)] (-> void)
+  (let [dir (node t (.dir b))
+        amount (human (bytes dir (.logical b)) (.si b) false)
+        mode (Str::from (if (.logical b) "apparent" "disk"))]
+    (title! (mut out) (tree/path t (.dir b)) width)
+    (let [count (str-of "{} {}" (.items dir) (if (= (.items dir) 1) "item" "items"))
+          stats
+            (if (< (.parent dir) 0)
+                (str-of "{} files  ·  {} dirs  ·  {} links" (.files t) (.dirs t) (.links t))
+                (str-of "{} scanned" (human (tree/totals t (.logical b)) (.si b) false)))]
+      (text! (mut out)
+             2
+             (str-of " {} {}  ·  {}  ·  {}  ·  {} errors  ·  {} ms"
+                     amount
+                     mode
+                     count
+                     stats
+                     (.errors t)
+                     (.ms t))
+             width))
+    (line! (mut out) 3)
+    (Str::push-text! (mut out) "\x1b;[2m")
+    (clipped! (mut out)
+              (str-of " Sort {}  ·  {}  ·  {}  ·  {}"
+                      (sort-name b)
+                      (if (.folders b) "dirs first" "mixed")
+                      (graph-name b)
+                      (if (.si b) "SI" "binary units"))
+              (- width 1))))
+
+(defn footer! [(out (mut Str)) (t (ref Tree)) (b (ref Browser)) (size Size)] (-> void)
+  (let [w (.width size)
+        h (.height size)
+        n (len (.rows b))
+        id (selected b)
+        query (borrow (.filter b))
+        active (> (Str::len query) 0)]
+    (line! (mut out) (- h 1))
+    (cond
+      (> (Str::len (.notice b)) 0)
+      (do
+        (Str::push-text! (mut out) "\x1b;[33m ")
+        (clipped! (mut out) (.notice b) (- w 2)))
+      (or (.editing b) active)
+      (let [matches (- n (if (>= (.parent (node t (.dir b))) 0) 1 0))
+            prefix (str-of " {} {}  /" matches (if (= matches 1) "match" "matches"))]
+        (put! (mut out) prefix)
+        (path! (mut out) query (- w 2 (Str::len prefix)))
+        (when (.editing b) (Str::push-text! (mut out) "▏")))
+      (> n 0)
+      (let [prefix (str-of " {}/{}  " (+ 1 (.cursor b)) n)]
+        (put! (mut out) prefix)
+        (path! (mut out) (if (>= id 0) (tree/path t id) (Str::from "../")) (- w 1 (Str::len prefix))))
+      :else (Str::push-text! (mut out) " No entries"))
+    (text! (mut out)
+           h
+           (Str::from (cond
+                        (.editing b) " Enter keep  Esc clear  Ctrl-U erase"
+                        (>= w 94)
+                        " j/k move  Enter open  h up  s/A/n/C sort  g graph  / filter  r rescan  ? help  q quit"
+                        (>= w 62) " j/k move  Enter open  h up  / filter  ? help  q quit"
+                        :else " j/k  Enter  /  ? help  q quit"))
+           w)))
+
+(defn table! [(out (mut Str)) (t (ref Tree)) (b (mut Browser)) (size Size)] (-> void)
+  (let [w (.width size)
+        visible (page-size size)
+        total (bytes (node t (.dir b)) (.logical b))]
+    (scroll! (mut b) visible)
+    (header! (mut out) t b w)
+    (for i (range visible)
+      (line! (mut out) (+ 4 i))
+      (let [index (+ (.offset b) i)]
+        (cond
+          (< index (len (.rows b)))
+          (row! (mut out) t b (get (.rows b) index) w total (= index (.cursor b)))
+          (and (= i 0) (= (len (.rows b)) 0))
+          (Str::push-text! (mut out)
+                           (if (> (Str::len (.filter b)) 0) " No matching entries" " Empty directory"))
+          :else 0)))
+    (footer! (mut out) t b size)))
+
+(defn help! [(out (mut Str)) (size Size)] (-> void)
+  (let [w (.width size)
+        h (.height size)]
+    (Str::push-text! (mut out) "\x1b;[2J")
+    (text! (mut out) 1 (Str::from " cdu keys  ·  read-only") w)
+    (if (< h 14)
+        (do
+          (text! (mut out) 2 (Str::from " j/k move  Enter open  h up") w)
+          (text! (mut out) 3 (Str::from " s/A sort disk/apparent") w)
+          (text! (mut out) 4 (Str::from " n/C sort name/count") w)
+          (text! (mut out) 5 (Str::from " a size  t dirs first  g bar") w)
+          (text! (mut out) 6 (Str::from " / filter   r rescan   q quit") w))
+        (do
+          (text! (mut out) 3 (Str::from " j k   ↓ ↑       Move selection") w)
+          (text! (mut out) 4 (Str::from " Home End PgUp PgDn   Jump") w)
+          (text! (mut out) 5 (Str::from " Enter l →       Open directory or show file details") w)
+          (text! (mut out) 6 (Str::from " h ← Backspace   Parent within this scan") w)
+          (text! (mut out)
+                 7
+                 (Str::from " s A n C         Sort by disk, apparent, name, count. Repeat to reverse.")
+                 w)
+          (text! (mut out)
+                 8
+                 (Str::from " a t u           Toggle apparent sizes, directories first, SI units")
+                 w)
+          (text! (mut out) 9 (Str::from " g               Cycle heat bars and percentages") w)
+          (text! (mut out)
+                 10
+                 (Str::from " /               Live filter. Enter keeps it. Escape clears it.")
+                 w)
+          (text! (mut out) 11 (Str::from " i               Details for the selected entry") w)
+          (text! (mut out) 12 (Str::from " r               Rescan or reload the imported file") w)
+          (text! (mut out) 13 (Str::from " q Esc           Quit") w)))
+    (text! (mut out) h (Str::from " Press any key to close") w)))
+
+(defn details! [(out (mut Str)) (t (ref Tree)) (b (ref Browser)) (size Size)] (-> void)
+  (let [w (.width size)
+        id (selected b)
+        target (if (< id 0) (.dir b) id)
+        n (node t target)
+        kind
+          (Str::from (cond
+                       (= (.kind n) Folder) "Directory"
+                       (= (.kind n) Link) "Symbolic link"
+                       :else "File"))]
+    (Str::push-text! (mut out) "\x1b;[2J")
+    (title! (mut out) (tree/path t target) w)
+    (text! (mut out)
+           3
+           (if (= (.kind n) Folder) (str-of " {}  ·  {} items" kind (.items n)) (str-of " {}" kind))
+           w)
+    (text! (mut out) 4 (str-of " Disk       {} bytes" (.disk n)) w)
+    (text! (mut out) 5 (str-of " Apparent   {} bytes" (.apparent n)) w)
+    (text! (mut out) (.height size) (Str::from " Press any key to close") w)))
+
+(defn paint! [(out (mut Str)) (snapshot (ref Snapshot)) (b (mut Browser)) (size Size)] (-> bool)
+  (when (enough? (mut out) size)
+    (cond
+      (.help b) (help! (mut out) size)
+      (.details b) (details! (mut out) (.. snapshot view tree) b size)
+      :else (table! (mut out) (.. snapshot view tree) (mut b) size)))
+  (present! (mut out)))
+
+(defn erase! [(s (mut Str))] (-> void)
+  (when (> (Str::len s) 0)
+    (let [(mut i) (- (Str::len s) 1)]
+      (while (and (> i 0) (= (& (Str::byte s i) 192) 128))
+        (set! i (- i 1)))
+      (io/truncate! (mut s) i))))
+
+(defn edit! [(b (mut Browser)) (key i64)] (-> void)
+  (cond
+    (or (= key 10) (= key 13)) (set! (.editing b) false)
+    (= key 27) (do (set! (.editing b) false) (io/clear! (mut (.filter b))) (set! (.changed b) true))
+    (= key 21) (do (io/clear! (mut (.filter b))) (set! (.changed b) true))
+    (or (= key 8) (= key 127)) (do (erase! (mut (.filter b))) (set! (.changed b) true))
+    (and (>= key 32) (< key 256) (< (Str::len (.filter b)) 4096))
+    (do (Str::push! (mut (.filter b)) (cast u8 key)) (set! (.changed b) true))
+    :else 0))
+
+(defn refresh! [(b (mut Browser)) (t (ref Tree))] (-> void)
+  (when (.changed b)
+    (set! (.changed b) false)
+    (set! (.offset b) 0)
+    (filter! (mut b) t -2)))
+
+(defn sort-key! [(b (mut Browser)) (v (mut View)) (key i64)] (-> void)
+  (let [keep (selected b)
+        mode (case key #\n ByName #\C ByCount BySize)
+        app (= key #\A)
+        same (and (= (.sort b) mode) (or (!= mode BySize) (= app (.by-app b))))]
+    (set! (.reverse b) (and same (not (.reverse b))))
+    (set! (.by-app b) app)
+    (set! (.sort b) mode)
+    (sort! (mut b) (mut v) keep)))
+
+(defn action! [(b (mut Browser)) (scan (mut Snapshot)) (key i64) (page i64)] (-> i64)
+  (block :done
+    (let [status (interrupt key)]
+      (when (!= status Continue) (return-from :done status)))
+    (io/clear! (mut (.notice b)))
+    (when (or (= key Paste) (= key PasteEnd))
+      (set! (.paste b) (= key Paste))
+      (return-from :done Continue))
+    (when (.paste b)
+      (when (and (.editing b) (>= key 32) (< key 256) (!= key 127))
+        (edit! (mut b) key))
+      (return-from :done Continue))
+    (when (or (.help b) (.details b))
+      (set! (.help b) false)
+      (set! (.details b) false)
+      (return-from :done Continue))
+    (when (.editing b)
+      (edit! (mut b) key)
+      (return-from :done Continue))
+    (refresh! (mut b) (.. scan view tree))
+    (cond
+      (= key #\q) (return-from :done 0)
+      (= key 27)
+      (do
+        (when (= (Str::len (.filter b)) 0) (return-from :done 0))
+        (edit! (mut b) 27))
+      (= key #\r) (do (remember! (mut b) (.. scan view tree)) (return-from :done Rescan))
+      (= key #\?) (set! (.help b) true)
+      (= key #\i) (set! (.details b) true)
+      (= key #\/) (set! (.editing b) true)
+      (or (= key #\j) (= key Down)) (move! (mut b) (+ (.cursor b) 1))
+      (or (= key #\k) (= key Up)) (move! (mut b) (- (.cursor b) 1))
+      (or (= key PageUp) (= key 21)) (move! (mut b) (- (.cursor b) page))
+      (or (= key PageDown) (= key 4)) (move! (mut b) (+ (.cursor b) page))
+      (or (= key Home) (= key #\0)) (move! (mut b) 0)
+      (or (= key End) (= key #\G)) (move! (mut b) (len (.rows b)))
+      (or (= key #\l) (= key Right) (= key 10) (= key 13)) (open! (mut b) (mut scan))
+      (or (= key #\h) (= key Left) (= key 8) (= key 127)) (up! (mut b) (mut scan))
+      (or (= key #\n) (= key #\C) (= key #\A) (= key #\s)) (sort-key! (mut b) (mut (.view scan)) key)
+      (= key #\a) (set! (.logical b) (not (.logical b)))
+      (= key #\u) (set! (.si b) (not (.si b)))
+      (= key #\g) (set! (.graph b) (% (+ 1 (.graph b)) 4))
+      (= key #\t)
+      (let [keep (selected b)]
+        (set! (.folders b) (not (.folders b)))
+        (filter! (mut b) (.. scan view tree) keep))
+      (= key #\d) (set! (.notice b) (Str::from "Deletion is disabled in this read-only browser."))
+      :else 0)
+    Continue))
+
+(defn browse! [(tty (ref Terminal)) (out (mut Str)) (b (mut Browser)) (scan (mut Snapshot))] (-> i64)
+  (block :done
+    (restore! (mut b) (mut scan))
+    (let [(mut size) (term/size tty)
+          (mut dirty) true
+          (mut keyboard) (Keyboard)]
+      (loop (when dirty
+              (refresh! (mut b) (.. scan view tree))
+              (unless (paint! (mut out) scan (mut b) size) (return-from :done 1))
+              (set! dirty false))
+        ; Drain short bursts before repainting and filtering the directory.
+        (for i (range 64)
+          (let [key (read-key! tty (mut keyboard) (if (= i 0) 75 0))]
+            (when (= key term/Idle) (break))
+            (when (and (or (< (.width size) 32) (< (.height size) 8))
+                       (or (= key #\q) (= key 27)))
+              (return-from :done 0))
+            (let [status (action! (mut b) (mut scan) key (page-size size))]
+              (when (!= status Continue) (return-from :done status)))
+            (set! dirty true)))
+        (let [now (term/size tty)]
+          (when (or (!= (.width size) (.width now)) (!= (.height size) (.height now)))
+            (set! dirty true)
+            (set! size now)
+            (Str::push-text! (mut out) "\x1b;[2J")))))
+    0))
+
+(defn session! [(tty (ref Terminal)) (config (ref (Arc Options))) (message (mut Str))] (-> i64)
+  (let [o (Arc::get config)
+        (mut b)
+          (Browser
+            :sort (.sort o)
+            :by-app (.apparent o)
+            :logical (.apparent o)
+            :si (.si o))
+        (mut out) (Str::with-capacity 8192)]
+    (loop (match (scan tty config (mut out))
+            (Err [status] (break status))
+            (Ok [snapshot]
+                (let [(mut current) snapshot]
+                  (when (< (.. current view tree root) 0)
+                    (let [detail (borrow (.. current view tree error))]
+                      (Str::push-text! (mut message) "cannot open scan")
+                      (when (> (Str::len detail) 0)
+                        (Str::push-text! (mut message) " · ")
+                        (clipped! (mut message) detail 250)))
+                    (break 2))
+                  (when (> (.. current view tree errors) 0)
+                    (set! (.notice b) (Str::from "Some entries could not be read")))
+                  (let [status (browse! tty (mut out) (mut b) (mut current))]
+                    (unless (= status Rescan) (break status)))))))))
+
+(defn run [(config (ref (Arc Options)))] (-> i64)
+  (let [(mut message) (Str::new)
+        status
+          (match (term/open)
+            (None [] (set! message (Str::from "cannot configure the terminal")) 2)
+            (Some [tty] (session! tty config (mut message))))]
+    (if (> (Str::len message) 0) (args/fail message) status)))

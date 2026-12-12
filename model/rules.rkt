@@ -883,8 +883,16 @@
    (where τ ,(place-type (term Σ) (term Γ) (term x)))
    (side-condition ,(available? (term Γ) (term x)))
    (side-condition ,(write-ok? (active (term Σ) (term Γ) (term Λ)) (term x)))
-   (where L ,(loans-of (term Λ) (term x)))
-   (where Γ_1 ,(if (mutant? 'copy-mut) (term Γ) (mark-moved (term Γ) (term x))))
+   ;; In Coil's comparison mode a reference name lends through itself.
+   ;; The borrower keeps the source unavailable until its last use. A
+   ;; dropped view or an exclusive closure still moves in that mode.
+   (where any_lend ,(and (mutant? 'coil-reborrow)
+                         (match (term τ) [`(mut ,_) #t] [_ #f])))
+   (where L ,(if (term any_lend)
+                 (exclusive-loans (term (* x)))
+                 (loans-of (term Λ) (term x))))
+   (where Γ_1 ,(if (or (term any_lend) (mutant? 'copy-mut))
+                   (term Γ) (mark-moved (term Γ) (term x))))
    -------------------------------------------- "move-mut"
    (chk Σ Γ Λ x τ L Γ_1)]
 

@@ -1,0 +1,1800 @@
+;;; The interpreter is a generator. A sink gives a continuation for one value
+;;; (pipe, select, binding, reduction, limit...) and can stop its own upstream
+;;; generator early. Only operations that need a collection build an array.
+(module race.jqrun)
+(import "race.jqsyntax" :as q :use [Program Node])
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Value Doc])
+(import "race.jqops" :as op)
+(import "race.jqpath" :as path :use [Place])
+(import "race.jqreader" :as reader)
+(import "race.jqstream" :as stream)
+(import "race.jqdate" :as date)
+(import "race.jqzone" :as zone)
+(import "race.jqoutput" :as output :use [Output Options])
+(import "race.jqrx" :as rx)
+(import "race.io" :as io)
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+
+(const Print -2)
+
+(const Collect -1)
+
+(const TakeOne 200)
+
+(const BoolResult 201)
+
+(const RightOperand 202)
+
+(const LeftOperand 203)
+
+(const Argument 204)
+
+(const Pred 205)
+
+(const Branch 206)
+
+(const FirstMatch 207)
+
+(const Guard 208)
+
+(const Pattern 209)
+
+(const Flags 210)
+
+(const AssignValue 211)
+
+(const Resume 212)
+
+(const Parameter 213)
+
+(const Lower 214)
+
+(const Upper 215)
+
+(const Base 216)
+
+(const ObjectKey 217)
+
+(const ObjectValue 218)
+
+(const RangeFrom 219)
+
+(const RangeTo 220)
+
+(const RangeStep 221)
+
+(const Count 222)
+
+(const Initial 223)
+
+(const Accumulate 224)
+
+(const SetAt 225)
+
+(defstruct Frame [(slot i64) (parent i64) (expr i64) (env i64) (value Value)])
+
+(defstruct Sink
+  [(op i64) (id i64) (next i64) (input Value) (env i64) (state Value) (count i64) (row i64 :default -1)])
+
+(defstruct Pair [(name Value) (value Value)])
+
+(defstruct Machine
+  [(d Doc)
+   (out Output)
+   (cache rx/Cache)
+   (zone zone/Zone)
+   (source reader/Source)
+   (builders (Vec stream/Builder))
+   (halted bool :default false)
+   (exit-code i64 :default 0)
+   (frames (Vec Frame))
+   (sinks (Vec Sink))
+   (values (Vec Value))
+   (pairs (Vec Pair))
+   (fault Value)
+   (next-step i64 :default -1)
+   (stop i64 :default -1)
+   (depth i64 :default 0)])
+
+(defn machine [(doc Doc) (options Options)] (-> Machine)
+  (Machine
+    :d doc
+    :out (output/output options)
+    :cache (rx/cache)
+    :zone (zone/new)
+    :source (reader/new)
+    :builders (Vec::new [stream/Builder])
+    :frames (Vec::new [Frame])
+    :sinks (Vec::new [Sink])
+    :values (Vec::new [Value])
+    :pairs (Vec::new [Pair])
+    :fault (j/missing)))
+
+(defn failed? :inline (Always) [(m (ref Machine))] (-> bool)
+  (!= (j/kind (.fault m)) j/Missing))
+
+(defn stopped? :inline (Always) [(m (ref Machine))] (-> bool)
+  (or (failed? m) (>= (.stop m) 0) (.. m out failed) (!= (.. m out error) 0) (.halted m)))
+
+(defn fail! [(m (mut Machine)) (reason (ref Str))] (-> void)
+  (unless (failed? m)
+    (let [v (j/string! (mut (.d m)) reason)] (set! (.fault m) v))))
+
+(defn error! [(m (mut Machine)) (message (slice u8))] (-> void)
+  (fail! (mut m) (Str::from message)))
+
+(defn cannot-iterate! [(m (mut Machine)) (v Value)] (-> void)
+  (fail! (mut m) (str-of "Cannot iterate over {}" (j/article v))))
+
+(defn bind! [(m (mut Machine)) (parent i64) (slot i64) (v Value) (expr i64) (env i64)] (-> i64)
+  (let [id (len (.frames m))]
+    (Vec::push! (mut (.frames m))
+                (Frame
+                  :slot slot
+                  :parent parent
+                  :expr expr
+                  :env env
+                  :value v))
+    id))
+
+(defn sink! [(m (mut Machine)) (action i64) (id i64) (next i64) (v Value) (env i64)] (-> i64)
+  (let [at (len (.sinks m))]
+    (Vec::push! (mut (.sinks m))
+                (Sink
+                  :op action
+                  :id id
+                  :next next
+                  :input v
+                  :env env
+                  :state (j/missing)
+                  :count 0))
+    at))
+
+(defn close! [(m (mut Machine)) (at i64)] (-> void)
+  (when (= (.stop m) at) (set! (.stop m) -1))
+  (Vec::pop! (mut (.sinks m))))
+
+(defn store! [(m (mut Machine)) (at i64) (v Value)] (-> void)
+  (set! (.state (Vec::at-mut (mut (.sinks m)) at)) v))
+
+(defn count! [(m (mut Machine)) (at i64) (n i64)] (-> void)
+  (set! (.count (Vec::at-mut (mut (.sinks m)) at)) n))
+
+(defn result! [(code (ref Program)) (m (mut Machine)) (dest i64) (result (Result Value Str))] (-> void)
+  (match result
+    (Ok [v] (send! code (mut m) dest v))
+    (Err [message] (fail! (mut m) message))))
+
+(defn one! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64)] (-> Value)
+  (let [at (sink! (mut m) TakeOne -1 Collect v env)]
+    (run! code (mut m) id v env at)
+    (let [result (.state (get (.sinks m) at))]
+      (close! (mut m) at)
+      result)))
+
+(defn captured! [(m (mut Machine)) (base i64)] (-> Value)
+  (let [values (j/pack! (mut (.d m)) j/Array (.values m) base (len (.values m)))]
+    (j/trim! (mut (.values m)) base)
+    values))
+
+(defn collect! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64)] (-> Value)
+  (let [base (len (.values m))]
+    (run! code (mut m) id v env Collect)
+    (captured! (mut m) base)))
+
+(defn evaluate! [(code (ref Program))
+                 (m (mut Machine))
+                 (action i64)
+                 (id i64)
+                 (child i64)
+                 (v Value)
+                 (env i64)
+                 (dest i64)] (-> void)
+  (let [at (sink! (mut m) action id dest v env)]
+    (run! code (mut m) child v env at)
+    (close! (mut m) at)))
+
+(defn variable! [(code (ref Program)) (m (mut Machine)) (node Node) (v Value) (env i64) (dest i64)]
+  (-> void)
+  (block :done
+    (let [(mut i) env]
+      (while (>= i 0)
+        (let [frame (get (.frames m) i)]
+          (when (= (.slot frame) (.slot node))
+            (if (< (.expr frame) 0)
+                (send! code (mut m) dest (.value frame))
+                (run! code (mut m) (.expr frame) v (.env frame) dest))
+            (return-from :done 0))
+          (set! i (.parent frame)))))
+    (error! (mut m) "variable is outside its lexical scope")
+    0))
+
+;;; Filter arguments capture their caller's lexical environment. Bind a
+;;; run of these directly, and suspend at a value parameter until the
+;;; argument produces the next value.
+(defn invoke! [(code (ref Program))
+               (m (mut Machine))
+               (id i64)
+               (v Value)
+               (args-env i64)
+               (env i64)
+               (dest i64)
+               (index i64)] (-> void)
+  (let [node (q/node code id)
+        f (Vec::at (.functions code) (.a node))
+        top (len (.frames m))
+        (mut i) index
+        (mut scope) env]
+    (while (< i (.c node))
+      (let [param (get (.params f) i)
+            arg (q/link code (+ (.b node) i))]
+        (when (.variable param)
+          (let [at (sink! (mut m) Parameter id dest v args-env)]
+            (store! (mut m) at (j/integer scope))
+            (count! (mut m) at i)
+            (run! code (mut m) arg v args-env at)
+            (close! (mut m) at))
+          (break))
+        (set! scope (bind! (mut m) scope (.id param) (j/nil) arg args-env))
+        (set! i (+ i 1))))
+    (when (= i (.c node)) (run! code (mut m) (.body f) v scope dest))
+    (j/trim! (mut (.frames m)) top)))
+
+;;; All variants introduce the same set of slots. Entries untouched by
+;;; the chosen pattern stay null. Dynamic keys run in the caller's scope,
+;;; before the new slots become visible to the body.
+(defn unpack! [(code (ref Program))
+               (m (mut Machine))
+               (id i64)
+               (v Value)
+               (env i64)
+               (base i64)] (-> bool)
+  (block
+    :out
+      (let [node (q/node code id)
+            object (= (.op node) q/Object)]
+        (when (= (.op node) q/Variable)
+          (set! (.value (Vec::at-mut (mut (.frames m)) (+ base (.a node)))) v)
+          (return-from :out true))
+        (for i (range (.b node))
+          (let [at (+ (.a node) (if object (* i 2) i))
+                key
+                  (if object
+                      (let [expr (q/link code at)
+                            step (q/node code expr)]
+                        (if (= (.op step) q/Constant) (.v step) (one! code (mut m) expr v env)))
+                      (j/integer i))
+                child (q/link code (if object (+ at 1) at))]
+            (when (or (stopped? m) (= (j/kind key) j/Missing)) (return-from :out false))
+            (match (op/index (.d m) v key)
+              (Err [reason] (fail! (mut m) reason) (return-from :out false))
+              (Ok [x]
+                  (unless (unpack! code (mut m) child x env base) (return-from :out false))))))
+        true)))
+
+(defn bindings! [(code (ref Program))
+                 (m (mut Machine))
+                 (variants Node)
+                 (i i64)
+                 (v Value)
+                 (env i64)] (-> i64)
+  (let [id (q/link code (+ (.a variants) i))
+        base (len (.frames m))
+        (mut parent) env]
+    (if (and (= (.c variants) 1) (= (.op (q/node code id)) q/Variable))
+        (bind! (mut m) env (.slot variants) v -1 -1)
+        (do
+          (for k (range (.c variants))
+            (set! parent (bind! (mut m) parent (+ (.slot variants) k) (j/nil) -1 -1)))
+          (if (unpack! code (mut m) id v env base) parent -1)))))
+
+(defn bound-body! [(code (ref Program)) (m (mut Machine)) (s Sink) (v Value)] (-> void)
+  (let [node (q/node code (.id s))
+        variants (q/node code (.slot node))
+        base (len (.frames m))]
+    (for i (range (.b variants))
+      (let [frame (bindings! code (mut m) variants i v (.env s))
+            final (= (+ i 1) (.b variants))
+            (mut downstream) false]
+        (when (>= frame 0)
+          (if final
+              (run! code (mut m) (.b node) (.input s) frame (.next s))
+              (let [at (sink! (mut m) Guard -1 (.next s) v frame)]
+                (run! code (mut m) (.b node) (.input s) frame at)
+                (set! downstream (> (.count (get (.sinks m) at)) 0))
+                (close! (mut m) at))))
+        (j/trim! (mut (.frames m)) base)
+        (when (or final downstream (not (failed? m))) (break))
+        (set! (.fault m) (j/missing))))))
+
+;;; Labels share lexical lookup with arguments but point to a live sink.
+;;; A break stops the producer until that particular sink is unwound.
+(defn label! [(code (ref Program))
+              (m (mut Machine))
+              (node Node)
+              (v Value)
+              (env i64)
+              (dest i64)] (-> void)
+  (let [at (sink! (mut m) Guard -1 dest v env)
+        frame (bind! (mut m) env (.slot node) (j/nil) -2 at)]
+    (run! code (mut m) (.a node) v frame at)
+    (Vec::pop! (mut (.frames m)))
+    (close! (mut m) at)))
+
+(defn break-label! [(m (mut Machine)) (node Node) (env i64)] (-> void)
+  (block :done
+    (let [(mut i) env]
+      (while (>= i 0)
+        (let [frame (get (.frames m) i)]
+          (when (= (.slot frame) (.slot node))
+            (set! (.stop m) (.env frame))
+            (return-from :done 0))
+          (set! i (.parent frame)))))
+    (error! (mut m) "label is outside its lexical scope")
+    0))
+
+;;; Each initial value starts a fresh traversal. Keep the last update as
+;;; the next accumulator. Foreach forwards every intermediate value, so
+;;; an enclosing limit can stop during an update or its extraction.
+(defn fold! [(code (ref Program))
+             (m (mut Machine))
+             (id i64)
+             (v Value)
+             (init Value)
+             (env i64)
+             (dest i64)] (-> void)
+  (let [node (q/node code id)
+        at (sink! (mut m) (.op node) id dest v env)]
+    (store! (mut m) at init)
+    (run! code (mut m) (.a node) v env at)
+    (let [final (.state (get (.sinks m) at))]
+      (close! (mut m) at)
+      (when (= (.op node) q/Reduce) (send! code (mut m) dest final)))))
+
+(defn fold-step! [(code (ref Program)) (m (mut Machine)) (at i64) (s Sink) (x Value)] (-> void)
+  (let [node (q/node code (.id s))
+        variants (q/node code (.slot node))
+        top (len (.frames m))
+        frame (bindings! code (mut m) variants 0 x (.env s))]
+    (when (>= frame 0)
+      (let [step (sink! (mut m) Accumulate (.id s) at x frame)]
+        (store! (mut m) at (j/nil))
+        (run! code (mut m) (.c node) (.state s) frame step)
+        (close! (mut m) step)))
+    (j/trim! (mut (.frames m)) top)))
+
+(defn diagnostic! [(m (mut Machine)) (v Value) (debug bool)] (-> void)
+  (output/flush! (mut (.out m)))
+  (let [text
+          (if debug
+              (let [(mut line) (Str::from "[\"DEBUG:\",")]
+                (j/render! (.d m) v (mut line) true false 0)
+                (Str::push-text! (mut line) "]\n")
+                line)
+              (j/display (.d m) v))]
+    (unless (io/write! 2 text) (set! (.. m out failed) true))))
+
+(defn halt-error! [(m (mut Machine)) (v Value) (status Value)] (-> void)
+  (if (j/numeric? status)
+      (do
+        (diagnostic! (mut m) v false)
+        (let [n (j/index-of-number (.d m) status)] (set! (.exit-code m) (& n 255)))
+        (set! (.halted m) true))
+      (error! (mut m) "halt_error requires a numeric exit status")))
+
+(defn send! [(code (ref Program)) (m (mut Machine)) (dest i64) (v Value)] (-> void)
+  (cond
+    (stopped? m) 0
+    (> (j/height v) j/MaxHeight) (error! (mut m) "result is nested too deeply")
+    (= dest Print) (output/write! (mut (.out m)) (.d m) v)
+    (= dest Collect) (Vec::push! (mut (.values m)) v)
+    :else
+    (let [s (get (.sinks m) dest)
+          op (.op s)
+          next (.next s)
+          input (.input s)
+          env (.env s)]
+      (case op
+        Guard
+          (do
+            (send! code (mut m) next v)
+            (when (failed? m) (count! (mut m) dest 1)))
+        TakeOne (do (store! (mut m) dest v) (set! (.stop m) dest))
+        q/Last (store! (mut m) dest v)
+        q/Add
+          (match (op/binary! (mut (.d m)) q/Plus (.state s) v)
+            (Ok [sum] (store! (mut m) dest sum))
+            (Err [reason] (fail! (mut m) reason)))
+        q/Limit
+          (do
+            (count! (mut m) dest (- (.count s) 1))
+            (send! code (mut m) next v)
+            (when (and (= (.count s) 1) (not (stopped? m))) (set! (.stop m) dest)))
+        q/Nth
+          (if (= (.count s) 0)
+              (do (store! (mut m) dest v) (set! (.stop m) dest))
+              (count! (mut m) dest (- (.count s) 1)))
+        q/Pipe (run! code (mut m) (.id s) v env next)
+        q/Select (when (j/truthy? v) (send! code (mut m) next input))
+        q/Alternative (when (j/truthy? v) (count! (mut m) dest 1) (send! code (mut m) next v))
+        q/Conditional
+          (let [node (q/node code (.id s))]
+            (run! code (mut m) (if (j/truthy? v) (.b node) (.c node)) input env next))
+        q/Bind (bound-body! code (mut m) s v)
+        q/Skip
+          (if (= (.count s) 0)
+              (send! code (mut m) next v)
+              (count! (mut m) dest (- (.count s) 1)))
+        Initial (fold! code (mut m) (.id s) input v env next)
+        Accumulate
+          (let [node (q/node code (.id s))
+                dest (.next (get (.sinks m) next))]
+            (store! (mut m) next v)
+            (when (= (.op node) q/Foreach)
+              (run! code (mut m) (.at (.v node)) v env dest)))
+        q/Reduce (fold-step! code (mut m) dest s v)
+        q/Foreach (fold-step! code (mut m) dest s v)
+        BoolResult (send! code (mut m) next (j/yes (j/truthy? v)))
+        Branch
+          (let [node (q/node code (.id s))]
+            (if (= (j/truthy? v) (= (.op node) q/And))
+                (evaluate! code (mut m) BoolResult -1 (.b node) input env next)
+                (send! code (mut m) next (j/yes (j/truthy? v)))))
+        RightOperand
+          (let [node (q/node code (.id s))
+                at (sink! (mut m) LeftOperand (.op node) next v env)]
+            (run! code (mut m) (.a node) input env at)
+            (close! (mut m) at))
+        LeftOperand
+          (let [result (op/binary! (mut (.d m)) (.id s) v input)]
+            (result! code (mut m) next result))
+        q/Negate
+          (let [result (op/numeric! (mut (.d m)) q/Negate v)]
+            (result! code (mut m) next result))
+        Argument
+          (let [result (op/binary! (mut (.d m)) (.id s) input v)]
+            (result! code (mut m) next result))
+        Pattern
+          (let [node (q/node code (.id s))
+                op (.op node)
+                flags (if (or (= op q/Sub) (= op q/Gsub)) (.c node) (.b node))]
+            (if (< flags 0)
+                (regex! code (mut m) node input v (j/nil) env next)
+                (let [at (sink! (mut m) Flags (.id s) next input env)]
+                  (store! (mut m) at v)
+                  (run! code (mut m) flags input env at)
+                  (close! (mut m) at))))
+        Flags (regex! code (mut m) (q/node code (.id s)) input (.state s) v env next)
+        ObjectKey (object-value! code (mut m) (.id s) (.row s) (.count s) input v env next)
+        ObjectValue
+          (do
+            (set! (mut (.pairs m)) (+ (.row s) (.count s)) (Pair :name (.state s) :value v))
+            (fields! code (mut m) (.id s) (.row s) (+ (.count s) 1) input env next))
+        Parameter
+          (let [node (q/node code (.id s))
+                f (Vec::at (.functions code) (.a node))
+                param (get (.params f) (.count s))
+                frame (bind! (mut m) (.at (.state s)) (.id param) v -1 -1)]
+            (invoke! code (mut m) (.id s) input env frame next (+ (.count s) 1))
+            (Vec::pop! (mut (.frames m))))
+        Lower (bounds! code (mut m) (.id s) input v env next)
+        Upper (base! code (mut m) (.id s) input (.state s) v env next)
+        Base (access! code (mut m) (.id s) v input (.state s) next)
+        RangeFrom (range-end! code (mut m) (.id s) input v env next)
+        RangeTo (range-step! code (mut m) (.id s) input (.state s) v env next)
+        RangeStep (range-values! code (mut m) input (.state s) v next)
+        Count (counted! code (mut m) (q/node code (.id s)) input v env next)
+        Resume (series! code (mut m) (.id s) (.count s) input v env next)
+        AssignValue (update! code (mut m) (q/node code (.id s)) input v env next)
+        q/GetPath (let [result (path/get-value (.d m) input v)] (result! code (mut m) next result))
+        q/DelPaths (delete-paths! code (mut m) (q/node code (.id s)) input v env next)
+        q/SetPath
+          (let [node (q/node code (.id s))
+                at (sink! (mut m) SetAt (.id s) next input env)]
+            (store! (mut m) at v)
+            (run! code (mut m) (.a node) input env at)
+            (close! (mut m) at))
+        SetAt
+          (let [result (set-path! code (mut m) (q/node code (.id s)) input v (.state s) env)]
+            (send! code (mut m) next result))
+        q/FromStream
+          (match (stream/feed! (mut (Vec::at-mut (mut (.builders m)) (.id s))) (mut (.d m)) v)
+            (Err [reason] (fail! (mut m) reason))
+            (Ok [result]
+                (unless (= (j/kind result) j/Missing) (send! code (mut m) next result))))
+        q/TruncateStream
+          (match (stream/truncate! (mut (.d m)) (.id s) v)
+            (Err [reason] (fail! (mut m) reason))
+            (Ok [result]
+                (unless (= (j/kind result) j/Missing) (send! code (mut m) next result))))
+        q/Strftime
+          (let [result
+                  (if (= (.id s) q/Strptime)
+                      (date/parse! (mut (.d m)) input v)
+                      (date/format! (mut (.d m)) (mut (.zone m)) input v (= (.id s) q/Strflocaltime)))]
+            (result! code (mut m) next result))
+        q/Debug (diagnostic! (mut m) v true)
+        q/HaltError (halt-error! (mut m) input v)
+        q/Error (set! (.fault m) v)
+        Pred (run! code (mut m) (.id s) v env next)
+        FirstMatch
+          (when (= (j/truthy? v) (= (.id s) q/Any))
+            (store! (mut m) dest (j/yes (j/truthy? v)))
+            (set! (.stop m) dest))
+        (error! (mut m) "invalid generator continuation")))))
+
+(defn iterate! [(code (ref Program)) (m (mut Machine)) (v Value) (dest i64)] (-> void)
+  (if (j/container? v)
+      (for i (range (j/n v))
+        (when (stopped? m) (break))
+        (let [item (j/child (.d m) v i)]
+          (send! code (mut m) dest item)))
+      (cannot-iterate! (mut m) v)))
+
+(defn descend! [(code (ref Program)) (m (mut Machine)) (v Value) (dest i64)] (-> void)
+  (send! code (mut m) dest v)
+  (when (j/container? v)
+    (for i (range (j/n v))
+      (when (stopped? m) (break))
+      (let [child (j/child (.d m) v i)]
+        (descend! code (mut m) child dest)))))
+
+(defn try! [(code (ref Program)) (m (mut Machine)) (node Node) (v Value) (env i64) (dest i64)] (-> void)
+  ; Forward each value immediately so that first and limit can stop even
+  ; an unbounded guarded expression. Exceptions raised in the continuation
+  ; belong to the caller and must pass through this catch unchanged.
+  (let [at (sink! (mut m) Guard -1 dest v env)]
+    (run! code (mut m) (.a node) v env at)
+    (let [downstream (> (.count (get (.sinks m) at)) 0)
+          fault (.fault m)]
+      (close! (mut m) at)
+      (when (and (not downstream) (failed? m))
+        (set! (.fault m) (j/missing))
+        (when (>= (.b node) 0) (run! code (mut m) (.b node) fault env dest))))))
+
+(defn map! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64)] (-> Value)
+  (let [base (len (.values m))]
+    (if (j/container? v)
+        (for i (range (j/n v))
+          (when (stopped? m) (break))
+          (let [x (j/child (.d m) v i)]
+            (run! code (mut m) id x env Collect)))
+        (cannot-iterate! (mut m) v))
+    (captured! (mut m) base)))
+
+;;; Objects retain at most one result per key. Array walk flattens the
+;;; filter's results for each child. The root is an ordinary generator.
+(defn map-values! [(code (ref Program))
+                   (m (mut Machine))
+                   (id i64)
+                   (v Value)
+                   (env i64)
+                   (dest i64)
+                   (walk bool)
+                   (depth i64)] (-> void)
+  (cond
+    (> depth 512) (error! (mut m) "walk is nested too deeply")
+    (not (j/container? v)) (if walk (run! code (mut m) id v env dest) (cannot-iterate! (mut m) v))
+    :else
+    (let [base (len (.values m))
+          obj (= (j/kind v) j/Object)]
+      (for i (range (j/n v))
+        (when (stopped? m) (break))
+        (let [x (j/child (.d m) v i)]
+          (if (and walk (not obj))
+              (map-values! code (mut m) id x env Collect true (+ depth 1))
+              (let [at (sink! (mut m) TakeOne -1 dest x env)]
+                (if walk
+                    (map-values! code (mut m) id x env at true (+ depth 1))
+                    (run! code (mut m) id x env at))
+                (let [value (.state (get (.sinks m) at))]
+                  (close! (mut m) at)
+                  (unless (= (j/kind value) j/Missing)
+                    (when obj (Vec::push! (mut (.values m)) (j/key (.d m) v i)))
+                    (Vec::push! (mut (.values m)) value)))))))
+      (let [updated (j/pack! (mut (.d m)) (j/kind v) (.values m) base (len (.values m)))]
+        (j/trim! (mut (.values m)) base)
+        (if walk (run! code (mut m) id updated env dest) (send! code (mut m) dest updated))))))
+
+(defn sort-by! [(code (ref Program)) (m (mut Machine)) (node Node) (v Value) (env i64) (dest i64)]
+  (-> void)
+  (if (= (j/kind v) j/Array)
+      (let [(mut keys) (Vec::new [Value])
+            op (.op (q/node code (.a node)))
+            single (or (= op q/Field) (= op q/Identity) (= op q/Constant))]
+        (Vec::reserve! (mut keys) (j/n v))
+        (for i (range (j/n v))
+          (when (stopped? m) (break))
+          (let [item (j/item (.d m) v i)
+                key
+                  (cond
+                    (= op q/Identity) item
+                    (and (= op q/Field) (= (j/kind item) j/Object))
+                    (j/field-of (.d m) item (.v (q/node code (.a node))))
+                    single (one! code (mut m) (.a node) item env)
+                    :else (collect! code (mut m) (.a node) item env))]
+            (Vec::push! (mut keys) (j/sort-key (.d m) key))))
+        (unless (stopped? m)
+          (let [result (op/sorted! (mut (.d m)) v keys (.op node))]
+            (send! code (mut m) dest result))))
+      (cannot-iterate! (mut m) v)))
+
+;;; Allocate the entire row before evaluating any field. An inner object
+;;; may send its result to an enclosing row while both are still active.
+;;; Stable row indices keep those writes separate, even across buffer growth.
+(defn object! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64) (dest i64)] (-> void)
+  (let [row (len (.pairs m))
+        n (.b (q/node code id))]
+    (Vec::reserve! (mut (.pairs m)) n)
+    (for i (range n)
+      (Vec::push! (mut (.pairs m)) (Pair :name (j/missing) :value (j/missing))))
+    (fields! code (mut m) id row 0 v env dest)
+    (j/trim! (mut (.pairs m)) row)))
+
+(defn object-value! [(code (ref Program))
+                     (m (mut Machine))
+                     (id i64)
+                     (row i64)
+                     (index i64)
+                     (v Value)
+                     (key Value)
+                     (env i64)
+                     (dest i64)] (-> void)
+  (if (!= (j/kind key) j/StringValue)
+      (error! (mut m) "Cannot use a non-string as an object key")
+      (let [expr (q/link code (+ (.a (q/node code id)) (* 2 index) 1))
+            at (sink! (mut m) ObjectValue id dest v env)]
+        (set! (.row (Vec::at-mut (mut (.sinks m)) at)) row)
+        (count! (mut m) at index)
+        (store! (mut m) at key)
+        (if (= (.op (q/node code expr)) q/Implicit)
+            (let [result (op/index (.d m) v key)] (result! code (mut m) at result))
+            (run! code (mut m) expr v env at))
+        (close! (mut m) at))))
+
+;;; A generator suspends the remaining fields and resumes them for each
+;;; emitted key or value. Scalar fields can extend the row in a simple loop.
+(defn fields! [(code (ref Program))
+               (m (mut Machine))
+               (id i64)
+               (row i64)
+               (index i64)
+               (v Value)
+               (env i64)
+               (dest i64)] (-> void)
+  (let [node (q/node code id)
+        (mut i) index]
+    (while (and (< i (.b node)) (not (stopped? m)))
+      (let [start (+ (.a node) (* 2 i))
+            name (q/link code start)
+            key (q/node code name)
+            expr (q/link code (+ start 1))
+            value (q/node code expr)]
+        (unless (= (.op key) q/Constant)
+          (let [at (sink! (mut m) ObjectKey id dest v env)]
+            (set! (.row (Vec::at-mut (mut (.sinks m)) at)) row)
+            (count! (mut m) at i)
+            (run! code (mut m) name v env at)
+            (close! (mut m) at))
+          (break))
+        (unless (and (= (j/kind (.v key)) j/StringValue)
+                     (or (= (.op value) q/Identity) (= (.op value) q/Constant) (= (.op value) q/Field)))
+          (object-value! code (mut m) id row i v (.v key) env dest)
+          (break))
+        (let [item
+                (cond
+                  (= (.op value) q/Identity) v
+                  (= (.op value) q/Constant) (.v value)
+                  (= (j/kind v) j/Object) (j/field-of (.d m) v (.v value))
+                  :else (one! code (mut m) expr v env))]
+          (set! (mut (.pairs m)) (+ row i) (Pair :name (.v key) :value item)))
+        (set! i (+ i 1))))
+    (when (and (= i (.b node)) (not (stopped? m)))
+      (let [(mut pairs) (j/object-room! (mut (.d m)) (.b node))]
+        (for k (range row (+ row (.b node)))
+          (let [pair (get (.pairs m) k)]
+            (j/put! (mut (.d m)) (mut pairs) (.name pair) (.value pair))))
+        (let [result (j/finish! (mut (.d m)) j/Object (.lo pairs))]
+          (send! code (mut m) dest result))))))
+
+;;; A dynamic subscript is itself a generator. Supply the base value to
+;;; every pair of bounds in turn so an enclosing first or limit can stop
+;;; before an arbitrarily large list of candidate indices is built.
+(defn access! [(code (ref Program))
+               (m (mut Machine))
+               (op i64)
+               (v Value)
+               (low Value)
+               (high Value)
+               (dest i64)] (-> void)
+  (let [result
+          (cond
+            (= op q/Slice) (op/slice (.d m) v low high false)
+            (and (= (j/kind v) j/Array) (= (j/kind low) j/Array))
+            (op/search! (mut (.d m)) q/Indices v low)
+            (and (= (j/kind low) j/Object)
+                 (or (= (j/kind v) j/Array) (= (j/kind v) j/StringValue) (= (j/kind v) j/Null)))
+            (op/slice (.d m) v (j/named (.d m) low "start") (j/named (.d m) low "end") false)
+            :else (op/index (.d m) v low))]
+    (result! code (mut m) dest result)))
+
+(defn base! [(code (ref Program))
+             (m (mut Machine))
+             (id i64)
+             (v Value)
+             (low Value)
+             (high Value)
+             (env i64)
+             (dest i64)] (-> void)
+  (let [node (q/node code id)]
+    (if (= (.a node) 0)
+        (access! code (mut m) (.op node) v low high dest)
+        (let [at (sink! (mut m) Base (.op node) dest low env)]
+          (store! (mut m) at high)
+          (run! code (mut m) (.a node) v env at)
+          (close! (mut m) at)))))
+
+(defn bounds! [(code (ref Program))
+               (m (mut Machine))
+               (id i64)
+               (v Value)
+               (low Value)
+               (env i64)
+               (dest i64)] (-> void)
+  (let [high (.c (q/node code id))]
+    (cond
+      (< high 0) (base! code (mut m) id v low (j/nil) env dest)
+      (= (.op (q/node code high)) q/Constant)
+      (base! code (mut m) id v low (.v (q/node code high)) env dest)
+      :else
+      (let [at (sink! (mut m) Upper id dest v env)]
+        (store! (mut m) at low)
+        (run! code (mut m) high v env at)
+        (close! (mut m) at)))))
+
+(defn subscript! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64) (dest i64)]
+  (-> void)
+  (let [low (.b (q/node code id))]
+    (cond
+      (< low 0) (bounds! code (mut m) id v (j/nil) env dest)
+      (= (.op (q/node code low)) q/Constant) (bounds! code (mut m) id v (.v (q/node code low)) env dest)
+      :else (evaluate! code (mut m) Lower id low v env dest))))
+
+(defn range-values! [(code (ref Program)) (m (mut Machine)) (a Value) (b Value) (step Value) (dest i64)]
+  (-> void)
+  (if (and (j/numeric? a) (j/numeric? b) (j/numeric? step))
+      (let [(mut x) (j/magnitude (.d m) a)
+            end (j/magnitude (.d m) b)
+            dx (j/magnitude (.d m) step)]
+        (while (and (not (stopped? m)) (or (and (> dx 0.0) (< x end)) (and (< dx 0.0) (> x end))))
+          (let [v (j/number! (mut (.d m)) x)]
+            (send! code (mut m) dest v))
+          (when (and (not (stopped? m)) (= (+ x dx) x))
+            (error! (mut m) "range step is too small")
+            (break))
+          (set! x (+ x dx))))
+      (let [invalid (cond (not (j/numeric? a)) a (not (j/numeric? b)) b :else step)]
+        (fail! (mut m) (str-of "range needs numbers, not {}" (j/article invalid))))))
+
+(defn range-step! [(code (ref Program))
+                   (m (mut Machine))
+                   (id i64)
+                   (v Value)
+                   (low Value)
+                   (high Value)
+                   (env i64)
+                   (dest i64)] (-> void)
+  (let [step (.c (q/node code id))]
+    (if (< step 0)
+        (range-values! code (mut m) low high (j/integer 1) dest)
+        (let [at (sink! (mut m) RangeStep id dest low env)]
+          (store! (mut m) at high)
+          (run! code (mut m) step v env at)
+          (close! (mut m) at)))))
+
+(defn range-end! [(code (ref Program))
+                  (m (mut Machine))
+                  (id i64)
+                  (v Value)
+                  (start Value)
+                  (env i64)
+                  (dest i64)] (-> void)
+  (let [end (.b (q/node code id))]
+    (if (< end 0)
+        (range-values! code (mut m) (j/integer 0) start (j/integer 1) dest)
+        (let [at (sink! (mut m) RangeTo id dest v env)]
+          (store! (mut m) at start)
+          (run! code (mut m) end v env at)
+          (close! (mut m) at)))))
+
+(defn stream-bound! [(code (ref Program))
+                     (m (mut Machine))
+                     (node Node)
+                     (v Value)
+                     (env i64)
+                     (dest i64)] (-> void)
+  (let [op (.op node)
+        expr (.a node)]
+    (if (< expr 0)
+        (let [result (op/array-op! (mut (.d m)) op v)] (result! code (mut m) dest result))
+        (let [at (sink! (mut m) (if (= op q/Last) q/Last TakeOne) -1 dest v env)]
+          (run! code (mut m) expr v env at)
+          (let [x (.state (get (.sinks m) at))
+                none (= (j/kind x) j/Missing)]
+            (close! (mut m) at)
+            (cond
+              (= op q/IsEmpty) (send! code (mut m) dest (j/yes none))
+              (not none) (send! code (mut m) dest x)
+              :else 0))))))
+
+;;; A fractional limit emits an item while the remaining count is
+;;; positive. skip and nth discard only whole items. Test the sign
+;;; before rounding so a negative fraction cannot turn into zero.
+(defn stream-count [(d (ref Doc)) (op i64) (count Value)] (-> i64)
+  (let [n (j/index-of-number d count)]
+    (cond
+      (= n 0)
+      (let [order (j/compare d count (j/integer 0))]
+        (cond (< order 0) -1 (and (= op q/Limit) (> order 0)) 1 :else 0))
+      (and (= op q/Limit) (> n 0) (< n 9223372036854775807) (> (j/magnitude d count) (cast f64 n)))
+      (+ n 1)
+      :else n)))
+
+;;; A count argument can yield several results. Each one controls a
+;;; separate traversal and may itself be short-circuited downstream.
+(defn counted! [(code (ref Program))
+                (m (mut Machine))
+                (node Node)
+                (v Value)
+                (count Value)
+                (env i64)
+                (dest i64)] (-> void)
+  (let [op (.op node)]
+    (cond
+      (= op q/Combinations) (combinations! code (mut m) v count (>= (.a node) 0) dest)
+      ; Only the generator form of nth takes a count. nth(key) is .[key].
+      (and (= op q/Nth) (< (.b node) 0)) (access! code (mut m) q/Index v count (j/nil) dest)
+      (not (j/numeric? count)) (error! (mut m) "expected a number")
+      (= op q/Flatten)
+      (let [n (j/index-of-number (.d m) count)
+            result (op/flatten! (mut (.d m)) v n)]
+        (result! code (mut m) dest result))
+      :else
+      (let [n (stream-count (.d m) op count)]
+        (cond
+          (< n 0)
+          (error! (mut m)
+                  (cond
+                    (= op q/Limit) "limit doesn't support negative count"
+                    (= op q/Skip) "skip doesn't support negative count"
+                    :else "nth doesn't support negative indices"))
+          (and (= op q/Limit) (= n 0)) 0
+          :else
+          (let [at (sink! (mut m) op -1 dest v env)]
+            (count! (mut m) at n)
+            (run! code (mut m) (.b node) v env at)
+            (let [item (.state (get (.sinks m) at))]
+              (close! (mut m) at)
+              (when (and (= op q/Nth) (!= (j/kind item) j/Missing))
+                (send! code (mut m) dest item)))))))))
+
+(defn quantify! [(code (ref Program)) (m (mut Machine)) (node Node) (v Value) (env i64) (dest i64)]
+  (-> void)
+  (let [at (sink! (mut m) FirstMatch (.op node) dest v env)
+        predicate (cond (>= (.b node) 0) (.b node) (>= (.a node) 0) (.a node) :else 0)
+        pred (sink! (mut m) Pred predicate at v env)]
+    (if (>= (.b node) 0)
+        (run! code (mut m) (.a node) v env pred)
+        (iterate! code (mut m) v pred))
+    (close! (mut m) pred)
+    (let [state (.state (get (.sinks m) at))]
+      (close! (mut m) at)
+      (send! code (mut m) dest (if (= (j/kind state) j/Missing) (j/yes (= (.op node) q/All)) state)))))
+
+(defn repeat! [(code (ref Program)) (m (mut Machine)) (node Node) (v Value) (env i64) (dest i64)]
+  (-> void)
+  (if (= (.op node) q/Repeat)
+      (while (not (stopped? m)) (run! code (mut m) (.a node) v env dest))
+      (let [(mut state) v
+            until (= (.op node) q/Until)]
+        (while (not (stopped? m))
+          (let [test (one! code (mut m) (.a node) state env)]
+            (when (= (j/kind test) j/Missing) (break))
+            (when (= (j/truthy? test) until)
+              (when until (send! code (mut m) dest state))
+              (break)))
+          (unless until (send! code (mut m) dest state))
+          (when (stopped? m) (break))
+          (let [at (sink! (mut m) q/Last -1 dest state env)]
+            (run! code (mut m) (.b node) state env at)
+            (set! state (.state (get (.sinks m) at)))
+            (close! (mut m) at))
+          (when (= (j/kind state) j/Missing) (break))))))
+
+(defn recurse! [(code (ref Program)) (m (mut Machine)) (node Node) (v Value) (env i64) (dest i64)]
+  (-> void)
+  (if (< (.a node) 0)
+      (descend! code (mut m) v dest)
+      (let [(mut todo) (Vec::new [Value])]
+        (Vec::push! (mut todo) v)
+        (while (and (> (len todo) 0) (not (stopped? m)))
+          (let [x (get todo (- (len todo) 1))]
+            (Vec::pop! (mut todo))
+            (send! code (mut m) dest x)
+            (when (stopped? m) (break))
+            (let [next (collect! code (mut m) (.a node) x env)]
+              (for i (range (j/n next))
+                (let [item (j/item (.d m) next (- (j/n next) 1 i))]
+                  (when (if (< (.b node) 0)
+                            (!= (j/kind item) j/Null)
+                            (let [test (one! code (mut m) (.b node) item env)]
+                              (and (!= (j/kind test) j/Missing) (j/truthy? test))))
+                    (Vec::push! (mut todo) item))))))))))
+
+(defn combinations! [(code (ref Program))
+                     (m (mut Machine))
+                     (v Value)
+                     (n Value)
+                     (repeat bool)
+                     (dest i64)] (-> void)
+  (block :out
+    (unless (= (j/kind v) j/Array) (cannot-iterate! (mut m) v) (return-from :out 0))
+    (unless (j/numeric? n) (error! (mut m) "combinations needs a number") (return-from :out 0))
+    (let [size (j/index-of-number (.d m) n)
+          (mut indices) (Vec::new [i64])]
+      (when (or (< size 0) (> size 1000000))
+        (error! (mut m) "combinations needs a count")
+        (return-from :out 0))
+      (for i (range size)
+        (let [values (if repeat v (j/item (.d m) v i))]
+          (unless (= (j/kind values) j/Array) (cannot-iterate! (mut m) values) (return-from :out 0))
+          (when (= (j/n values) 0) (return-from :out 0))
+          (Vec::push! (mut indices) 0)))
+      (while (not (stopped? m))
+        (let [base (j/begin (.d m))]
+          (for i (range size)
+            (let [values (if repeat v (j/item (.d m) v i))
+                  item (j/item (.d m) values (get indices i))]
+              (j/push! (mut (.d m)) item)))
+          (let [row (j/finish! (mut (.d m)) j/Array base)]
+            (send! code (mut m) dest row)))
+        (let [(mut at) size]
+          (loop (when (= at 0) (return-from :out 0))
+            (set! at (- at 1))
+            (let [values (if repeat v (j/item (.d m) v at))
+                  next (+ (get indices at) 1)]
+              (when (< next (j/n values)) (set! (mut indices) at next) (break))
+              (set! (mut indices) at 0))))))
+    0))
+
+;;; Assignment paths form a tree of container edits. A whole .[] update
+;;; copies the containing array once. Deletions use the original indices,
+;;; with gaps compacted after all siblings have been visited.
+(defn path-key! [(m (mut Machine))
+                 (tree (mut (Vec Place)))
+                 (parent i64)
+                 (key Value)
+                 (targets (mut (Vec i64)))] (-> void)
+  (match (path/append! (.d m) (mut tree) parent key)
+    (Err [reason] (fail! (mut m) reason))
+    (Ok [child] (Vec::push! (mut targets) child))))
+
+(defn path-slice! [(m (mut Machine))
+                   (tree (mut (Vec Place)))
+                   (parent i64)
+                   (lo Value)
+                   (hi Value)
+                   (targets (mut (Vec i64)))] (-> void)
+  (let [key (path/descriptor! (mut (.d m)) lo hi)]
+    (path-key! (mut m) (mut tree) parent key (mut targets))))
+
+;;; A filter parameter on the left of an assignment must be interpreted as
+;;; a path in the caller's environment. A value parameter still evaluates
+;;; normally before the body starts.
+(defn path-call! [(code (ref Program))
+                  (m (mut Machine))
+                  (node Node)
+                  (caller i64)
+                  (env i64)
+                  (i i64)
+                  (tree (mut (Vec Place)))
+                  (parent i64)
+                  (targets (mut (Vec i64)))
+                  (depth i64)] (-> void)
+  (let [f (Vec::at (.functions code) (.a node))]
+    (cond
+      (> depth path/MaxDepth) (error! (mut m) "path is nested too deeply")
+      (= i (.c node)) (paths! code (mut m) (.body f) env (mut tree) parent (mut targets) depth)
+      :else
+      (let [param (get (.params f) i)
+            arg (q/link code (+ (.b node) i))
+            v (.old (get tree parent))
+            values (if (.variable param) (collect! code (mut m) arg v caller) (j/nil))]
+        (for k (range (if (.variable param) (j/n values) 1))
+          (when (stopped? m) (break))
+          (let [item (if (.variable param) (j/item (.d m) values k) (j/nil))
+                frame (bind! (mut m) env (.id param) item (if (.variable param) -1 arg) caller)]
+            (path-call! code
+                        (mut m)
+                        node
+                        caller
+                        frame
+                        (+ i 1)
+                        (mut tree)
+                        parent
+                        (mut targets)
+                        (+ depth 1))
+            (Vec::pop! (mut (.frames m)))))))))
+
+(defn path-bind! [(code (ref Program))
+                  (m (mut Machine))
+                  (node Node)
+                  (env i64)
+                  (tree (mut (Vec Place)))
+                  (parent i64)
+                  (targets (mut (Vec i64)))
+                  (depth i64)] (-> void)
+  (let [variants (q/node code (.slot node))
+        v (.old (get tree parent))
+        values (collect! code (mut m) (.a node) v env)
+        base (len (.frames m))]
+    (for k (range (j/n values))
+      (when (stopped? m) (break))
+      (let [x (j/item (.d m) values k)]
+        (for i (range (.b variants))
+          (let [frame (bindings! code (mut m) variants i x env)]
+            (when (>= frame 0)
+              (paths! code (mut m) (.b node) frame (mut tree) parent (mut targets) depth))
+            (j/trim! (mut (.frames m)) base)
+            (when (or (= (+ i 1) (.b variants)) (not (failed? m))) (break))
+            (set! (.fault m) (j/missing))))))))
+
+(defn paths! [(code (ref Program))
+              (m (mut Machine))
+              (id i64)
+              (env i64)
+              (tree (mut (Vec Place)))
+              (parent i64)
+              (targets (mut (Vec i64)))
+              (depth i64)] (-> void)
+  (unless (stopped? m)
+    (if (or (> depth path/MaxDepth) (>= (.depth m) 768))
+        (error! (mut m) "path is nested too deeply")
+        (do
+          (let [saved (.next-step m)]
+            (when (= depth 0) (set! (.next-step m) -1))
+            (set! (.depth m) (+ (.depth m) 1))
+            (trace! code (mut m) id env (mut tree) parent (mut targets) depth)
+            (set! (.depth m) (- (.depth m) 1))
+            (set! (.next-step m) saved))))))
+
+(defn path-error [(code (ref Program)) (d (ref Doc)) (v Value) (step i64)] (-> Str)
+  (block
+    :out
+      (let [result (j/stringify d v)
+            (mut id) step]
+        (when (>= id 0)
+          (while (= (.op (q/node code id)) q/Pipe) (set! id (.a (q/node code id))))
+          (let [node (q/node code id)
+                op (.op node)
+                key
+                  (cond
+                    (= op q/Field) (.v node)
+                    (and (= op q/Index) (= (.op (q/node code (.b node))) q/Constant))
+                    (.v (q/node code (.b node)))
+                    :else (j/missing))]
+            (when (= op q/Iterate)
+              (return-from
+                :out (str-of "Invalid path expression near attempt to iterate through {}" result)))
+            (unless (= (j/kind key) j/Missing)
+              (return-from
+                :out
+                  (str-of "Invalid path expression near attempt to access element {} of {}"
+                          (j/stringify d key)
+                          result)))))
+        (str-of "Invalid path expression with result {}" result))))
+
+(defn trace! [(code (ref Program))
+              (m (mut Machine))
+              (id i64)
+              (env i64)
+              (tree (mut (Vec Place)))
+              (parent i64)
+              (targets (mut (Vec i64)))
+              (depth i64)] (-> void)
+  (block :out
+    (let [node (q/node code id)
+          op (.op node)
+          v (.old (get tree parent))
+          next (+ depth 1)]
+      (cond
+        (= op q/Identity) (Vec::push! (mut targets) parent)
+        (= op q/Field) (path-key! (mut m) (mut tree) parent (.v node) (mut targets))
+        (= op q/GetPath)
+        (let [paths (collect! code (mut m) (.a node) v env)]
+          (for i (range (j/n paths))
+            (when (stopped? m) (break))
+            (let [keys (j/item (.d m) paths i)]
+              (match (path/follow! (.d m) (mut tree) parent keys)
+                (Err [reason] (fail! (mut m) reason))
+                (Ok [child] (Vec::push! (mut targets) child))))))
+        (and (or (= op q/First) (= op q/Last)) (< (.a node) 0))
+        (path-key! (mut m) (mut tree) parent (j/integer (if (= op q/First) 0 -1)) (mut targets))
+        (and (= op q/Nth) (< (.b node) 0))
+        (let [keys (collect! code (mut m) (.a node) v env)]
+          (for i (range (j/n keys))
+            (let [key (j/item (.d m) keys i)]
+              (path-key! (mut m) (mut tree) parent key (mut targets)))))
+        (= op q/Bind) (path-bind! code (mut m) node env (mut tree) parent (mut targets) next)
+        (= op q/User) (path-call! code (mut m) node env env 0 (mut tree) parent (mut targets) next)
+        (= op q/Filter)
+        (let [(mut i) env]
+          (while (>= i 0)
+            (let [frame (get (.frames m) i)]
+              (when (= (.slot frame) (.slot node))
+                (paths! code (mut m) (.expr frame) (.env frame) (mut tree) parent (mut targets) next)
+                (return-from :out 0))
+              (set! i (.parent frame))))
+          (error! (mut m) "filter is outside its lexical scope"))
+        (= op q/Conditional)
+        (let [tests (collect! code (mut m) (.a node) v env)]
+          (for i (range (j/n tests))
+            (let [pass (j/truthy? (j/item (.d m) tests i))]
+              (paths! code
+                      (mut m)
+                      (if pass (.b node) (.c node))
+                      env
+                      (mut tree)
+                      parent
+                      (mut targets)
+                      next))))
+        (= op q/Alternative)
+        (let [(mut options) (Vec::new [i64])
+              before (len targets)]
+          (paths! code (mut m) (.a node) env (mut tree) parent (mut options) next)
+          (for i (range (len options))
+            (let [index (get options i)]
+              (when (j/truthy? (.old (get tree index))) (Vec::push! (mut targets) index))))
+          (when (= before (len targets))
+            (paths! code (mut m) (.b node) env (mut tree) parent (mut targets) next)))
+        (or (= op q/Values) (and (>= op q/Numbers) (<= op q/Iterables)))
+        (when (matches-type? op v) (Vec::push! (mut targets) parent))
+        (= op q/Comma)
+        (do
+          (paths! code (mut m) (.a node) env (mut tree) parent (mut targets) next)
+          (paths! code (mut m) (.b node) env (mut tree) parent (mut targets) next))
+        (= op q/Pipe)
+        (let [(mut middle) (Vec::new [i64])
+              after (.next-step m)]
+          (set! (.next-step m) (.b node))
+          (paths! code (mut m) (.a node) env (mut tree) parent (mut middle) next)
+          (set! (.next-step m) after)
+          (for i (range (len middle))
+            (when (stopped? m) (break))
+            (paths! code (mut m) (.b node) env (mut tree) (get middle i) (mut targets) next)))
+        (or (= op q/Index) (= op q/Slice))
+        (let [(mut middle) (Vec::new [i64])
+              after (.next-step m)]
+          (set! (.next-step m) id)
+          (paths! code (mut m) (.a node) env (mut tree) parent (mut middle) next)
+          (set! (.next-step m) after)
+          (let [low (if (< (.b node) 0) (j/nil) (collect! code (mut m) (.b node) v env))
+                high (if (< (.c node) 0) (j/nil) (collect! code (mut m) (.c node) v env))]
+            (for i (range (len middle))
+              (when (stopped? m) (break))
+              (for k (range (if (< (.b node) 0) 1 (j/n low)))
+                (let [key (if (< (.b node) 0) (j/nil) (j/item (.d m) low k))]
+                  (if (= op q/Index)
+                      (path-key! (mut m) (mut tree) (get middle i) key (mut targets))
+                      (for h (range (if (< (.c node) 0) 1 (j/n high)))
+                        (let [end (if (< (.c node) 0) (j/nil) (j/item (.d m) high h))]
+                          (path-slice! (mut m) (mut tree) (get middle i) key end (mut targets))))))))))
+        (or (= op q/Iterate) (= op q/Descend))
+        (do
+          (when (= op q/Descend) (Vec::push! (mut targets) parent))
+          (if (j/container? v)
+              (for i (range (j/n v))
+                (when (stopped? m) (break))
+                (let [key (if (= (j/kind v) j/Object) (j/key (.d m) v i) (j/integer i))
+                      old (j/child (.d m) v i)
+                      child (path/place! (mut tree) parent key old i -1)]
+                  (if (= op q/Descend)
+                      (paths! code (mut m) id env (mut tree) child (mut targets) next)
+                      (Vec::push! (mut targets) child))))
+              (when (= op q/Iterate) (cannot-iterate! (mut m) v))))
+        (= op q/Select)
+        (let [tests (collect! code (mut m) (.a node) v env)]
+          (for i (range (j/n tests))
+            (when (j/truthy? (j/item (.d m) tests i)) (Vec::push! (mut targets) parent))))
+        (= op q/Try)
+        (do
+          (paths! code (mut m) (.a node) env (mut tree) parent (mut targets) next)
+          (set! (.fault m) (j/missing)))
+        (= op q/Empty) 0
+        :else
+        (let [x (one! code (mut m) id v env)]
+          (unless (= (j/kind x) j/Missing)
+            (let [reason (path-error code (.d m) x (.next-step m))]
+              (fail! (mut m) reason))))))
+    0))
+
+(defn replacement! [(code (ref Program))
+                    (m (mut Machine))
+                    (node Node)
+                    (env i64)
+                    (old Value)
+                    (rhs Value)] (-> Value)
+  (let [mode (.op node)]
+    (cond
+      (= mode q/Del) (j/missing)
+      (= mode q/Update) (one! code (mut m) (.b node) old env)
+      (or (= mode q/Assign) (= mode q/SetPath) (= mode q/Pick)) rhs
+      (= mode q/Default) (if (j/truthy? old) old rhs)
+      :else
+      (let [op (case mode q/Inc q/Plus q/Dec q/Minus q/Scale q/Times q/DivAssign q/Divide q/Modulo)]
+        (match (op/binary! (mut (.d m)) op old rhs)
+          (Ok [v] v)
+          (Err [reason] (fail! (mut m) reason) (j/missing)))))))
+
+(defn splice! [(m (mut Machine)) (items (mut (Vec Value))) (from i64) (to i64) (v Value)] (-> void)
+  (if (or (= (j/kind v) j/Array) (= (j/kind v) j/Missing))
+      (let [(mut result) (Vec::new [Value])]
+        (for i (range (if (< from (len items)) from (len items)))
+          (Vec::push! (mut result) (get items i)))
+        (for i (range (j/n v)) (Vec::push! (mut result) (j/item (.d m) v i)))
+        (for i (range to (len items)) (Vec::push! (mut result) (get items i)))
+        (set! items result))
+      (error! (mut m) "A slice of an array can only be assigned another array")))
+
+(defn rewrite! [(code (ref Program))
+                (m (mut Machine))
+                (node Node)
+                (env i64)
+                (rhs Value)
+                (tree (ref (Vec Place)))
+                (id i64)
+                (old Value)] (-> Value)
+  (block
+    :out
+      (let [parent (get tree id)]
+        (when (.selected parent)
+          (return-from :out (replacement! code (mut m) node env old rhs)))
+        (when (or (not (.active parent)) (< (.first parent) 0)) (return-from :out old))
+        (let [object
+                (or (= (j/kind old) j/Object)
+                    (and (= (j/kind old) j/Null)
+                         (= (j/kind (.key (get tree (.first parent)))) j/StringValue)))
+              stride (if object 2 1)
+              size (* (j/n old) stride)
+              (mut items) (Vec::new [Value])
+              (mut at) (.first parent)
+              (mut touched) false]
+          (unless (or (j/container? old) (= (j/kind old) j/Null))
+            (error! (mut m) "cannot update a non-container")
+            (return-from :out (j/missing)))
+          (Vec::reserve! (mut items) size)
+          (for i (range size) (Vec::push! (mut items) (j/item (.d m) old i)))
+          (while (and (>= at 0) (not (stopped? m)))
+            (let [entry (get tree at)
+                  index at
+                  k (.key entry)
+                  (mut slot) (.slot entry)]
+              (set! at (.next entry))
+              (unless (.active entry) (continue))
+              (unless (= object (= (j/kind k) j/StringValue))
+                (error! (mut m) "cannot mix array and object paths")
+                (return-from :out (j/missing)))
+              (when (and object (< slot 0))
+                (let [(mut i) size]
+                  (while (< i (len items))
+                    (when (j/equal-text? (.d m) (get items i) k) (set! slot (/ i 2)) (break))
+                    (set! i (+ i 2)))))
+              (let [offset (if object (+ (* slot 2) 1) slot)
+                    exists (and (>= offset 0) (< offset (len items)))
+                    prev
+                      (cond
+                        (and touched (>= (.until entry) 0))
+                        (let [lo (if (< slot (len items)) slot (len items))
+                              hi (if (< (.until entry) (len items)) (.until entry) (len items))]
+                          (j/pack! (mut (.d m)) j/Array items lo hi))
+                        (>= (.until entry) 0) (.old entry)
+                        exists (get items offset)
+                        :else (j/nil))]
+                (when (and (not exists) (= (.op node) q/Del)) (continue))
+                (let [value
+                        (rewrite! code
+                                  (mut m)
+                                  node
+                                  env
+                                  rhs
+                                  tree
+                                  index
+                                  (if (= (j/kind prev) j/Missing) (j/nil) prev))]
+                  ; Dropping a missing target must leave its absent ancestors
+                  ; untouched, including a null root and out-of-range indices.
+                  (when (and (not exists)
+                             (or (= (j/kind value) j/Missing)
+                                 (and (not (.selected entry)) (= (j/kind value) j/Null))))
+                    (continue))
+                  (when (and (< slot 0) (not object))
+                    (if (op/nan? (.d m) k)
+                        (error! (mut m) "Cannot set array element at NaN index")
+                        (error! (mut m) "Out of bounds negative array index"))
+                    (return-from :out (j/missing)))
+                  ; A sparse assignment must not allocate a huge array for
+                  ; a single index. Existing elements can always be updated.
+                  (when (and (not object) (> (- slot (len items)) 4194304))
+                    (error! (mut m) "Array index too large")
+                    (return-from :out (j/missing)))
+                  (set! touched true)
+                  (cond
+                    (and (>= (.until entry) 0) (= (j/kind value) j/Missing))
+                    (for i (range slot (.until entry))
+                      (when (>= i (len items)) (break))
+                      (set! (mut items) i (j/missing)))
+                    (>= (.until entry) 0) (splice! (mut m) (mut items) slot (.until entry) value)
+                    exists (set! (mut items) offset value)
+                    (= (j/kind value) j/Missing) 0
+                    object (do (Vec::push! (mut items) k) (Vec::push! (mut items) value))
+                    :else
+                    (do
+                      (while (< (len items) offset) (Vec::push! (mut items) (j/nil)))
+                      (Vec::push! (mut items) value)))))))
+          (unless touched (return-from :out old))
+          (let [base (j/begin (.d m))]
+            (for i (range (/ (len items) stride))
+              (let [k (* i stride)
+                    value (get items (+ k (- stride 1)))]
+                (unless (= (j/kind value) j/Missing)
+                  (when object (j/push! (mut (.d m)) (get items k)))
+                  (j/push! (mut (.d m)) value))))
+            (j/finish! (mut (.d m)) (if object j/Object j/Array) base))))))
+
+(defn update! [(code (ref Program))
+               (m (mut Machine))
+               (node Node)
+               (v Value)
+               (rhs Value)
+               (env i64)
+               (dest i64)] (-> void)
+  (let [(mut tree) (path/tree :v v :editing true)
+        (mut targets) (Vec::new [i64])]
+    (paths! code (mut m) (.a node) env (mut tree) 0 (mut targets) 0)
+    (for i (range (len targets))
+      (unless (path/select! (mut tree) (get targets i)) (error! (mut m) "Path too deep")))
+    (unless (stopped? m)
+      (when (= (.op node) q/Del) (path/coalesce! (mut tree) 0))
+      (let [result (rewrite! code (mut m) node env rhs tree 0 v)]
+        (send! code (mut m) dest (if (= (j/kind result) j/Missing) (j/nil) result))))))
+
+(defn set-path! [(code (ref Program))
+                 (m (mut Machine))
+                 (node Node)
+                 (v Value)
+                 (keys Value)
+                 (rhs Value)
+                 (env i64)] (-> Value)
+  (let [(mut tree) (path/tree :v v :editing true)]
+    (match (path/follow! (.d m) (mut tree) 0 keys)
+      (Err [reason] (fail! (mut m) reason) (j/missing))
+      (Ok [child]
+          (if (path/select! (mut tree) child)
+              (rewrite! code (mut m) node env rhs tree 0 v)
+              (do (error! (mut m) "Path too deep") (j/missing)))))))
+
+(defn delete-paths! [(code (ref Program))
+                     (m (mut Machine))
+                     (node Node)
+                     (v Value)
+                     (keys Value)
+                     (env i64)
+                     (dest i64)] (-> void)
+  (if (!= (j/kind keys) j/Array)
+      (error! (mut m) "Paths must be specified as an array")
+      (let [(mut tree) (path/tree :v v :editing true)
+            (mut deletion) node]
+        (set! (.op deletion) q/Del)
+        (for i (range (j/n keys))
+          (when (stopped? m) (break))
+          (let [path (j/item (.d m) keys i)]
+            (match (path/follow! (.d m) (mut tree) 0 path)
+              (Err [reason] (fail! (mut m) reason))
+              (Ok [child]
+                  (unless (path/select! (mut tree) child) (error! (mut m) "Path too deep"))))))
+        (unless (stopped? m)
+          (path/coalesce! (mut tree) 0)
+          (let [result (rewrite! code (mut m) deletion env (j/nil) tree 0 v)]
+            (send! code (mut m) dest (if (= (j/kind result) j/Missing) (j/nil) result)))))))
+
+(defn emit-paths! [(code (ref Program))
+                   (m (mut Machine))
+                   (node Node)
+                   (v Value)
+                   (env i64)
+                   (dest i64)] (-> void)
+  (let [(mut tree) (path/tree :v v :editing false)
+        (mut targets) (Vec::new [i64])
+        (mut result) (j/nil)]
+    (paths! code (mut m) (.a node) env (mut tree) 0 (mut targets) 0)
+    (for i (range (len targets))
+      (when (stopped? m) (break))
+      (let [child (get targets i)
+            keys (path/keys! (mut (.d m)) tree child)]
+        (if (= (.op node) q/Pick)
+            (set! result (set-path! code (mut m) node result keys (.old (get tree child)) env))
+            (send! code (mut m) dest keys))))
+    (when (= (.op node) q/Pick) (send! code (mut m) dest result))))
+
+(const WithRoot -2)
+
+(const StreamEvents -3)
+
+(defn event! [(code (ref Program)) (m (mut Machine)) (keys (ref (Vec Value))) (v Value) (dest i64)]
+  (-> void)
+  (let [path (j/pack! (mut (.d m)) j/Array keys 0 (len keys))
+        value (reader/event! (mut (.d m)) path v)]
+    (send! code (mut m) dest value)))
+
+;;; paths, path(..) and tostream emit in depth-first order. Closing
+;;; events carry the path of the last member in the container.
+(defn enumerate! [(code (ref Program))
+                  (m (mut Machine))
+                  (v Value)
+                  (keys (mut (Vec Value)))
+                  (filter i64)
+                  (env i64)
+                  (dest i64)] (-> void)
+  (if (> (len keys) path/MaxDepth)
+      (error! (mut m) "Path too deep")
+      (let [events (= filter StreamEvents)]
+        (when (and events (or (not (j/container? v)) (= (j/n v) 0)))
+          (event! code (mut m) keys v dest))
+        (when (and (not events) (or (> (len keys) 0) (= filter WithRoot)))
+          (let [p (j/pack! (mut (.d m)) j/Array keys 0 (len keys))]
+            (if (< filter 0)
+                (send! code (mut m) dest p)
+                (let [at (sink! (mut m) q/Select -1 dest p env)]
+                  (run! code (mut m) filter v env at)
+                  (close! (mut m) at)))))
+        (when (j/container? v)
+          (for i (range (j/n v))
+            (when (stopped? m) (break))
+            (let [key (if (= (j/kind v) j/Object) (j/key (.d m) v i) (j/integer i))
+                  child (j/child (.d m) v i)]
+              (Vec::push! (mut keys) key)
+              (enumerate! code (mut m) child (mut keys) filter env dest)
+              (when (and events (= (+ i 1) (j/n v)) (not (stopped? m)))
+                (event! code (mut m) keys (j/missing) dest))
+              (Vec::pop! (mut keys))))))))
+
+;;; A replacement filter may emit several values. The kth output joins
+;;; the kth replacement at each match with its corresponding unmatched text.
+(defn substitute! [(code (ref Program))
+                   (m (mut Machine))
+                   (id i64)
+                   (env i64)
+                   (before Value)
+                   (captures Value)
+                   (columns (mut (Vec Str)))] (-> void)
+  (let [base (len (.values m))]
+    (run! code (mut m) id captures env Collect)
+    (for i (range base (len (.values m)))
+      (when (stopped? m) (break))
+      (let [item (get (.values m) i)
+            k (- i base)]
+        (when (= k (len columns)) (Vec::push! (mut columns) (Str::new)))
+        (let [out (Vec::at-mut (mut columns) k)]
+          (j/append! (.d m) (mut out) before)
+          (cond
+            (= (j/kind item) j/StringValue) (j/append! (.d m) (mut out) item)
+            (= (j/kind item) j/Null) 0
+            :else (fail! (mut m) (str-of "a string and {} cannot be added" (j/article item)))))))
+    (j/trim! (mut (.values m)) base)))
+
+(defn matches! [(code (ref Program))
+                (m (mut Machine))
+                (search (mut rx/Search))
+                (node Node)
+                (v Value)
+                (env i64)
+                (dest i64)] (-> void)
+  (block :out
+    (let [op (.op node)
+          sub (or (= op q/Sub) (= op q/Gsub))
+          discard (and (or sub (= dest Print)) (= (j/begin (.d m)) 0))
+          base (j/mark (.d m))
+          (mut pos) 0
+          (mut columns) (Vec::new [Str])]
+      (loop (match (rx/next! (mut search) (mut (.d m)))
+              (Err [reason] (fail! (mut m) reason) (return-from :out 0))
+              (Ok [hit]
+                  (when (= op q/Test)
+                    (send! code (mut m) dest (j/yes (>= (.start hit) 0)))
+                    (return-from :out 0))
+                  (when (< (.start hit) 0) (break))
+                  (let [preceding (j/chunk v pos (.start hit))]
+                    (cond
+                      sub (substitute! code (mut m) (.b node) env preceding (.value hit) (mut columns))
+                      (= op q/Splits) (send! code (mut m) dest preceding)
+                      :else (send! code (mut m) dest (.value hit))))
+                  (set! pos (.end hit))))
+        (when (stopped? m) (return-from :out 0))
+        (when discard (j/reset! (mut (.d m)) base)))
+      (let [suffix (j/chunk v pos (j/n v))]
+        (when (= op q/Splits) (send! code (mut m) dest suffix))
+        (when sub
+          (when (= (len columns) 0) (send! code (mut m) dest v))
+          (for i (range (len columns))
+            (when (stopped? m) (break))
+            (let [out (Vec::at-mut (mut columns) i)]
+              (j/append! (.d m) (mut out) suffix)
+              (let [text (j/string! (mut (.d m)) out)]
+                (send! code (mut m) dest text)))))))
+    0))
+
+(defn regex! [(code (ref Program))
+              (m (mut Machine))
+              (node Node)
+              (v Value)
+              (pattern Value)
+              (flags Value)
+              (env i64)
+              (dest i64)] (-> void)
+  (let [pair (and (= (j/kind pattern) j/Array) (= (j/kind flags) j/Null))
+        source (if pair (j/at (.d m) pattern 0) pattern)
+        options (if pair (j/at (.d m) pattern 1) flags)]
+    (match (rx/start! (mut (.cache m)) (.d m) (.op node) v source options)
+      (Err [reason] (fail! (mut m) reason))
+      (Ok [state]
+          (let [(mut search) state]
+            (matches! code (mut m) (mut search) node v env dest)
+            (rx/release! (mut (.cache m)) (mut search)))))))
+
+(defn matches-type? [(op i64) (v Value)] (-> bool)
+  (case op
+    q/Values (!= (j/kind v) j/Null)
+    q/Numbers (j/numeric? v)
+    q/Strings (= (j/kind v) j/StringValue)
+    q/Arrays (= (j/kind v) j/Array)
+    q/Objects (= (j/kind v) j/Object)
+    q/Booleans (or (= (j/kind v) j/False) (= (j/kind v) j/True))
+    q/Nulls (= (j/kind v) j/Null)
+    q/Scalars (not (j/container? v))
+    (j/container? v)))
+
+;;; A print-only continuation owns no references after returning to its
+;;; producer. Reclaim the input and temporaries for every such iteration.
+(defn writes? [(m (ref Machine)) (dest i64)] (-> bool)
+  (block
+    :out
+      (let [(mut at) dest]
+        (while (>= at 0)
+          (let [sink (get (.sinks m) at)]
+            (unless (or (= (.op sink) q/Pipe) (= (.op sink) q/Limit) (= (.op sink) q/Skip))
+              (return-from :out false))
+            (set! at (.next sink))))
+        (= at Print))))
+
+(defn input! [(code (ref Program)) (m (mut Machine)) (many bool) (dest i64)] (-> void)
+  (let [opt (.. m out opt)
+        release (and many (writes? m dest) (= (j/begin (.d m)) 0))
+        base (j/mark (.d m))]
+    (loop (match (reader/next! (mut (.source m)) (mut (.d m)) opt)
+            (Err [reason] (fail! (mut m) reason) (break))
+            (Ok [v]
+                (when (= (j/kind v) j/Missing)
+                  (unless many (error! (mut m) "break"))
+                  (break))
+                (send! code (mut m) dest v)))
+      (when (or (not many) (stopped? m)) (break))
+      (when release (j/reset! (mut (.d m)) base)))))
+
+(defn builtins! [(code (ref Program))
+                 (m (mut Machine))
+                 (id i64)
+                 (node Node)
+                 (v Value)
+                 (env i64)
+                 (dest i64)] (-> void)
+  (let [op (.op node)
+        arg (.a node)]
+    (cond
+      (= op q/Empty) 0
+      (or (= op q/Input) (= op q/Inputs)) (input! code (mut m) (= op q/Inputs) dest)
+      (= op q/Filename)
+      (let [name (reader/filename! (.source m) (mut (.d m)))] (send! code (mut m) dest name))
+      (= op q/LineNumber)
+      (let [line (.. m source last-line)] (send! code (mut m) dest (j/integer line)))
+      (= op q/ModuleMeta)
+      (let [result (q/module-meta! code (mut (.d m)) v)]
+        (result! code (mut m) dest result))
+      (= op q/Now) (let [value (date/now! (mut (.d m)))] (send! code (mut m) dest value))
+      (or (= op q/Gmtime) (= op q/Localtime) (= op q/Mktime))
+      (let [result
+              (if (= op q/Mktime)
+                  (date/mktime! (mut (.d m)) v)
+                  (date/time! (mut (.d m)) (mut (.zone m)) v (= op q/Localtime)))]
+        (result! code (mut m) dest result))
+      (or (= op q/Strftime) (= op q/Strflocaltime) (= op q/Strptime))
+      (evaluate! code (mut m) q/Strftime op arg v env dest)
+      (= op q/Halt) (set! (.halted m) true)
+      (= op q/HaltError)
+      (if (< arg 0)
+          (halt-error! (mut m) v (j/integer 5))
+          (evaluate! code (mut m) q/HaltError -1 arg v env dest))
+      (or (= op q/Debug) (= op q/Stderr))
+      (do
+        (if (< arg 0)
+            (diagnostic! (mut m) v (= op q/Debug))
+            (evaluate! code (mut m) q/Debug -1 arg v env dest))
+        (send! code (mut m) dest v))
+      (= op q/Select) (evaluate! code (mut m) q/Select -1 arg v env dest)
+      (= op q/Map) (let [result (map! code (mut m) arg v env)] (send! code (mut m) dest result))
+      (or (= op q/MapValues) (= op q/Walk)) (map-values! code (mut m) arg v env dest (= op q/Walk) 0)
+      (= op q/WithEntries)
+      (match (op/keys! (mut (.d m)) q/Entries v)
+        (Err [reason] (fail! (mut m) reason))
+        (Ok [entries]
+            (let [changed (map! code (mut m) arg entries env)]
+              (unless (stopped? m)
+                (let [result (op/from-entries! (mut (.d m)) changed)]
+                  (result! code (mut m) dest result))))))
+      (and (>= op q/GroupBy) (<= op q/MaxBy)) (sort-by! code (mut m) node v env dest)
+      (and (= op q/Add) (>= arg 0))
+      (let [at (sink! (mut m) q/Add -1 dest v env)]
+        (store! (mut m) at (j/nil))
+        (run! code (mut m) arg v env at)
+        (let [sum (.state (get (.sinks m) at))]
+          (close! (mut m) at)
+          (send! code (mut m) dest sum)))
+      (and (>= op q/Pow) (<= op q/Hypot)) (evaluate! code (mut m) RightOperand id (.b node) v env dest)
+      (= op q/Range) (evaluate! code (mut m) RangeFrom id arg v env dest)
+      (or (= op q/First) (= op q/Last) (= op q/IsEmpty)) (stream-bound! code (mut m) node v env dest)
+      (or (= op q/Any) (= op q/All)) (quantify! code (mut m) node v env dest)
+      (or (= op q/While) (= op q/Until) (= op q/Repeat)) (repeat! code (mut m) node v env dest)
+      (= op q/Recurse) (recurse! code (mut m) node v env dest)
+      (or (= op q/Limit) (= op q/Skip) (= op q/Nth) (= op q/Combinations) (= op q/Flatten))
+      (if (>= arg 0)
+          (evaluate! code (mut m) Count id arg v env dest)
+          (let [n (if (= op q/Flatten) j/MaxHeight (j/n v))]
+            (counted! code (mut m) node v (j/integer n) env dest)))
+      (= op q/Error)
+      (if (< arg 0) (set! (.fault m) v) (evaluate! code (mut m) q/Error -1 arg v env dest))
+      (= op q/Del) (update! code (mut m) node v (j/nil) env dest)
+      (or (= op q/Paths) (= op q/ToStream) (and (= op q/Path) (= (.op (q/node code arg)) q/Descend)))
+      (let [(mut keys) (Vec::new [Value])
+            mode (cond (= op q/Path) WithRoot (= op q/ToStream) StreamEvents :else arg)]
+        (enumerate! code (mut m) v (mut keys) mode env dest))
+      (= op q/FromStream)
+      (let [at (len (.builders m))]
+        (Vec::push! (mut (.builders m)) (stream/builder))
+        (evaluate! code (mut m) q/FromStream at arg v env dest)
+        (when (and (not (stopped? m)) (> (len (.stack (Vec::at (.builders m) at))) 0))
+          (error! (mut m) "unfinished JSON stream"))
+        (Vec::pop! (mut (.builders m))))
+      (= op q/TruncateStream)
+      (if (and (j/numeric? v) (>= (j/magnitude (.d m) v) 0.0))
+          (let [drop (j/index-of-number (.d m) v)]
+            (evaluate! code (mut m) q/TruncateStream drop arg v env dest))
+          (error! (mut m) "truncate_stream requires a nonnegative number"))
+      (or (= op q/Path) (= op q/Pick)) (emit-paths! code (mut m) node v env dest)
+      (or (= op q/GetPath) (= op q/DelPaths)) (evaluate! code (mut m) op id arg v env dest)
+      (= op q/SetPath) (evaluate! code (mut m) op id (.b node) v env dest)
+      (or (= op q/Values) (and (>= op q/Numbers) (<= op q/Iterables)))
+      (when (matches-type? op v) (send! code (mut m) dest v))
+      (and (>= op q/Test) (<= op q/Splits)) (evaluate! code (mut m) Pattern id arg v env dest)
+      (>= arg 0) (evaluate! code (mut m) Argument op arg v env dest)
+      :else
+      (let [result (op/unary! (mut (.d m)) op v)]
+        (result! code (mut m) dest result)))))
+
+;;; Only a generator needs to suspend the rest of a chain. Run its
+;;; continuation once per value, retaining the original input for Boolean
+;;; conditions. Trivial fields and constants advance in a single loop.
+(defn series! [(code (ref Program))
+               (m (mut Machine))
+               (id i64)
+               (start i64)
+               (origin Value)
+               (input Value)
+               (env i64)
+               (dest i64)] (-> void)
+  (block :done
+    (let [node (q/node code id)
+          op (.op node)
+          pipe (= op q/Pipe)
+          (mut current) input]
+      (for i (range start (.c node))
+        (when (stopped? m) (return-from :done 0))
+        (let [child (q/link code (+ (.slot node) i))
+              step (q/node code child)]
+          (when (= op q/Comma)
+            (run! code (mut m) child origin env dest)
+            (continue))
+          (when (and (not pipe) (> i 0))
+            (unless (= (j/truthy? current) (= op q/And))
+              (send! code (mut m) dest (j/yes (j/truthy? current)))
+              (return-from :done 0))
+            (set! current origin))
+          (cond
+            (= (.op step) q/Identity) 0
+            (= (.op step) q/Constant) (set! current (.v step))
+            (= (.op step) q/Field)
+            (if (= (j/kind current) j/Object)
+                (set! current (j/field-of (.d m) current (.v step)))
+                (unless (= (j/kind current) j/Null)
+                  (let [result (op/index (.d m) current (.v step))]
+                    (result! code (mut m) dest result)
+                    (return-from :done 0))))
+            :else
+            (let [at (sink! (mut m) Resume id dest origin env)]
+              (count! (mut m) at (+ i 1))
+              (run! code (mut m) child current env at)
+              (close! (mut m) at)
+              (return-from :done 0)))))
+      (unless (= op q/Comma)
+        (send! code (mut m) dest (if pipe current (j/yes (j/truthy? current))))))
+    0))
+
+(defn dispatch! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64) (dest i64)]
+  (-> void)
+  (let [node (q/node code id)
+        op (.op node)
+        a (.a node)
+        b (.b node)]
+    (cond
+      (= op q/Identity) (send! code (mut m) dest v)
+      (and (>= (.slot node) 0) (q/series? op)) (series! code (mut m) id 0 v v env dest)
+      (= op q/Constant) (send! code (mut m) dest (.v node))
+      (= op q/Field)
+      (if (= (j/kind v) j/Object)
+          (let [x (j/field-of (.d m) v (.v node))] (send! code (mut m) dest x))
+          (let [result (op/index (.d m) v (.v node))] (result! code (mut m) dest result)))
+      (or (= op q/Index) (= op q/Slice)) (subscript! code (mut m) id v env dest)
+      (= op q/Iterate) (iterate! code (mut m) v dest)
+      (= op q/Descend) (descend! code (mut m) v dest)
+      (= op q/Pipe) (evaluate! code (mut m) q/Pipe b a v env dest)
+      (= op q/Comma) (do (run! code (mut m) a v env dest) (run! code (mut m) b v env dest))
+      (= op q/Alternative)
+      (let [at (sink! (mut m) q/Alternative -1 dest v env)]
+        (run! code (mut m) a v env at)
+        (let [seen (.count (get (.sinks m) at))]
+          (close! (mut m) at)
+          (when (= seen 0) (run! code (mut m) b v env dest))))
+      (= op q/Array) (let [items (collect! code (mut m) a v env)] (send! code (mut m) dest items))
+      (= op q/Object) (object! code (mut m) id v env dest)
+      (= op q/Try) (try! code (mut m) node v env dest)
+      (or (= op q/Conditional) (= op q/Bind)) (evaluate! code (mut m) op id a v env dest)
+      (or (= op q/Variable) (= op q/Filter)) (variable! code (mut m) node v env dest)
+      (= op q/User) (invoke! code (mut m) id v env env dest 0)
+      (= op q/Label) (label! code (mut m) node v env dest)
+      (= op q/Break) (break-label! (mut m) node env)
+      (or (= op q/Reduce) (= op q/Foreach)) (evaluate! code (mut m) Initial id b v env dest)
+      (= op q/Negate) (evaluate! code (mut m) q/Negate -1 a v env dest)
+      (and (>= op q/Plus) (<= op q/GreaterEq)) (evaluate! code (mut m) RightOperand id b v env dest)
+      (or (= op q/And) (= op q/Or)) (evaluate! code (mut m) Branch id a v env dest)
+      (= op q/Update) (update! code (mut m) node v (j/nil) env dest)
+      (and (>= op q/Assign) (<= op q/Default)) (evaluate! code (mut m) AssignValue id b v env dest)
+      :else (builtins! code (mut m) id node v env dest))))
+
+(defn run! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64) (dest i64)] (-> void)
+  (unless (stopped? m)
+    (if (>= (.depth m) 768)
+        (error! (mut m) "filter recursion limit exceeded")
+        (do
+          (set! (.depth m) (+ (.depth m) 1))
+          (dispatch! code (mut m) id v env dest)
+          (set! (.depth m) (- (.depth m) 1))))))
+
+(defn report! [(m (mut Machine))] (-> void)
+  (when (failed? m)
+    (let [message (j/display (.d m) (.fault m))]
+      (output/error! (mut (.out m)) 5 (str-of "error: {}" message)))
+    (set! (.fault m) (j/missing))))
+
+(defn process! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value)] (-> void)
+  (set! (.. m out error) 0)
+  (run! code (mut m) id v -1 Print)
+  (report! (mut m)))

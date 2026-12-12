@@ -1,0 +1,413 @@
+;;; Register code for counted loops with a numeric induction variable. Pure
+;;; arithmetic trees lower to registers. The guard checks dynamic AWK types
+;;; at each entry and deoptimizes before executing anything if a string or
+;;; array has appeared. No operation reassociates or contracts FP arithmetic.
+(module race.awknumeric)
+(import "safe.vec" :use [Vec])
+(import "safe.str" :use [Str])
+(import "coil.math" :as math)
+(import "race.awkparse" :use *)
+(import "race.awkvalue" :as v :use [Value])
+
+(const copy-op 1)
+
+(const sum-products 2)
+
+(const diff-products 3)
+
+(const add-product 4)
+
+(const sub-product 5)
+
+(const product-minus 6)
+
+(const negate 7)
+
+(defstruct Op [(code i64) (dst i64) (a i64) (b i64 :default 0) (c i64 :default 0) (d i64 :default 0)])
+
+(defstruct Input [(slot i64) (copy bool)])
+
+(defstruct Loop
+  [(ok bool :default true)
+   (counter i64)
+   (start i64 :default -1)
+   (limit i64 :default -1)
+   (test i64 :default 0)
+   (step f64 :default 1.0)
+   (early i64 :default 0)
+   (lhs i64 :default 0)
+   (rhs i64 :default 0)
+   (code (Vec Op) :default (Vec::new [Op]))
+   (registers (Vec f64) :default (Vec::new [f64]))
+   (reads (Vec Input) :default (Vec::new [Input]))
+   (writes (Vec i64) :default (Vec::new [i64]))
+   (sum i64 :default -1)
+   (factor i64 :default -1)])
+
+(defstruct Loops
+  [(index (Vec i64) :default (Vec::new [i64]))
+   (loops (Vec Loop) :default (Vec::new [Loop]))])
+
+(defn writes? [(k (ref Loop)) (slot i64)] (-> bool)
+  (block :found
+    (for i (range 0 (len (.writes k)))
+      (when (= slot (get (.writes k) i)) (return-from :found true)))
+    false))
+
+(defn read! [(k (mut Loop)) (slot i64) (copy bool)] (-> void)
+  (block :done
+    (for i (range 0 (len (.reads k)))
+      (when (= slot (.slot (get (.reads k) i)))
+        (when copy (set! (.copy (Vec::at-mut (mut (.reads k)) i)) true))
+        (return-from :done 0)))
+    (Vec::push! (mut (.reads k)) (Input :slot slot :copy copy))
+    0))
+
+(defn constant! [(k (mut Loop)) (n f64)] (-> i64)
+  (let [i (len (.registers k))] (Vec::push! (mut (.registers k)) n) i))
+
+(defn scalar? [(pg (ref Program)) (n Node)] (-> bool)
+  (and (= (.op n) ident) (>= (.a n) user-slot) (not (get (.array pg) (.a n)))))
+
+(defn atom! [(k (mut Loop)) (pg (ref Program)) (n Node) (copy bool)] (-> i64)
+  (cond
+    (= (.op n) numeric) (constant! (mut k) (get (.numbers pg) (.a n)))
+    (scalar? pg n)
+    (do
+      (unless (or (= (.a n) (.counter k)) (writes? k (.a n))) (read! (mut k) (.a n) copy))
+      (.a n))
+    :else (do (set! (.ok k) false) 0)))
+
+(defn instruction! [(k (mut Loop)) (op Op)] (-> i64)
+  (Vec::push! (mut (.code k)) op)
+  (.dst op))
+
+;;; Fuse multiply/add dispatches but keep the source's two rounded operations.
+(defn binary! [(k (mut Loop)) (pg (ref Program)) (op i64) (left i64) (right i64) (dst i64)] (-> i64)
+  (let [x (node pg left)
+        y (node pg right)
+        add (or (= op 43) (= op 45))
+        product-l (and add (= (.op x) 42))
+        product-r (and add (= (.op y) 42))]
+    (cond
+      (and product-l product-r)
+      (let [a (compile-expr! (mut k) pg (.a x) -1)
+            b (compile-expr! (mut k) pg (.b x) -1)
+            c (compile-expr! (mut k) pg (.a y) -1)
+            d (compile-expr! (mut k) pg (.b y) -1)]
+        (instruction! (mut k)
+                      (Op
+                        :code (if (= op 43) sum-products diff-products)
+                        :dst dst
+                        :a a
+                        :b b
+                        :c c
+                        :d d)))
+      product-l
+      (let [a (compile-expr! (mut k) pg (.a x) -1)
+            b (compile-expr! (mut k) pg (.b x) -1)
+            c (compile-expr! (mut k) pg right -1)]
+        (instruction! (mut k)
+                      (Op
+                        :code (if (= op 43) add-product product-minus)
+                        :dst dst
+                        :a a
+                        :b b
+                        :c c)))
+      product-r
+      (let [c (compile-expr! (mut k) pg left -1)
+            a (compile-expr! (mut k) pg (.a y) -1)
+            b (compile-expr! (mut k) pg (.b y) -1)]
+        (instruction! (mut k)
+                      (Op
+                        :code (if (= op 43) add-product sub-product)
+                        :dst dst
+                        :a a
+                        :b b
+                        :c c)))
+      :else
+      (let [a (compile-expr! (mut k) pg left -1)
+            b (compile-expr! (mut k) pg right -1)]
+        (instruction! (mut k)
+                      (Op
+                        :code op
+                        :dst dst
+                        :a a
+                        :b b))))))
+
+(defn compile-expr! [(k (mut Loop)) (pg (ref Program)) (id i64) (target i64)] (-> i64)
+  (let [n (node pg id)
+        op (.op n)]
+    (cond
+      (not (.ok k)) 0
+      (or (= op numeric) (= op ident))
+      (let [src (atom! (mut k) pg n (>= target 0))]
+        (if (< target 0)
+            src
+            (instruction! (mut k)
+                          (Op
+                            :code copy-op
+                            :a src
+                            :dst target))))
+      (= op unary-minus)
+      (let [a (compile-expr! (mut k) pg (.a n) -1)
+            dst (if (< target 0) (constant! (mut k) 0.0) target)]
+        (instruction! (mut k)
+                      (Op
+                        :code negate
+                        :dst dst
+                        :a a)))
+      (or (= op 43) (= op 45) (= op 42) (= op 47))
+      (let [dst (if (< target 0) (constant! (mut k) 0.0) target)]
+        (binary! (mut k) pg op (.a n) (.b n) dst))
+      :else (do (set! (.ok k) false) 0))))
+
+(defn compile-assignment! [(k (mut Loop)) (pg (ref Program)) (expr Node)] (-> bool)
+  (block
+    :success
+      (let [op (.op expr)]
+        (unless (or (= op 61) (= op add-eq) (= op sub-eq) (= op mul-eq) (= op div-eq))
+          (return-from :success false))
+        (let [target (node pg (.a expr))
+              dst (.a target)]
+          (unless (and (scalar? pg target) (!= dst (.counter k)) (!= dst (.limit k)))
+            (return-from :success false))
+          (if (= op 61)
+              (compile-expr! (mut k) pg (.b expr) dst)
+              (binary! (mut k) pg (case op add-eq 43 sub-eq 45 mul-eq 42 47) (.a expr) (.b expr) dst))
+          (unless (writes? k dst) (Vec::push! (mut (.writes k)) dst))
+          (.ok k)))))
+
+(defn only-break? [(pg (ref Program)) (index i64)] (-> bool)
+  (let [n (node pg index)]
+    (or (= (.op n) k-break)
+        (and (= (.op n) link) (= (.b n) 0) (= (.op (node pg (.a n))) k-break)))))
+
+(defn compile-body! [(k (mut Loop)) (pg (ref Program)) (index i64)] (-> bool)
+  (block :done
+    (let [(mut at) index]
+      (while (!= at 0)
+        (let [it (node pg at)
+              stmt (if (= (.op it) link) (node pg (.a it)) it)]
+          (set! at (if (= (.op it) link) (.b it) 0))
+          (cond
+            (= (.op stmt) expr-stmt)
+            (unless (compile-assignment! (mut k) pg (node pg (.a stmt))) (return-from :done false))
+            (and (= at 0) (= (.op stmt) k-if) (= (.c stmt) 0) (only-break? pg (.b stmt)))
+            (let [test (node pg (.a stmt))]
+              (unless (comparison? (.op test)) (return-from :done false))
+              (let [lhs (compile-expr! (mut k) pg (.a test) -1)
+                    rhs (compile-expr! (mut k) pg (.b test) -1)]
+                (set! (.early k) (.op test))
+                (set! (.lhs k) lhs)
+                (set! (.rhs k) rhs)))
+            :else (return-from :done false)))))
+    (and (.ok k) (> (len (.code k)) 0))))
+
+;;; A single scaled reduction over an induction variable can keep its two
+;;; live values in machine registers. Loop order and term rounding are
+;;; unchanged, including for non-integer factors or starting values.
+(defn reduction! [(k (mut Loop))] (-> void)
+  (when (and (= (len (.code k)) 1)
+             (= (.early k) 0)
+             (or (and (> (.step k) 0.0) (or (= (.test k) 60) (= (.test k) le)))
+                 (and (< (.step k) 0.0) (or (= (.test k) 62) (= (.test k) ge)))))
+    (let [op (get (.code k) 0)
+          i (.counter k)
+          dst (.dst op)]
+      (cond
+        (and (= (.code op) add-product)
+             (= (.c op) dst)
+             (= (.a op) i)
+             (!= (.b op) dst)
+             (!= (.b op) i))
+        (do (set! (.sum k) dst) (set! (.factor k) (.b op)))
+        (and (= (.code op) add-product)
+             (= (.c op) dst)
+             (= (.b op) i)
+             (!= (.a op) dst)
+             (!= (.a op) i))
+        (do (set! (.sum k) dst) (set! (.factor k) (.a op)))
+        (and (= (.code op) 43)
+             (or (and (= (.a op) dst) (= (.b op) i)) (and (= (.b op) dst) (= (.a op) i))))
+        (let [one (constant! (mut k) 1.0)] (set! (.sum k) dst) (set! (.factor k) one))
+        :else 0))))
+
+(defn compile-loop [(pg (ref Program)) (loop-node Node)] (-> (Option Loop))
+  (block
+    :plan
+      (let [init (node pg (.a loop-node))
+            test (node pg (.b loop-node))
+            step (node pg (.c loop-node))]
+        (unless (and (= (.op init) 61)
+                     (comparison? (.op test))
+                     (or (= (.op step) inc)
+                         (= (.op step) post-inc)
+                         (= (.op step) dec)
+                         (= (.op step) post-dec)
+                         (= (.op step) add-eq)
+                         (= (.op step) sub-eq)))
+          (return-from :plan (None [Loop])))
+        (let [target (node pg (.a init))
+              counter (.a target)
+              update (node pg (.a step))
+              from (node pg (.b init))
+              lhs (node pg (.a test))
+              rhs (node pg (.b test))
+              direct (and (= (.op lhs) ident) (= (.a lhs) counter))
+              reversed (and (= (.op rhs) ident) (= (.a rhs) counter))
+              to (if direct rhs lhs)]
+          (unless (and (scalar? pg target)
+                       (!= direct reversed)
+                       (= (.op update) ident)
+                       (= (.a update) counter)
+                       (not (and (= (.op from) ident) (= (.a from) counter))))
+            (return-from :plan (None [Loop])))
+          (let [(mut k)
+                  (Loop :counter counter :test (if direct (.op test) (reverse-comparison (.op test))))]
+            (for i (range 0 (len (.names pg))) (Vec::push! (mut (.registers k)) 0.0))
+            (let [start (atom! (mut k) pg from true)
+                  limit (atom! (mut k) pg to false)]
+              (set! (.start k) start)
+              (set! (.limit k) limit))
+            (when (or (= (.op step) add-eq) (= (.op step) sub-eq))
+              (let [amount (node pg (.b step))]
+                (unless (= (.op amount) numeric) (return-from :plan (None [Loop])))
+                (set! (.step k) (get (.numbers pg) (.a amount)))))
+            (when (or (= (.op step) dec) (= (.op step) post-dec) (= (.op step) sub-eq))
+              (set! (.step k) (- (.step k))))
+            (unless (and (.ok k) (compile-body! (mut k) pg (.d loop-node)))
+              (return-from :plan (None [Loop])))
+            (reduction! (mut k))
+            (Some k))))))
+
+(defn prepare! [(plans (mut Loops)) (pg (ref Program))] (-> void)
+  (for i (range 0 (len (.code pg)))
+    (let [n (node pg i)
+          (mut index) -1]
+      (when (= (.op n) k-for)
+        (match (compile-loop pg n)
+          (None [] 0)
+          (Some [k]
+                (set! index (len (.loops plans)))
+                (Vec::push! (mut (.loops plans)) k))))
+      (Vec::push! (mut (.index plans)) index))))
+
+(defn run-body! :inline (Always) [(code (ref (Vec Op))) (r (mut (Vec f64))) (err (mut Str))] (-> void)
+  (for pc (range 0 (len code))
+    (let [inst (Vec::at code pc)
+          a (get r (.a inst))
+          b (get r (.b inst))
+          value
+            (case (.code inst)
+              43 (+ a b)
+              45 (- a b)
+              42 (* a b)
+              47 (if (= b 0.0) (do (v/problem! (mut err) "division by zero") 0.0) (/ a b))
+              copy-op a
+              negate (- 0.0 a)
+              add-product (+ (* a b) (get r (.c inst)))
+              sub-product (- (get r (.c inst)) (* a b))
+              product-minus (- (* a b) (get r (.c inst)))
+              sum-products (+ (* a b) (* (get r (.c inst)) (get r (.d inst))))
+              (- (* a b) (* (get r (.c inst)) (get r (.d inst)))))]
+      (set! (mut r) (.dst inst) value))))
+
+;;; Integral induction can run in integers if every partial sum is exactly
+;;; representable by AWK's binary64. The conservative absolute-value bound
+;;; also proves the products and increments fit. Restricting each input to
+;;; 40 bits leaves room for exact differences, step rounding and exit values.
+(defn small-integer? :inline (Always) [(x f64)] (-> bool)
+  (and (<= (math/abs x) 1099511627776.0)
+       (= (math/trunc x) x)
+       (or (!= x 0.0) (> (math/copysign 1.0 x) 0.0))))
+
+(defn integral! [(k (mut Loop)) (start f64) (limit f64) (step f64) (factor f64) (initial f64)] (-> bool)
+  (block :ok
+    (unless (and (small-integer? start)
+                 (small-integer? limit)
+                 (small-integer? step)
+                 (small-integer? factor)
+                 (small-integer? initial))
+      (return-from :ok false))
+    ; The caller has proved the first iteration runs and the nonzero
+    ; stride points toward the bound. Inclusive loops also visit an equal
+    ; endpoint when the stride reaches it exactly.
+    (let [lo (cast i64 start)
+          hi (cast i64 limit)
+          by (cast i64 step)
+          mul (cast i64 factor)
+          distance (if (> by 0) (- hi lo) (- lo hi))
+          stride (if (> by 0) by (- by))
+          inclusive (or (= (.test k) le) (= (.test k) ge))
+          count (if inclusive (+ 1 (/ distance stride)) (/ (+ distance (- stride 1)) stride))
+          bound (cast i64 (math/max 1.0 (math/max (math/abs start) (math/abs limit))))
+          allowed (/ (- 9007199254740992 (cast i64 (math/abs initial))) count bound)]
+      (when (> (cast i64 (math/abs factor)) allowed) (return-from :ok false))
+      (let [(mut sum) (cast i64 initial)]
+        (for j (range 0 count)
+          (set! sum (+ sum (* (+ lo (* j by)) mul))))
+        (set! (mut (.registers k)) (.counter k) (cast f64 (+ lo (* count by))))
+        (set! (mut (.registers k)) (.sum k) (cast f64 sum))
+        true))))
+
+(defn reduce! [(k (mut Loop))] (-> bool)
+  (let [(mut i) (get (.registers k) (.start k))
+        bound (get (.registers k) (.limit k))
+        (mut a) (get (.registers k) (.sum k))
+        factor (get (.registers k) (.factor k))
+        step (.step k)
+        test (.test k)
+        ran (v/relation test i bound)]
+    (unless (and ran (integral! (mut k) i bound step factor a))
+      (while (v/relation test i bound)
+        (set! a (+ a (* i factor)))
+        (set! i (+ i step)))
+      (set! (mut (.registers k)) (.counter k) i)
+      (set! (mut (.registers k)) (.sum k) a))
+    ran))
+
+(defn interpret! [(k (mut Loop)) (err (mut Str))] (-> bool)
+  (let [(mut i) (get (.registers k) (.start k))
+        bound (get (.registers k) (.limit k))
+        step (.step k)
+        test (.test k)
+        early (.early k)
+        (mut ran) false]
+    (while (v/relation test i bound)
+      (set! ran true)
+      (set! (mut (.registers k)) (.counter k) i)
+      (run-body! (.code k) (mut (.registers k)) (mut err))
+      (when (or (> (Str::len err) 0)
+                (and (!= early 0)
+                     (v/relation early (get (.registers k) (.lhs k)) (get (.registers k) (.rhs k)))))
+        (break))
+      (set! i (+ i step)))
+    (set! (mut (.registers k)) (.counter k) i)
+    ran))
+
+(defn run! [(plans (mut Loops)) (id i64) (vars (mut (Vec Value))) (err (mut Str))] (-> bool)
+  (block :done
+    (when (= (len (.index plans)) 0) (return-from :done false))
+    (let [i (get (.index plans) id)]
+      (when (< i 0) (return-from :done false))
+      (let [(mut k) (Vec::at-mut (mut (.loops plans)) i)]
+        (when (= (.tag (Vec::at vars (.counter k))) v/array-ref) (return-from :done false))
+        (for j (range 0 (len (.writes k)))
+          (when (= (.tag (Vec::at vars (get (.writes k) j))) v/array-ref) (return-from :done false)))
+        (for j (range 0 (len (.reads k)))
+          (let [input (get (.reads k) j)
+                slot (.slot input)
+                value (Vec::at vars slot)]
+            (unless (or (= (.tag value) v/number)
+                        (and (not (.copy input))
+                             (or (= (.tag value) v/vacant) (= (.tag value) v/strnum))))
+              (return-from :done false))
+            (set! (mut (.registers k)) slot (.num value))))
+        (let [ran (if (>= (.sum k) 0) (reduce! (mut k)) (interpret! (mut k) (mut err)))]
+          (set! (mut vars) (.counter k) (v/num (get (.registers k) (.counter k))))
+          (when ran
+            (for j (range 0 (len (.writes k)))
+              (let [slot (get (.writes k) j)]
+                (set! (mut vars) slot (v/num (get (.registers k) slot)))))))
+        true))))

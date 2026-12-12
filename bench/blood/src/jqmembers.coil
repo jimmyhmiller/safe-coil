@@ -1,0 +1,143 @@
+;;; Objects with familiar members can arrive in any order. Index the
+;;; member prefixes from an already validated sample. Each member carries
+;;; its own validation instructions and writes to the same scalar slots
+;;; that the ordered scanner uses. A successful scan must visit every
+;;; member exactly once, with exact punctuation and valid scalar values.
+(module race.jqmembers)
+(import "race.io" :as io)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "race.jqscan" :as scan :use [Step Layout])
+(import "safe.core" :use [replace!])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "coil.primitive" :as p)
+
+(const Nested 3)
+
+(defstruct Member [(prefix Step) (id i64)])
+
+(defstruct Index [(bodies (Vec (Vec Step))) (buckets (Vec Member))])
+
+(defn new [] (-> Index)
+  (Index :bodies (Vec::new [(Vec Step)]) :buckets (Vec::new [Member])))
+
+;;; The first four bytes are always fixed for a nonempty, compact key.
+;;; A short probe in the table resolves collisions by checking the entire
+;;; prefix. The upper bound of 64 members keeps a free bucket available.
+(defn bucket :inline (Always) [(word u64)] (-> i64)
+  (cast i64 (& (p/ishr (p/imul word 2654435761) 24) 255)))
+
+(defn insert! [(index (mut Index)) (prefix Step) (body (Vec Step))] (-> void)
+  (let [(mut i) (bucket (.first prefix))]
+    (while (>= (.id (get (.buckets index) i)) 0)
+      (set! i (& (+ i 1) 255)))
+    (set! (mut (.buckets index)) i (Member :prefix prefix :id (len (.bodies index))))
+    (Vec::push! (mut (.bodies index)) body)))
+
+(defn target [(l (ref Layout)) (cell i64)] (-> i32)
+  (let [slot (get (.slots l) cell)]
+    (if (< slot 0) -1 (.target (Vec::at (.steps l) slot)))))
+
+(defn compile [(l (ref Layout)) (d (ref Doc)) (v Value)] (-> Index)
+  (block :out
+    (when (or (.spaced l) (!= (j/kind v) j/Object) (< (j/n v) 2) (> (j/n v) 64))
+      (return-from :out (new)))
+    (let [(mut index) (new)]
+      (Vec::reserve! (mut (.bodies index)) (j/n v))
+      (Vec::reserve! (mut (.buckets index)) 256)
+      (let [empty
+              (Step
+                :size 0
+                :kind 0
+                :first 0
+                :tail 0
+                :mask 0)]
+        (for i (range 256)
+          (Vec::push! (mut (.buckets index)) (Member :prefix empty :id -1))))
+      (for i (range (j/n v))
+        (let [key (j/key d v i)
+              start (- (j/start key) 1)
+              cell (+ (.at v) (* 2 i) 1)
+              item (j/child d v i)
+              tag (j/kind item)
+              type
+                (cond
+                  (j/container? item) Nested
+                  (= tag j/StringValue) scan/Quoted
+                  (j/numeric? item) scan/Number
+                  :else scan/Fixed)
+              extra
+                (cond
+                  (= type scan/Quoted) 1
+                  (= tag j/False) 5
+                  (= type scan/Fixed) 4
+                  :else 0)
+              size (+ (j/n key) 3 extra)]
+          (when (or (= (j/n key) 0) (> size 16)) (return-from :out (new)))
+          (let [(mut header) (scan/layout (.base l) start)
+                (mut body) (scan/layout (.base l) (+ start size))]
+            (scan/step! (mut header) (.input d) size type)
+            (when (= type Nested)
+              (for k (range (len (.slots l))) (Vec::push! (mut (.slots body)) -1))
+              (unless (scan/describe! (mut body) d item cell) (return-from :out (new)))
+              (scan/prefix! (mut body) (.input d) (.at body) scan/Fixed)
+              (for k (range (len (.slots body)))
+                (let [slot (get (.slots body) k)]
+                  (when (>= slot 0)
+                    (set! (.target (Vec::at-mut (mut (.steps body)) slot)) (target l k))))))
+            (let [(mut prefix) (get (.steps header) 0)]
+              (set! (.target prefix) (target l (- cell (.base l))))
+              (insert! (mut index) prefix (replace! (mut (.steps body)) (Vec::new [Step])))))))
+      index)))
+
+(defn lookup :inline (Always) [(index (ref Index)) (s (ref Str)) (at i64)] (-> Member)
+  (let [word (io/word s at)
+        (mut bucket-id) (bucket word)]
+    (loop (let [entry (get (.buckets index) bucket-id)
+                prefix (.prefix entry)
+                size (cast i64 (.size prefix))]
+            (when (or (< (.id entry) 0)
+                      (and (= (& word (.mask prefix)) (.first prefix))
+                           (or (<= size 8) (= (io/word s (- (+ at size) 8)) (.tail prefix)))))
+              (break entry)))
+      (set! bucket-id (& (+ bucket-id 1) 255)))))
+
+(defn scan! [(index (ref Index))
+             (s (ref Str))
+             (start i64)
+             (slots (mut (Vec Value)))
+             (canonical bool)] (-> i64)
+  (block
+    :miss
+      (let [n (len (.bodies index))
+            end (Str::len s)
+            (mut at) (+ start 1)
+            (mut seen) (cast u64 0)]
+        (unless (and (> n 0) (< start end) (= (Str::byte s start) 123)) (return-from :miss -1))
+        (for i (range n)
+          (when (>= (+ at 16) end) (return-from :miss -1))
+          (let [entry (lookup index s at)
+                id (.id entry)]
+            (when (< id 0) (return-from :miss -1))
+            (let [bit (p/ishl (cast u64 1) (cast u64 id))
+                  prefix (.prefix entry)
+                  kind (cast i64 (.kind prefix))
+                  value (+ at (cast i64 (.size prefix)))]
+              (when (!= (& seen bit) 0) (return-from :miss -1))
+              (set! seen (| seen bit))
+              (let [stop
+                      (if (= kind Nested)
+                          (scan/scan! (Vec::at (.bodies index) id) s value (mut slots) canonical)
+                          (scan/scalar! s
+                                        value
+                                        end
+                                        kind
+                                        (mut slots)
+                                        (cast i64 (.target prefix))
+                                        canonical))]
+                (when (or (< stop 0)
+                          (>= stop end)
+                          (!= (Str::byte s stop) (if (= (+ i 1) n) 125 44)))
+                  (return-from :miss -1))
+                (set! at (+ stop 1))))))
+        at)))

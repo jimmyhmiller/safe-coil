@@ -1,0 +1,238 @@
+;;; ncdu JSON v1. Import is data-only: a name read from a saved scan
+;;; never authorizes a filesystem operation. Hard links use the same
+;;; reconciliation pass on an imported tree and on a fresh scan.
+(module race.duncdu)
+
+(export read write!)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [borrow])
+(import "race.io" :as io)
+(import "race.darwin" :as dar)
+(import "race.entry" :as ent :use [Attr Folder File Link])
+(import "race.duargs" :use [Options])
+(import "race.dutree" :as tree :use [Tree Part Flags Scan node])
+(import "race.durank" :use [View])
+(import "race.dubranch" :as hierarchy :use [Family])
+(import "race.dufmt" :use [put!])
+(import "race.dureport" :use [quote!])
+(import "race.jqjson" :as j :use [Doc Value])
+(import "race.jqtext" :as text)
+
+(defn numeric [(doc (ref Doc)) (v Value) (fallback i64)] (-> i64)
+  (cond
+    (= (j/kind v) j/Missing) fallback
+    (= (j/kind v) j/Int) (.at v)
+    (= (j/kind v) j/Literal) (io/num (j/extract doc v) -1)
+    :else -1))
+
+;;; Device and inode fields have the full unsigned width. Their bit
+;;; patterns are used solely as identity, never for arithmetic.
+(defn identity [(doc (ref Doc)) (v Value) (fallback i64)] (-> (Option i64))
+  (block :done
+    (when (= (j/kind v) j/Missing) (return-from :done (Some fallback)))
+    (unless (= (j/kind v) j/Literal) (return-from :done (None [i64])))
+    (let [s (j/extract doc v)
+          (mut n) (: 0 i128)]
+      (for i (range 0 (Str::len s))
+        (let [digit (- (cast i64 (Str::byte s i)) 48)]
+          (when (or (< digit 0) (> digit 9)) (return-from :done (None [i64])))
+          (set! n (+ (* n 10) (cast i128 digit)))
+          (when (> n 18446744073709551615) (return-from :done (None [i64])))))
+      (Some (cast i64 n)))))
+
+(defstruct Budget [(disk i64 :default 0) (logical i64 :default 0)])
+
+(defn import-node! [(doc (ref Doc))
+                    (v Value)
+                    (parent i64)
+                    (depth i64)
+                    (prefix (ref Str))
+                    (device i64)
+                    (p (mut Part))
+                    (flags Flags)
+                    (budget (mut Budget))] (-> bool)
+  (block :answer
+    (let [dir (= (j/kind v) j/Array)]
+      (when (and dir (= (j/n v) 0)) (return-from :answer false))
+      (let [item (if dir (j/child doc v 0) v)]
+        (unless (= (j/kind item) j/Object) (return-from :answer false))
+        (when (!= (j/kind (j/named doc item "excluded")) j/Missing)
+          (return-from :answer (> depth 0)))
+        (let [label (j/named doc item "name")
+              disk (numeric doc (j/named doc item "dsize") 0)
+              logical (numeric doc (j/named doc item "asize") 0)
+              modified (numeric doc (j/named doc item "mtime") 0)
+              shared (= (j/kind (j/named doc item "hlnkc")) j/True)
+              links (numeric doc (j/named doc item "nlink") (if shared 2 1))
+              dev
+                (match (identity doc (j/named doc item "dev") device)
+                  (None [] (return-from :answer false))
+                  (Some [n] n))
+              ino
+                (match (identity doc (j/named doc item "ino") 0)
+                  (None [] (return-from :answer false))
+                  (Some [n] n))
+              k
+                (cond
+                  dir Folder
+                  (= (j/kind (j/named doc item "symlink")) j/True) Link
+                  (= (j/kind (j/named doc item "notreg")) j/True) ent/Unknown
+                  :else File)]
+          (when (or (!= (j/kind label) j/StringValue)
+                    (> (j/n label) 32768)
+                    (< disk 0)
+                    (< logical 0)
+                    (< links 0)
+                    (> disk (- 9223372036854775807 (.disk budget)))
+                    (> logical (- 9223372036854775807 (.logical budget))))
+            (return-from :answer false))
+          (set! (.disk budget) (+ (.disk budget) disk))
+          (set! (.logical budget) (+ (.logical budget) logical))
+          (when (= (j/kind (j/named doc item "read_error")) j/True)
+            (set! (.errors p) (+ 1 (.errors p))))
+          (let [name (j/extract doc label)
+                n (Str::len name)
+                a
+                  (Attr
+                    :kind k
+                    :dev dev
+                    :ino ino
+                    :links links
+                    :disk disk
+                    :bytes logical
+                    :modified
+                      (if (and (>= modified 0) (<= modified 9223372036))
+                          (* modified 1000000000)
+                          0))]
+            (when (or (= n 0)
+                      (< (io/find-byte name 0 n 0) n)
+                      (and (> depth 0)
+                           (or (io/eq? name ".")
+                               (io/eq? name "..")
+                               (< (io/find-byte name 0 n 47) n))))
+              (return-from :answer false))
+            (if dir
+                (let [path (if (= depth 0) (clone name) (ent/joined prefix name))
+                      id (tree/directory! (mut p) parent depth path a flags)]
+                  (for i (range 1 (j/n v))
+                    (unless (import-node! doc
+                                          (j/child doc v i)
+                                          id
+                                          (+ depth 1)
+                                          path
+                                          dev
+                                          (mut p)
+                                          flags
+                                          (mut budget))
+                      (return-from :answer false))))
+                (do (tree/leaf! (mut p) parent depth name 0 n a flags) 0))))))
+    true))
+
+(defn read [(file (ref Str)) (o (ref Options))] (-> (Option Tree))
+  (block
+    :result
+      (let [start (dar/now-ns)
+            raw
+              (match (io/read-all file)
+                (Some [s] s)
+                (None [] (return-from :result (None [Tree]))))
+            (mut doc) (j/new)
+            (mut cursor) (j/cursor (text/bom raw) false)]
+        (set! (.input doc) raw)
+        (let [root (j/read! (mut doc) (mut cursor) 0)
+              (mut p) (Part :worker 0)
+              (mut budget) (Budget)]
+          (unless (and (= (j/kind root) j/Array)
+                       (= (j/n root) 4)
+                       (= (text/skip (.input doc) (.pos cursor)) (Str::len (.input doc)))
+                       (= (numeric doc (j/child doc root 0) -1) 1)
+                       (>= (numeric doc (j/child doc root 1) -1) 0)
+                       (<= (numeric doc (j/child doc root 1) -1) 10000)
+                       (= (j/kind (j/child doc root 2)) j/Object)
+                       (= (j/kind (j/child doc root 3)) j/Array)
+                       (import-node! doc
+                                     (j/child doc root 3)
+                                     -1
+                                     0
+                                     (Str::new)
+                                     0
+                                     (mut p)
+                                     (tree/flags o)
+                                     (mut budget)))
+            (return-from :result (None [Tree])))
+          (let [(mut t) (Tree)
+                (mut scan) (Scan :lca (.lca o))]
+            (Vec::push! (mut (.parts t)) p)
+            (tree/finish! (mut t) (mut scan))
+            (set! (.ms t) (/ (- (dar/now-ns) start) 1000000))
+            (Some t))))))
+
+(defn describe! [(out (mut Str)) (t (ref Tree)) (id i64)] (-> void)
+  (let [m (tree/metadata t id)
+        n (node t id)]
+    (Str::push-text! (mut out) "{\"name\":")
+    (quote! (mut out) (tree/name t id))
+    (when (> (.bytes m) 0) (put! (mut out) (str-of ",\"asize\":{}" (.bytes m))))
+    (when (> (.disk m) 0) (put! (mut out) (str-of ",\"dsize\":{}" (.disk m))))
+    (when (> (.modified m) 0)
+      (put! (mut out) (str-of ",\"mtime\":{}" (/ (.modified m) 1000000000))))
+    (when (or (= (.kind n) Folder)
+              (< (.parent n) 0)
+              (!= (.dev m) (.dev (tree/metadata t (.parent n)))))
+      (put! (mut out) (str-of ",\"dev\":{}" (cast u64 (.dev m)))))
+    (cond
+      (and (= (.kind m) File) (> (.links m) 1))
+      (put! (mut out)
+            (str-of ",\"ino\":{},\"hlnkc\":true,\"nlink\":{}"
+                    (cast u64 (.ino m))
+                    (.links m)))
+      (= (.kind m) Link) (Str::push-text! (mut out) ",\"notreg\":true,\"symlink\":true")
+      (and (!= (.kind m) File) (!= (.kind m) Folder)) (Str::push-text! (mut out) ",\"notreg\":true")
+      :else 0)
+    (Str::push! (mut out) 125)))
+
+(defn export-node! [(out (mut Str))
+                    (t (ref Tree))
+                    (family (ref Family))
+                    (id i64)
+                    (fd i64)] (-> bool)
+  (block :answer
+    (let [dir (= (.kind (node t id)) Folder)]
+      (when dir (Str::push! (mut out) 91))
+      (describe! (mut out) t id)
+      (when (> (Str::len out) 65536)
+        (unless (io/write! fd out) (return-from :answer false))
+        (io/clear! (mut out)))
+      (when dir
+        (let [children (hierarchy/children family id)]
+          (for i (range 0 (Vec::len children))
+            (Str::push! (mut out) 44)
+            (unless (export-node! (mut out) t family (Vec::at children i) fd)
+              (return-from :answer false))))
+        (Str::push! (mut out) 93)))
+    true))
+
+(defn send! [(v (ref View)) (fd i64)] (-> bool)
+  (let [t (borrow (.tree v))
+        root (.root t)
+        family (hierarchy/build v false)
+        (mut out) (Str::from "[1,2,{\"progname\":\"cdu\",\"progver\":\"0.1.0\",\"timestamp\":")]
+    (put! (mut out) (str-of "{}" (dar/unix-seconds)))
+    (Str::push-text! (mut out) "},")
+    (when (!= (.kind (node t root)) Folder)
+      (Str::push-text! (mut out) "[{\"name\":\".\"},"))
+    (and (export-node! (mut out) t family root fd)
+         (do
+           (when (!= (.kind (node t root)) Folder) (Str::push! (mut out) 93))
+           (Str::push-text! (mut out) "]\n")
+           (io/write! fd out)))))
+
+(defn write! [(v (ref View)) (file (ref Str))] (-> bool)
+  (and (>= (.root (.tree v)) 0)
+       (if (io/eq? file "-")
+           (send! v 1)
+           (match (io/open-output file false)
+             (None [] false)
+             (Some [out] (send! v (.fd out)))))))

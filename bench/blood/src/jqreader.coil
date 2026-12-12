@@ -1,0 +1,288 @@
+;;; Pull input for input/inputs and the JSON event stream. The ordinary
+;;; record pipeline can refer directly to a chunk of input. Here a filter
+;;; may request more input while holding earlier values, so all returned
+;;; text lives in the document pool. An open container in streaming mode
+;;; owns only its index or current key, never its already emitted children.
+(module race.jqreader)
+(import "race.io" :as io)
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "race.jqformat" :as format)
+(import "race.jqoutput" :use [Options])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+
+(defstruct Level [(object bool) (index i64 :default -1) (key Str)])
+
+(defstruct Source
+  [(files (Vec Str))
+   (open (Vec io/Input))
+   (buffer Str)
+   (stack (Vec Level))
+   (at i64 :default 0)
+   (file i64 :default -1)
+   (line i64 :default 1)
+   (last-line i64 :default 0)
+   (column i64 :default 0)
+   (start bool :default true)
+   (complete bool :default false)
+   (failed bool :default false)
+   (slurped bool :default false)])
+
+(defn new [] (-> Source)
+  (Source
+    :files (Vec::new [Str])
+    :open (Vec::new [io/Input])
+    :buffer (Str::new)
+    :stack (Vec::new [Level])))
+
+(defn filename! [(source (ref Source)) (d (mut Doc))] (-> Value)
+  (if (or (< (.file source) 0) (>= (.file source) (len (.files source))))
+      (j/nil)
+      (let [name (Vec::at (.files source) (.file source))]
+        (if (io/eq? name "-") (j/literal! (mut d) "<stdin>") (j/string! (mut d) name)))))
+
+(defn peek! [(s (mut Source))] (-> i64)
+  (when (>= (.at s) (Str::len (.buffer s)))
+    (let [n (io/read-block! (mut (Vec::at-mut (mut (.open s)) 0)) (mut (.buffer s)) 65536)]
+      (when (< n 0) (set! (.failed s) true))
+      (set! (.at s) 0)))
+  (if (< (.at s) (Str::len (.buffer s))) (cast i64 (Str::byte (.buffer s) (.at s))) -1))
+
+(defn advance! [(s (mut Source)) (byte i64)] (-> void)
+  (set! (.at s) (+ (.at s) 1))
+  (if (= byte 10)
+      (do (set! (.line s) (+ (.line s) 1)) (set! (.column s) 0))
+      (set! (.column s) (+ (.column s) 1))))
+
+(defn space! [(s (mut Source))] (-> i64)
+  (loop (let [c (peek! (mut s))]
+          (unless (or (= c 32) (= c 10) (= c 13) (= c 9)) (break c))
+          (advance! (mut s) c))))
+
+(defn seek! [(s (mut Source)) (delimiter i64)] (-> bool)
+  (loop (let [c (peek! (mut s))]
+          (when (< c 0) (break false))
+          (advance! (mut s) c)
+          (when (= c delimiter) (break true)))))
+
+(defn line! [(s (mut Source)) (d (mut Doc))] (-> Value)
+  (let [(mut text) (Str::new)]
+    (loop (let [c (peek! (mut s))]
+            (when (< c 0) (break))
+            (advance! (mut s) c)
+            (when (= c 10) (break))
+            (Str::push! (mut text) (cast u8 c))))
+    (if (t/valid? text 0 (Str::len text))
+        (j/string! (mut d) text)
+        (j/string! (mut d) (format/clean text)))))
+
+(defn path! [(s (ref Source)) (d (mut Doc))] (-> Value)
+  (let [base (j/begin d)]
+    (for i (range (len (.stack s)))
+      (let [level (Vec::at (.stack s) i)
+            key
+              (if (.object level)
+                  (j/string! (mut d) (.key level))
+                  (j/integer (if (< (.index level) 0) 0 (.index level))))]
+        (j/push! (mut d) key)))
+    (j/finish! (mut d) j/Array base)))
+
+(defn event! [(d (mut Doc)) (path Value) (value Value)] (-> Value)
+  (let [base (j/begin d)]
+    (j/push! (mut d) path)
+    (unless (= (j/kind value) j/Missing) (j/push! (mut d) value))
+    (j/finish! (mut d) j/Array base)))
+
+;;; Frame a complete scalar or ordinary document. Use the main JSON parser
+;;; for validation and decoding. An RS always ends a damaged JSON sequence
+;;; element and is left available to the resynchronization loop.
+(defn document! [(s (mut Source)) (d (mut Doc)) (initial i64)] (-> Value)
+  (block
+    :out
+      (let [(mut raw) (Str::new)
+            container (or (= initial 91) (= initial 123))
+            scalar (not (or container (= initial 34)))
+            (mut depth) 0
+            (mut quoted) false
+            (mut escape) false]
+        (loop (let [c (peek! (mut s))]
+                (when (or (< c 0) (= c 30) (and scalar (j/boundary? (cast u8 c)))) (break))
+                (when (and quoted (< c 32)) (return-from :out (j/missing)))
+                (advance! (mut s) c)
+                (Str::push! (mut raw) (cast u8 c))
+                (unless scalar
+                  (cond
+                    escape (set! escape false)
+                    (and quoted (= c 92)) (set! escape true)
+                    (= c 34)
+                    (do (set! quoted (not quoted)) (when (and (not quoted) (not container)) (break)))
+                    quoted 0
+                    (or (= c 91) (= c 123))
+                    (do
+                      (set! depth (+ depth 1))
+                      (when (> depth j/MaxDepth) (return-from :out (j/missing))))
+                    (or (= c 93) (= c 125)) (do (set! depth (- depth 1)) (when (<= depth 0) (break)))
+                    :else 0))))
+        (if (= (Str::len raw) 0) (j/missing) (j/external! (mut d) raw false)))))
+
+(defn invalid [(s (ref Source)) (message (slice u8))] (-> Str)
+  (str-of "{} at line {}, column {}" message (.line s) (.column s)))
+
+;;; The index marks a value as soon as it starts. When the container
+;;; closes, its final member's path identifies the end event. Empty
+;;; containers are emitted once as leaf values.
+(defn streaming! [(s (mut Source)) (d (mut Doc))] (-> (Result Value Str))
+  (block
+    :out
+      (loop (let [(mut c) (space! (mut s))
+                  depth (len (.stack s))]
+              (when (< c 0) (return-from :out (Err (invalid s "Unfinished JSON term at EOF"))))
+              (when (> depth 0)
+                (let [top (- depth 1)
+                      object (.object (Vec::at (.stack s) top))
+                      first (< (.index (Vec::at (.stack s) top)) 0)
+                      close (if object 125 93)]
+                  (when (= c close)
+                    (advance! (mut s) c)
+                    (if first
+                        (do
+                          (Vec::pop! (mut (.stack s)))
+                          (let [p (path! s (mut d))
+                                base (j/begin d)
+                                empty (j/finish! (mut d) (if object j/Object j/Array) base)]
+                            (return-from :out (Ok (event! (mut d) p empty)))))
+                        (let [p (path! s (mut d))]
+                          (Vec::pop! (mut (.stack s)))
+                          (return-from :out (Ok (event! (mut d) p (j/missing)))))))
+                  (unless first
+                    (unless (= c 44)
+                      (return-from :out (Err (invalid s "Expected comma or closing delimiter"))))
+                    (advance! (mut s) c)
+                    (set! c (space! (mut s))))
+                  (let [level (Vec::at-mut (mut (.stack s)) top)]
+                    (set! (.index level) (+ (.index level) 1)))
+                  (when object
+                    (unless (= c 34) (return-from :out (Err (invalid s "Expected a string key"))))
+                    (let [key (document! (mut s) (mut d) c)]
+                      (unless (= (j/kind key) j/StringValue)
+                        (return-from :out (Err (invalid s "Invalid object key"))))
+                      (set! (.key (Vec::at-mut (mut (.stack s)) top)) (j/extract d key)))
+                    (unless (= (space! (mut s)) 58)
+                      (return-from :out (Err (invalid s "Expected colon after object key"))))
+                    (advance! (mut s) 58)
+                    (set! c (space! (mut s))))))
+              (when (< c 0) (return-from :out (Err (invalid s "Unfinished JSON term at EOF"))))
+              (if (or (= c 91) (= c 123))
+                  (do
+                    (when (>= depth j/MaxDepth)
+                      (return-from :out (Err (invalid s "JSON is nested too deeply"))))
+                    (advance! (mut s) c)
+                    (Vec::push! (mut (.stack s)) (Level :object (= c 123) :key (Str::new))))
+                  (let [value (document! (mut s) (mut d) c)]
+                    (when (= (j/kind value) j/Missing)
+                      (return-from :out (Err (invalid s "Invalid JSON value"))))
+                    (let [p (path! s (mut d))]
+                      (return-from :out (Ok (event! (mut d) p value))))))))))
+
+(defn read-one! [(s (mut Source)) (d (mut Doc)) (opt Options)] (-> (Result Value Str))
+  (block
+    :out
+      (let [c (if (.lines opt) (peek! (mut s)) (space! (mut s)))]
+        (when (and (< c 0) (= (len (.stack s)) 0)) (return-from :out (Ok (j/missing))))
+        (cond
+          (.lines opt) (Ok (line! (mut s) (mut d)))
+          (.stream opt) (streaming! (mut s) (mut d))
+          :else
+          (let [value (document! (mut s) (mut d) c)]
+            (if (= (j/kind value) j/Missing)
+                (Err (invalid s "Invalid JSON value"))
+                (Ok value)))))))
+
+(defn open! [(s (mut Source)) (opt Options)] (-> bool)
+  (block :out
+    (when (>= (+ (.file s) 1) (len (.files s))) (return-from :out false))
+    (set! (.file s) (+ (.file s) 1))
+    (set! (.at s) 0)
+    (set! (.line s) 1)
+    (set! (.column s) 0)
+    (set! (.start s) true)
+    (io/clear! (mut (.buffer s)))
+    (match (io/open-input (Vec::at (.files s) (.file s)))
+      (None [] (set! (.failed s) true) false)
+      (Some [file]
+            (Vec::push! (mut (.open s)) file)
+            (when (and (.sequence opt) (not (.lines opt))) (seek! (mut s) 30))
+            true))))
+
+(defn io-problem [(s (ref Source))] (-> Str)
+  (str-of "{}: cannot read input" (Vec::at (.files s) (.file s))))
+
+(defn next-value! [(s (mut Source)) (d (mut Doc)) (opt Options)] (-> (Result Value Str))
+  (block
+    :out
+      (loop (when (.complete s) (return-from :out (Ok (j/missing))))
+        (when (= (len (.open s)) 0)
+          (unless (open! (mut s) opt)
+            (set! (.complete s) true)
+            (when (.failed s) (return-from :out (Err (io-problem s))))
+            (return-from :out (Ok (j/missing)))))
+        (when (.start s)
+          (set! (.start s) false)
+          (when (and (not (.lines opt)) (= (peek! (mut s)) 239))
+            (advance! (mut s) 239)
+            (unless (= (peek! (mut s)) 187)
+              (set! (.complete s) true)
+              (return-from :out (Err (invalid s "Invalid byte order mark"))))
+            (advance! (mut s) 187)
+            (unless (= (peek! (mut s)) 191)
+              (set! (.complete s) true)
+              (return-from :out (Err (invalid s "Invalid byte order mark"))))
+            (advance! (mut s) 191)))
+        (when (and (.sequence opt) (not (.lines opt)) (= (len (.stack s)) 0))
+          (while (= (space! (mut s)) 30) (advance! (mut s) 30)))
+        (let [line (.line s)
+              result (read-one! (mut s) (mut d) opt)]
+          (when (.failed s)
+            (set! (.complete s) true)
+            (return-from :out (Err (io-problem s))))
+          (set! (.last-line s) (if (.lines opt) line (.line s)))
+          (match result
+            (Ok [v]
+                (when (!= (j/kind v) j/Missing) (return-from :out (Ok v)))
+                (Vec::clear! (mut (.open s))))
+            (Err [reason]
+                 (let [position (if (.stream-errors opt) (path! s (mut d)) (j/nil))]
+                   (Vec::clear! (mut (.stack s)))
+                   (cond
+                     (.sequence opt) (seek! (mut s) 30)
+                     (.stream-errors opt) (seek! (mut s) 10)
+                     :else (do (set! (.complete s) true) (return-from :out (Err (Str::copy reason)))))
+                   (if (.stream-errors opt)
+                       (let [message (j/string! (mut d) reason)
+                             base (j/begin d)]
+                         (j/push! (mut d) message)
+                         (j/push! (mut d) position)
+                         (return-from :out (Ok (j/finish! (mut d) j/Array base))))
+                       (io/write! 2 (str-of "cjq: ignoring parse error: {}\n" reason))))))))))
+
+(defn next! [(s (mut Source)) (d (mut Doc)) (opt Options)] (-> (Result Value Str))
+  (block :out
+    (unless (.slurp opt) (return-from :out (next-value! (mut s) (mut d) opt)))
+    (when (.slurped s) (return-from :out (Ok (j/missing))))
+    (set! (.slurped s) true)
+    (when (.lines opt)
+      (let [(mut text) (Str::new)]
+        (for i (range (len (.files s)))
+          (set! (.file s) i)
+          (match (io/read-all (Vec::at (.files s) i))
+            (None [] (set! (.failed s) true) (return-from :out (Err (io-problem s))))
+            (Some [bytes] (Str::append! (mut text) bytes))))
+        (return-from :out (Ok (j/string! (mut d) (format/clean text))))))
+    (let [(mut values) (Vec::new [Value])]
+      (loop (match (next-value! (mut s) (mut d) opt)
+              (Err [reason] (return-from :out (Err reason)))
+              (Ok [v]
+                  (when (= (j/kind v) j/Missing) (break))
+                  (Vec::push! (mut values) v))))
+      (Ok (j/pack! (mut d) j/Array values 0 (len values))))))

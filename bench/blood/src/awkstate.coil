@@ -1,0 +1,344 @@
+;;; Runtime storage. A function parameter has its own numbered slot, saved and
+;;; restored on a recursive call. An array value names a table by index, so an
+;;; array argument aliases its caller while scalars are passed by value.
+(module race.awkstate)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "safe.core" :use [borrow])
+(import "coil.time" :use [SystemTime])
+(import "race.io" :as io)
+(import "race.process" :as proc)
+(import "race.awkparse" :as p)
+(import "race.awkvalue" :as v :use [Value])
+(import "race.awktext" :as tx)
+(import "race.awknumeric" :as numeric)
+(import "race.awkpattern" :as re :use [Patterns])
+
+(defstruct Random
+  [(state (Vec i64) :default (Vec::new [i64]))
+   (index i64 :default 0)
+   (seed i64 :default 1)])
+
+;;; BSD additive generator, with a 31-word state and a lag of three.
+(defn random! [(g (mut Random))] (-> f64)
+  (let [i (.index g)
+        j (if (< i 3) (+ i 28) (- i 3))
+        x (& (+ (get (.state g) i) (get (.state g) j)) 4294967295)]
+    (set! (mut (.state g)) i x)
+    (set! (.index g) (if (= i 30) 0 (+ i 1)))
+    (/ (cast f64 (/ x 2)) 2147483648.0)))
+
+(defn reseed! [(g (mut Random)) (seed i64)] (-> i64)
+  (let [old (.seed g)
+        (mut n) (if (< seed 0) 0 (& seed 4294967295))]
+    (set! (.seed g) seed)
+    (set! (.index g) 3)
+    (Vec::clear! (mut (.state g)))
+    (Vec::push! (mut (.state g)) n)
+    (when (>= n 2147483648) (set! n (- n 4294967296)))
+    ; Darwin preserves the initial zero word. Each Park–Miller step
+    ; replaces a zero input to avoid a permanently zero recurrence.
+    (for i (range 1 31)
+      (when (= n 0) (set! n 123459876))
+      (set! n (% (* 16807 n) 2147483647))
+      (when (< n 0) (set! n (+ n 2147483647)))
+      (Vec::push! (mut (.state g)) n))
+    (for i (range 0 310) (random! (mut g)))
+    old))
+
+(defn time-seed [] (-> i64)
+  (.sec (SystemTime::now)))
+
+;;; Every stream has its own read-ahead cursor. The source is either an input
+;;; descriptor or a pipe, kept in a single-element owning vector until close.
+(defstruct Stream
+  [(file (Vec io/Input) :default (Vec::new [io/Input]))
+   (pipe (Vec proc/Pipe) :default (Vec::new [proc/Pipe]))
+   (buf Str :default (Str::new))
+   (at i64 :default 0)
+   (eof bool :default false)
+   (initial bool :default true)])
+
+;;; Inside signed 64-bit range the input cursor counts whole records.
+;;; An assignment outside that range stays a floating-point number. At
+;;; that magnitude adding a single record cannot change the binary64
+;;; representation, so processing a whole buffer must leave it unchanged.
+(defstruct Counter [(whole i64 :default 0) (outside f64 :default 0.0)])
+
+(defn counter [(x f64)] (-> Counter)
+  (if (and (>= x -9223372036854775808.0) (< x 9223372036854775808.0))
+      (Counter :whole (cast i64 x))
+      (Counter :outside x)))
+
+(defn advance :inline (Always) [(c Counter) (by i64)] (-> Counter)
+  (cond
+    (!= (.outside c) 0.0) c
+    (> (.whole c) (- 9223372036854775807 by)) (Counter :outside 9223372036854775808.0)
+    :else (Counter :whole (+ (.whole c) by))))
+
+(defn count-value :inline (Always) [(c Counter)] (-> f64)
+  (if (= (.outside c) 0.0) (cast f64 (.whole c)) (.outside c)))
+
+(defstruct Machine
+  [(numeric numeric/Loops :default (numeric/Loops))
+   (vars (Vec Value) :default (Vec::new [Value]))
+   (arrays (Vec (Map Str Value)) :default (Vec::new [(Map Str Value)]))
+   (ranges (Vec bool) :default (Vec::new [bool]))
+   (nr Counter :default (Counter))
+   (fnr Counter :default (Counter))
+   (record Value :default (v/text (Str::new)))
+   (fields (Vec Value) :default (Vec::new [Value]))
+   (split bool :default true)
+   (dirty bool :default false)
+   (patterns Patterns)
+   (utf bool)
+   (strict bool)
+   (restricted bool)
+   (rng Random :default (Random))
+   (input (Vec Stream) :default (Vec::new [Stream]))
+   (reads (Map Str Stream) :default (Map::new [Str Stream]))
+   (pipes (Map Str Stream) :default (Map::new [Str Stream]))
+   (writes (Map Str io/Output) :default (Map::new [Str io/Output]))
+   (sinks (Map Str proc/Pipe) :default (Map::new [Str proc/Pipe]))
+   (operand i64 :default 1)
+   (opened bool :default false)
+   (permitted (Vec Str) :default (Vec::new [Str]))
+   (out Str :default (Str::new))
+   (interactive bool :default false)
+   (flow i64 :default 0)
+   (result Value :default (v/empty))
+   (status i64 :default 0)
+   (depth i64 :default 0)
+   (calls i64 :default 0)
+   (err Str :default (Str::new))
+   (error-node i64 :default 0)])
+
+(defn failed? [(m (ref Machine))] (-> bool)
+  (> (Str::len (.err m)) 0))
+
+(defn stopped? [(m (ref Machine))] (-> bool)
+  (or (!= (.flow m) 0) (failed? m)))
+
+(defn fail! [(m (mut Machine)) (message (slice u8))] (-> void)
+  (v/problem! (mut (.err m)) message))
+
+(defn var [(m (ref Machine)) (id i64)] (-> (ref Value))
+  (Vec::at (.vars m) id))
+
+(defn special [(m (ref Machine)) (id i64)] (-> (ref Str))
+  (borrow (.s (Vec::at (.vars m) id))))
+
+(defn stringify [(m (ref Machine)) (value (ref Value))] (-> Str)
+  (v/as-str value (special m p/v-convfmt) (.utf m)))
+
+(defn replace-var! [(m (mut Machine)) (id i64) (value Value)] (-> void)
+  (set! (mut (.vars m)) id value))
+
+(defn set-text! [(m (mut Machine)) (id i64) (value (slice u8))] (-> void)
+  (replace-var! (mut m) id (v/text (Str::from value))))
+
+(defn set-counter! [(m (mut Machine)) (id i64) (c Counter)] (-> void)
+  (if (= id p/v-nr) (set! (.nr m) c) (set! (.fnr m) c))
+  (replace-var! (mut m) id (v/num (count-value c))))
+
+(defn set-int! [(m (mut Machine)) (id i64) (value i64)] (-> void)
+  (if (or (= id p/v-nr) (= id p/v-fnr))
+      (set-counter! (mut m) id (Counter :whole value))
+      (replace-var! (mut m) id (v/int-val value))))
+
+(defn table-id [(m (ref Machine)) (id i64)] (-> i64)
+  (cast i64 (.num (var m id))))
+
+(defn table [(m (ref Machine)) (id i64)] (-> (ref (Map Str Value)))
+  (Vec::at (.arrays m) (table-id m id)))
+
+(defn table-mut [(m (mut Machine)) (id i64)] (-> (mut (Map Str Value)))
+  (let [index (table-id m id)] (Vec::at-mut (mut (.arrays m)) index)))
+
+(defn allocate-array! [(m (mut Machine))] (-> Value)
+  (let [index (len (.arrays m))]
+    (Vec::push! (mut (.arrays m)) (Map::new [Str Value]))
+    (v/array-at index)))
+
+(defn clear-array! [(m (mut Machine)) (id i64)] (-> void)
+  (let [index (table-id m id)]
+    (set! (mut (.arrays m)) index (Map::new [Str Value]))))
+
+(defn number-key [(n i64)] (-> Str)
+  (let [(mut s) (Str::new)]
+    (Str::push-int! (mut s) n)
+    s))
+
+(defn put-item! [(m (mut Machine)) (id i64) (key Str) (value Value)] (-> void)
+  (Map::insert! (mut (table-mut (mut m) id)) key value)
+  0)
+
+(defn init! [(m (mut Machine)) (pg (ref p/Program)) (argv (ref (Vec Str))) (env (ref (Vec Str)))]
+  (-> void)
+  (for i (range 0 (len (.names pg)))
+    (when (and (< i p/user-slot) (!= i p/v-argv) (!= i p/v-environ) (get (.array pg) i))
+      (fail! (mut m) "cannot use a built-in scalar as an array"))
+    (let [x (if (get (.array pg) i) (allocate-array! (mut m)) (v/empty))]
+      (Vec::push! (mut (.vars m)) x)))
+  (for i (range 0 (len (.rules pg))) (Vec::push! (mut (.ranges m)) false))
+  (set-text! (mut m) p/v-fs " ")
+  (set-text! (mut m) p/v-ofs " ")
+  (set-text! (mut m) p/v-rs "\n")
+  (set-text! (mut m) p/v-ors "\n")
+  (set-text! (mut m) p/v-ofmt "%.6g")
+  (set-text! (mut m) p/v-convfmt "%.6g")
+  (set-text! (mut m) p/v-subsep "\x1c;")
+  (set-text! (mut m) p/v-filename "")
+  (set-int! (mut m) p/v-nr 0)
+  (set-int! (mut m) p/v-fnr 0)
+  (set-int! (mut m) p/v-nf 0)
+  (set-int! (mut m) p/v-rstart 0)
+  (set-int! (mut m) p/v-rlength 0)
+  (set-int! (mut m) p/v-argc (len argv))
+  (for i (range 0 (len argv))
+    (let [x (Vec::at argv i)]
+      (put-item! (mut m) p/v-argv (number-key i) (v/input (Str::copy x)))
+      (when (and (.restricted m) (> i 0)) (Vec::push! (mut (.permitted m)) (Str::copy x)))))
+  ;; Only source references to ENVIRON can observe the associative map.
+  (when (.environment pg)
+    (for i (range 0 (len env))
+      (let [s (Vec::at env i)
+            n (Str::len s)
+            mark (io/find-byte s 0 n 61)]
+        (when (< mark n)
+          (put-item! (mut m) p/v-environ (tx/part s 0 mark) (v/input (tx/part s (+ mark 1) n)))))))
+  (set! (.interactive m) (io/is-tty? 1))
+  (reseed! (mut (.rng m)) 1)
+  (set! (.error-node m) (re/prepare! (mut (.patterns m)) pg (mut (.err m)))))
+
+;;; The first request for a field (or NF) splits the record. FS and paragraph
+;;; mode are properties of the record at read time. Before either can change,
+;;; any unsplit record is resolved under its old settings.
+(defn split-fields! [(m (mut Machine))] (-> void)
+  (unless (.split m)
+    (re/split! (mut (.patterns m))
+               (mut (.fields m))
+               (.s (.record m))
+               (.s (Vec::at (.vars m) p/v-fs))
+               false
+               (= (Str::len (.s (Vec::at (.vars m) p/v-rs))) 0)
+               (mut (.err m)))
+    (set! (.split m) true)
+    (set-int! (mut m) p/v-nf (len (.fields m)))))
+
+(defn rebuild! [(m (mut Machine))] (-> void)
+  (when (.dirty m)
+    (let [(mut s) (Str::new)]
+      (for i (range 0 (len (.fields m)))
+        (when (> i 0) (Str::append! (mut s) (special m p/v-ofs)))
+        (v/append-value! (mut s) (Vec::at (.fields m) i) (special m p/v-convfmt) (.utf m)))
+      (set! (.record m) (v/text s))
+      (set! (.dirty m) false))))
+
+(defn new-record! [(m (mut Machine)) (value Value)] (-> void)
+  (set! (.record m) value)
+  (set! (.split m) false)
+  (set! (.dirty m) false))
+
+(defn field! [(m (mut Machine)) (i i64)] (-> Value)
+  (cond
+    (or (< i 0) (> i re/field-limit)) (do (fail! (mut m) "field index out of range") (v/empty))
+    (= i 0) (do (rebuild! (mut m)) (v/copy (.record m)))
+    :else
+    (do
+      (split-fields! (mut m))
+      (if (> i (len (.fields m))) (v/text (Str::new)) (v/copy (Vec::at (.fields m) (- i 1)))))))
+
+(defn resize! [(m (mut Machine)) (n i64)] (-> void)
+  (if (or (< n 0) (> n re/field-limit))
+      (fail! (mut m) "NF out of range")
+      (do
+        (split-fields! (mut m))
+        (while (< (len (.fields m)) n) (Vec::push! (mut (.fields m)) (v/text (Str::new))))
+        (while (> (len (.fields m)) n) (Vec::pop! (mut (.fields m))))
+        (set-int! (mut m) p/v-nf n)
+        (set! (.dirty m) true))))
+
+(defn set-field! [(m (mut Machine)) (i i64) (value Value)] (-> void)
+  (cond
+    (or (< i 0) (> i re/field-limit)) (fail! (mut m) "field index out of range")
+    (= i 0)
+    (do
+      (new-record! (mut m) value)
+      (when (= (.tag (.record m)) v/number)
+        (let [s (stringify m (.record m))]
+          (set! (.s (.record m)) s))))
+    :else
+    (do
+      (split-fields! (mut m))
+      (when (> i (len (.fields m))) (resize! (mut m) i))
+      (set! (mut (.fields m)) (- i 1) value)
+      (set-int! (mut m) p/v-nf (len (.fields m)))
+      (set! (.dirty m) true))))
+
+(defn variable! [(m (mut Machine)) (id i64)] (-> Value)
+  (when (= id p/v-nf) (split-fields! (mut m)))
+  (if (= (.tag (var m id)) v/array-ref)
+      (do (fail! (mut m) "cannot use an array as a scalar") (v/empty))
+      (v/copy (var m id))))
+
+(defn set-variable! [(m (mut Machine)) (id i64) (value Value)] (-> void)
+  (cond
+    (= (.tag (var m id)) v/array-ref) (fail! (mut m) "cannot assign a scalar to an array")
+    (= id p/v-nf)
+    (do
+      (resize! (mut m) (v/as-int value))
+      (unless (= (.tag value) v/number) (replace-var! (mut m) id value)))
+    (or (= id p/v-nr) (= id p/v-fnr))
+    (do
+      (set-counter! (mut m) id (counter (v/as-num value)))
+      (unless (= (.tag value) v/number) (replace-var! (mut m) id value)))
+    :else
+    (do
+      (when (or (= id p/v-fs) (= id p/v-rs)) (split-fields! (mut m)))
+      ; A changed separator forces pending fields to use the
+      ; previous OFS. Numeric rendering uses CONVFMT at conversion.
+      (when (= id p/v-ofs) (rebuild! (mut m)))
+      (let [render
+              (and (< id p/user-slot)
+                   (= (.tag value) v/number)
+                   (or (<= id p/v-convfmt) (= id p/v-subsep) (= id p/v-filename)))
+            s (if render (stringify m value) (Str::new))]
+        (replace-var! (mut m) id value)
+        (when render (set! (.s (Vec::at-mut (mut (.vars m)) id)) s))))))
+
+(defstruct Place [(kind i64) (index i64) (key Str :default (Str::new))])
+
+(defn fetch! [(m (mut Machine)) (place (ref Place))] (-> Value)
+  (let [id (.index place)]
+    (cond
+      (= (.kind place) p/ident) (variable! (mut m) id)
+      (= (.kind place) 36) (field! (mut m) id)
+      (= (.kind place) p/subscript)
+      (let [(mut t) (table-mut (mut m) id)]
+        (unless (Map::has? t (.key place)) (Map::insert! (mut t) (Str::copy (.key place)) (v/empty)))
+        (v/copy (Map::at t (.key place))))
+      :else (do (fail! (mut m) "invalid assignment target") (v/empty)))))
+
+(defn store! [(m (mut Machine)) (place Place) (value Value)] (-> void)
+  (let [id (.index place)]
+    (cond
+      (= (.kind place) p/ident) (set-variable! (mut m) id value)
+      (= (.kind place) 36) (set-field! (mut m) id value)
+      (= (.kind place) p/subscript) (put-item! (mut m) id (.key place) value)
+      :else (fail! (mut m) "invalid assignment target"))))
+
+(defn assignment-index [(s (ref Str))] (-> i64)
+  (if (not (tx/alpha? (tx/byte-at s 0)))
+      -1
+      (let [(mut i) 1]
+        (while (tx/ident? (tx/byte-at s i)) (set! i (+ i 1)))
+        (if (= (tx/byte-at s i) 61) i -1))))
+
+(defn assign-option! [(m (mut Machine)) (pg (ref p/Program)) (s (ref Str)) (i i64)] (-> void)
+  (let [key (tx/part s 0 i)]
+    (when (Map::has? (.globals pg) key)
+      (let [id (Map::at (.globals pg) key)
+            value (tx/unescape s (+ 1 i) (Str::len s) false)]
+        (set-variable! (mut m) id (v/input value))))))

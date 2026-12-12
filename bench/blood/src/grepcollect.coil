@@ -1,0 +1,201 @@
+;;; Sorted walks and searches with several roots must retain complete paths.
+;;; Directory issues contribute to the final status without dropping valid
+;;; siblings. Each task returns its own paths and the caller merges them.
+(module race.grepcollect)
+
+(export collect)
+
+(import "safe.core" :use [replace!])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.thread" :use [spawn Task])
+(import "race.io" :as io)
+(import "race.darwin" :as os)
+(import "race.entry" :as entry :use [Attr])
+(import "race.grepargs" :as args :use [Options FILES])
+(import "race.grepfilters" :as filters :use [Filters])
+(import "race.grepwalk" :use [relative-start])
+(import "race.greprun" :as run :use [Targets])
+(import "race.walk" :as walk :use [Visitor Search Plan Job Continue])
+(import "race.jobs" :as jobs :use [Jobs])
+(import "race.order" :as order :use [Indexed])
+
+(defstruct Item [(path Str) (key i64 :default 0) (explicit bool :default false)])
+
+(defstruct Batch
+  [(items (Vec Item) :default (Vec::new [Item]))
+   (sort i64)
+   (messages bool)
+   (root i64 :default 0)
+   (directory bool :default false)
+   (failed bool :default false)])
+
+(defn issue! [(batch (mut Batch)) (path (ref Str))] (-> void)
+  (set! (.failed batch) true)
+  (when (.messages batch) (args/error! (str-of "{}: could not access path" path))))
+
+(defn key [(batch (ref Batch)) (a (ref Attr))] (-> i64)
+  (case (.sort batch)
+    2 (.modified a)
+    3 (.accessed a)
+    4 (.created a)
+    (.root batch)))
+
+(impl Visitor Batch
+  (leaf! [(v (mut Batch)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref entry/Attr))]
+    (-> bool)
+    (= (.kind a) entry/File))
+  (issue! [(batch (mut Batch)) (path (ref Str)) (depth i64)] (-> void)
+    (issue! (mut batch) path))
+  (visit! [(batch (mut Batch))
+           (path (ref Str))
+           (base i64)
+           (depth i64)
+           (a (ref Attr))
+           (dir (ref os/Directory))] (-> i64)
+    (when (= (.kind a) entry/File)
+      (let [k (key batch a)]
+        (Vec::push! (mut (.items batch)) (Item :path (Str::copy path) :key k))))
+    Continue))
+
+;;; --sort path orders siblings within each root. A slash compares before
+;;; every filename character, so a/a appears before a.txt. Timestamp sorts
+;;; instead compare all roots together and break ties by the full path.
+(defn tree-order [(a (ref Str)) (b (ref Str))] (-> i64)
+  (block
+    :result
+      (let [n (Str::len a)
+            m (Str::len b)]
+        (for i (range 0 (if (< n m) n m))
+          (let [x (Str::byte a i)
+                y (Str::byte b i)]
+            (when (!= x y)
+              (return-from :result (cond (= x 47) -1 (= y 47) 1 (< x y) -1 :else 1)))))
+        (- n m))))
+
+(impl Indexed Batch
+  (compare-index [(batch (ref Batch)) (i i64) (j i64)] (-> i64)
+    (let [a (Vec::at (.items batch) i)
+          b (Vec::at (.items batch) j)]
+      (cond
+        (< (.key a) (.key b)) -1
+        (> (.key a) (.key b)) 1
+        (= (.sort batch) 1) (tree-order (.path a) (.path b))
+        :else (entry/compare (.path a) (.path b))))))
+
+(defn worker [(queue (Jobs Job)) (plan Plan) (root i64) (messages bool)] (-> Batch)
+  (let [(mut batch)
+          (Batch
+            :sort (.. plan search sort)
+            :root root
+            :messages messages)]
+    (walk/run! (mut batch) queue plan)
+    batch))
+
+(defn merge! [(batch (mut Batch)) (other Batch)] (-> void)
+  (when (.failed other) (set! (.failed batch) true))
+  (let [(mut files) (.items other)
+        n (Vec::len files)]
+    (Vec::reserve! (mut (.items batch)) n)
+    (for i (range 0 n)
+      (Vec::push! (mut (.items batch))
+                  (replace! (mut (Vec::at-mut (mut files) i)) (Item :path (Str::new))))))
+  0)
+
+(defn directory! [(batch (mut Batch)) (root (ref Str)) (opts (ref Search)) (o (ref Options))] (-> void)
+  (set! (.directory batch) true)
+  (let [layout
+          (cond
+            (> (.sort opts) 1) entry/Times
+            (or (.follow opts) (.one-fs opts)) entry/Details
+            (>= (.max-size opts) 0) entry/Sizes
+            :else entry/Names)
+        plan
+          (Plan
+            :search opts
+            :layout layout
+            :grep true)]
+    (match (if (.ignore-explicit o)
+               (walk/start root plan (.ignore-files o))
+               (walk/start root plan (Vec::new [Str])))
+      (None [] (issue! (mut batch) root))
+      (Some [first]
+            (let [n (jobs/workers (.jobs opts))
+                  queue (Jobs::start first n)
+                  (mut tasks) (Vec::new [(Task Batch)])]
+              (for i (range 1 n)
+                (Vec::push! (mut tasks)
+                            (spawn (worker (Jobs::clone queue) plan (.root batch) (.messages batch)))))
+              (walk/run! (mut batch) queue plan)
+              (loop (match (Vec::pop! (mut tasks))
+                      (None [] (break))
+                      (Some [task] (merge! (mut batch) (Task::join task)))))))))
+  0)
+
+(defn add-path! [(batch (mut Batch))
+                 (scratch (mut Str))
+                 (root (ref Str))
+                 (opts (ref Search))
+                 (o (ref Options))] (-> void)
+  (cond
+    (and (!= (.mode o) FILES) (io/eq? root "-"))
+    (let [k (if (> (.sort opts) 1) 0 (.root batch))]
+      (Vec::push! (mut (.items batch))
+                  (Item
+                    :path (Str::from "-")
+                    :key k
+                    :explicit true)))
+    (= (Str::len root) 0) (issue! (mut batch) root)
+    :else
+    ; Reuse one metadata buffer across all the explicit roots. A
+    ; regular search can defer a missing file diagnostic until open,
+    ; so a successful -q search need not visit the remaining inputs.
+    (let [timed (> (.sort opts) 1)
+          a (entry/stat! (mut scratch) root (if timed entry/Times entry/Names) true)]
+      (cond
+        (= (.kind a) entry/Folder) (directory! (mut batch) root opts o)
+        (and (= (.kind a) 0) (or (= (.mode o) FILES) timed)) (issue! (mut batch) root)
+        :else
+        (let [item
+                (Item
+                  :path (Str::copy root)
+                  :key (key batch a)
+                  :explicit true)]
+          (Vec::push! (mut (.items batch)) item))))))
+
+(defn collect [(o (ref Options)) (f (ref Filters)) (opts Search)] (-> Targets)
+  (let [n (Vec::len (.paths o))
+        implicit (= n 0)
+        (mut batch) (Batch :sort (.sort o) :messages (.messages o))
+        (mut scratch) (os/buffer 4096)]
+    (if implicit
+        (let [stdin (and (!= (.mode o) FILES) (not (.pattern-stdin o)) (io/stdin-data?))]
+          (add-path! (mut batch) (mut scratch) (if stdin (Str::from "-") (Str::from ".")) opts o))
+        (for i (range 0 n)
+          ; Descending path sort still visits roots in command-line order.
+          (set! (.root batch) (if (.reverse o) (- 0 i) i))
+          (add-path! (mut batch) (mut scratch) (Vec::at (.paths o) i) opts o)
+          (when (and (= (.mode o) FILES)
+                     (.quiet o)
+                     (filters/empty? f)
+                     (> (Vec::len (.items batch)) 0))
+            (break))))
+    (let [count (Vec::len (.items batch))
+          order (if (= (.sort o) 0) (Vec::new [i64]) (order/indices batch count (.reverse o)))
+          (mut targets) (Targets :failed (.failed batch) :directory (.directory batch))
+          (mut files) (.items batch)
+          filter (not (filters/empty? f))
+          cwd (if filter (match (os/current-dir) (Some [s] s) (None [] (Str::new))) (Str::new))]
+      (Vec::reserve! (mut (.items targets)) count)
+      (for i (range 0 count)
+        (let [j (if (= (.sort o) 0) i (Vec::at order i))
+              item (replace! (mut (Vec::at-mut (mut files) j)) (Item :path (Str::new)))
+              explicit (.explicit item)
+              path (.path item)]
+          (when (or explicit
+                    (not filter)
+                    (filters/accepts? f path (relative-start path cwd) (.hidden o)))
+            (if (and implicit (not explicit) (>= (Str::len path) 2) (entry/same? path 0 2 "./"))
+                (run/add! (mut targets) (args/part path 2 (Str::len path)) false)
+                (run/add! (mut targets) path explicit)))))
+      targets)))

@@ -1,0 +1,330 @@
+;;; AWK operates on bytes in the C locale and on characters in a UTF-8 locale.
+;;; Positions in the parser, record splitter and regexp engine are always bytes.
+(module race.awktext)
+(import "safe.str" :use [Str])
+(import "coil.math" :as math)
+(import "coil.unicode" :as unicode)
+(import "coil.string" :use [Rune])
+(import "race.decimal" :as dec)
+(import "race.io" :as io)
+
+(defn part [(s (ref Str)) (i i64) (j i64)] (-> Str)
+  (let [(mut x) (Str::with-capacity (- j i))]
+    (io/append! (mut x) s i j)
+    x))
+
+(defn byte-at :inline (Always) [(s (ref Str)) (i i64)] (-> i64)
+  (if (or (< i 0) (>= i (Str::len s))) -1 (cast i64 (Str::byte s i))))
+
+(defn digit? :inline (Always) [(ch i64)] (-> bool)
+  (and (>= ch 48) (<= ch 57)))
+
+(defn alpha? [(ch i64)] (-> bool)
+  (or (and (>= ch 65) (<= ch 90)) (and (>= ch 97) (<= ch 122)) (= ch 95)))
+
+(defn ident? [(ch i64)] (-> bool)
+  (or (alpha? ch) (digit? ch)))
+
+(defn hex-value [(ch i64)] (-> i64)
+  (cond
+    (digit? ch) (- ch 48)
+    (and (>= ch 65) (<= ch 70)) (- ch 55)
+    (and (>= ch 97) (<= ch 102)) (- ch 87)
+    :else -1))
+
+(defn white? :inline (Always) [(c u8)] (-> bool)
+  (or (= c 32) (= c 9) (= c 10)))
+
+(defn space? [(c u8)] (-> bool)
+  (or (= c 32) (and (>= c 9) (<= c 13))))
+
+(defn cmp [(a (ref Str)) (b (ref Str))] (-> i64)
+  (block :result
+    (for i (range 0 (math/min (Str::len a) (Str::len b)))
+      (let [d (- (cast i64 (Str::byte a i)) (cast i64 (Str::byte b i)))]
+        (unless (= d 0) (return-from :result d))))
+    (- (Str::len a) (Str::len b))))
+
+(defn as-int :inline (Always) [(x f64)] (-> i64)
+  (cond
+    (!= x x) 0
+    (>= x 9223372036854775808.0) 9223372036854775807
+    (<= x -9223372036854775808.0) -9223372036854775808
+    :else (cast i64 x)))
+
+;;; A single scan handles both numeric coercion (a leading number suffices)
+;;; and AWK's numeric-string test (only trailing whitespace may remain).
+(defstruct Decimal [(number f64) (end i64)])
+
+(defn nonzero? [(s (ref Str)) (first i64) (end i64)] (-> bool)
+  (block :found
+    (for i (range first end)
+      (let [b (Str::byte s i)]
+        (when (or (= b 101) (= b 69)) (break))
+        (when (and (>= b 49) (<= b 57)) (return-from :found true))))
+    false))
+
+;;; Program literals are consumed even if they overflow. A decimal input
+;;; token outside the finite range, or a nonzero token rounded all the way
+;;; to zero, is text rather than an AWK numeric string.
+(defn convert [(s (ref Str)) (start i64) (first i64) (end i64) (literal bool)] (-> Decimal)
+  (let [x (dec/number s first end)]
+    (if (and (not literal) (or (!= (- x x) 0.0) (and (= x 0.0) (nonzero? s first end))))
+        (Decimal :number 0.0 :end start)
+        (Decimal :number x :end end))))
+
+(defn special-number [(s (ref Str)) (start i64) (i i64) (end i64) (minus bool)] (-> Decimal)
+  (block :done
+    (let [a (| 32 (byte-at s i))
+          b (| 32 (byte-at s (+ i 1)))
+          c (| 32 (byte-at s (+ i 2)))
+          inf (and (= a 105) (= b 110) (= c 102))
+          nan (and (= a 110) (= b 97) (= c 110))
+          (mut at) (+ i 3)
+          sign (if minus -1.0 1.0)]
+      (when (and inf
+                 (<= (+ i 8) end)
+                 (= (| 32 (byte-at s at)) 105)
+                 (= (| 32 (byte-at s (+ at 1))) 110)
+                 (= (| 32 (byte-at s (+ at 2))) 105)
+                 (= (| 32 (byte-at s (+ at 3))) 116)
+                 (= (| 32 (byte-at s (+ at 4))) 121))
+        (set! at (+ i 8)))
+      (when (and (or inf nan) (or (= at end) (space? (Str::byte s at))))
+        (return-from
+          :done
+            (Decimal
+              :number (if inf (/ sign 0.0) (math/copysign (/ 0.0 0.0) sign))
+              :end at))))
+    (Decimal :number 0.0 :end start)))
+
+(defn scan [(s (ref Str)) (start i64) (end i64) (literal bool)] (-> Decimal)
+  (block
+    :found
+      (let [(mut i) start
+            (mut n) 0
+            (mut scale) 1]
+        (while (and (< i end) (space? (Str::byte s i))) (set! i (+ i 1)))
+        (let [first i
+              minus (= (byte-at s i) 45)]
+          (when (and (< i end) (or minus (= (Str::byte s i) 43))) (set! i (+ i 1)))
+          (let [digits i]
+            (while (< i end)
+              (let [c (cast i64 (Str::byte s i))]
+                (unless (digit? c) (break))
+                (when (< (- i digits) 16) (set! n (+ (* 10 n) (- c 48))))
+                (set! i (+ i 1))))
+            (let [whole (- i digits)
+                  (mut count) whole]
+              (when (and (< i end) (= (Str::byte s i) 46))
+                (set! i (+ i 1))
+                (while (< i end)
+                  (let [c (cast i64 (Str::byte s i))]
+                    (unless (digit? c) (break))
+                    (when (< count 16)
+                      (set! n (+ (* 10 n) (- c 48)))
+                      (set! scale (* 10 scale)))
+                    (set! count (+ count 1))
+                    (set! i (+ i 1)))))
+              (when (= count 0)
+                (when (and (> digits first) (= digits i) (<= (+ i 3) end))
+                  (return-from :found (special-number s start i end minus)))
+                (return-from
+                  :found (Decimal :number 0.0 :end start)))
+              (when (and (< i end) (= (| 32 (cast i64 (Str::byte s i))) 101))
+                (let [(mut j) (+ i 1)]
+                  (when (and (< j end) (or (= (Str::byte s j) 45) (= (Str::byte s j) 43)))
+                    (set! j (+ j 1)))
+                  (when (and (< j end) (digit? (cast i64 (Str::byte s j))))
+                    (set! i (+ j 1))
+                    (while (and (< i end) (digit? (cast i64 (Str::byte s i)))) (set! i (+ i 1)))
+                    (return-from :found (convert s start first i literal)))))
+              (if (or (> count 16) (> n 9007199254740992))
+                  (convert s start first i literal)
+                  (let [value (if (= scale 1) (cast f64 n) (/ (cast f64 n) (cast f64 scale)))]
+                    (Decimal :number (if minus (- value) value) :end i)))))))))
+
+(defn scan-number [(s (ref Str)) (start i64) (end i64)] (-> Decimal)
+  (scan s start end false))
+
+(defn numeric? [(s (ref Str)) (start i64) (end i64) (at i64)] (-> bool)
+  (block :test
+    (when (= start at) (return-from :test false))
+    (for i (range at end)
+      (unless (space? (Str::byte s i)) (return-from :test false)))
+    true))
+
+;;; Invalid UTF-8 bytes occupy one character and survive substring and case
+;;; operations. Never let a malformed sequence consume the next character.
+(defn rune-size [(s (ref Str)) (at i64) (end i64)] (-> i64)
+  (block
+    :width
+      (let [c (Str::byte s at)]
+        (when (or (< c 194) (> c 244)) (return-from :width 1))
+        (let [n (if (< c 224) 2 (if (< c 240) 3 4))]
+          (when (> (+ at n) end) (return-from :width 1))
+          (for j (range 1 n)
+            (let [d (Str::byte s (+ at j))]
+              (unless (and (>= d 128) (< d 192)) (return-from :width 1))))
+          (let [second (Str::byte s (+ at 1))]
+            (if (or (and (= c 224) (< second 160))
+                    (and (= c 237) (>= second 160))
+                    (and (= c 240) (< second 144))
+                    (and (= c 244) (>= second 144)))
+                1
+                n))))))
+
+(defn step [(s (ref Str)) (at i64) (end i64) (utf bool)] (-> i64)
+  (if (and utf (< at end) (>= (Str::byte s at) 128))
+      (+ at (rune-size s at end))
+      (+ at 1)))
+
+(defn valid-utf8? [(s (ref Str))] (-> bool)
+  (block :done
+    (let [(mut at) 0
+          n (Str::len s)]
+      (while (< at n)
+        (let [next (step s at n true)]
+          (when (and (= next (+ at 1)) (>= (Str::byte s at) 128))
+            (return-from :done false))
+          (set! at next))))
+    true))
+
+;;; index() compares bytes at each character boundary. A raw continuation
+;;; byte can therefore match an invalid byte but never part of a valid rune.
+(defn index-of [(s (ref Str)) (needle (ref Str)) (utf bool)] (-> i64)
+  (block :found
+    (when (= (Str::len needle) 0) (return-from :found 1))
+    (let [(mut at) 0
+          (mut count) 0
+          n (Str::len s)]
+      (while (< at n)
+        (let [hit (io/find-substr s at n needle)]
+          (when (= hit n) (break))
+          (unless utf (return-from :found (+ hit 1)))
+          (while (< at hit)
+            (set! at (step s at n true))
+            (set! count (+ count 1)))
+          (when (= at hit) (return-from :found (+ count 1))))))
+    0))
+
+(defn char-count [(s (ref Str)) (start i64) (end i64) (utf bool)] (-> i64)
+  (if (not utf)
+      (- end start)
+      (let [(mut i) start
+            (mut n) 0]
+        (while (< i end)
+          (set! n (+ n 1))
+          (set! i (step s i end true)))
+        n)))
+
+(defn char-index [(s (ref Str)) (start i64) (n i64) (utf bool)] (-> i64)
+  (if (not utf)
+      (+ start (math/min (math/max 0 n) (- (Str::len s) start)))
+      (let [(mut i) start
+            (mut j) 0]
+        (while (and (< i (Str::len s)) (< j n))
+          (set! i (step s i (Str::len s) true))
+          (set! j (+ j 1)))
+        i)))
+
+(defn cont! [(s (mut Str)) (c i64)] (-> void)
+  (Str::push! (mut s) (cast u8 (+ 128 (& c 63)))))
+
+(defn encode! [(s (mut Str)) (c i64)] (-> void)
+  (cond
+    (or (< c 0) (> c 1114111) (and (>= c 55296) (<= c 57343))) (Str::push-text! (mut s) "\xfffd;")
+    (< c 128) (Str::push! (mut s) (cast u8 c))
+    (< c 2048) (do (Str::push! (mut s) (cast u8 (+ 192 (/ c 64)))) (cont! (mut s) c))
+    :else
+    (do
+      (if (< c 65536)
+          (Str::push! (mut s) (cast u8 (+ 224 (/ c 4096))))
+          (do
+            (Str::push! (mut s) (cast u8 (+ 240 (/ c 262144))))
+            (cont! (mut s) (/ c 4096))))
+      (cont! (mut s) (/ c 64))
+      (cont! (mut s) c))))
+
+(defn change-case [(s (ref Str)) (upper bool) (utf bool)] (-> Str)
+  (let [(mut out) (Str::with-capacity (Str::len s))
+        (mut i) 0]
+    (while (< i (Str::len s))
+      (let [byte (Str::byte s i)
+            n (if (and utf (>= byte 128)) (rune-size s i (Str::len s)) 1)]
+        (if (= n 1)
+            (Str::push! (mut out)
+                        (cond
+                          (and upper (>= byte 97) (<= byte 122)) (- byte 32)
+                          (and (not upper) (>= byte 65) (<= byte 90)) (+ byte 32)
+                          :else byte))
+            (let [(mut cp) (& (cast i64 byte) (case n 2 31 3 15 7))]
+              (for j (range 1 n)
+                (set! cp (+ (* cp 64) (& (cast i64 (Str::byte s (+ i j))) 63))))
+              (let [r (Rune :value (cast u32 cp))
+                    t (if upper (unicode/to-upper r) (unicode/to-lower r))]
+                (encode! (mut out) (cast i64 (.value t))))))
+        (set! i (+ i n))))
+    out))
+
+(defn escaped! [(out (mut Str)) (value i64) (unicode bool) (regex bool)] (-> void)
+  ;; Octal, hexadecimal and Unicode escapes always denote a literal
+  ;; character, including when that character is an ERE metacharacter.
+  (when (and regex
+             (case value
+               36 true
+               40 true
+               41 true
+               42 true
+               43 true
+               45 true
+               46 true
+               63 true
+               91 true
+               92 true
+               93 true
+               94 true
+               123 true
+               124 true
+               125 true
+               false))
+    (Str::push! (mut out) 92))
+  (if unicode (encode! (mut out) value) (Str::push! (mut out) (cast u8 value))))
+
+;;; Decode command-line, source and AWK ERE escapes. A string used as a
+;;; dynamic ERE gets one pass as a string and a second as a pattern. Unknown
+;;; escapes lose their backslash in both passes.
+(defn unescape [(s (ref Str)) (start i64) (end i64) (regex bool)] (-> Str)
+  (let [(mut out) (Str::with-capacity (- end start))
+        (mut i) start]
+    (while (< i end)
+      (let [c (Str::byte s i)]
+        (set! i (+ i 1))
+        (if (or (!= c 92) (= i end))
+            (Str::push! (mut out) c)
+            (let [q (Str::byte s i)]
+              (set! i (+ i 1))
+              (cond
+                (= q 10) 0
+                (and (= q 13) (< i end) (= (Str::byte s i) 10)) (set! i (+ 1 i))
+                (and (>= q 48) (<= q 55))
+                (let [(mut oct) (- (cast i64 q) 48)]
+                  (for j (range 0 2)
+                    (when (or (>= i end) (< (Str::byte s i) 48) (> (Str::byte s i) 55)) (break))
+                    (set! oct (+ (* 8 oct) (- (cast i64 (Str::byte s i)) 48)))
+                    (set! i (+ i 1)))
+                  (escaped! (mut out) (& oct 255) false regex))
+                (and (or (= q 120) (= q 117)) (< i end) (>= (hex-value (byte-at s i)) 0))
+                (let [(mut value) 0
+                      unicode (= q 117)]
+                  (for j (range 0 (if unicode 8 2))
+                    (when (>= i end) (break))
+                    (let [digit (hex-value (byte-at s i))]
+                      (when (< digit 0) (break))
+                      (set! value (+ (* value 16) digit))
+                      (set! i (+ i 1))))
+                  (escaped! (mut out) value unicode regex))
+                :else
+                (let [esc (case q 97 7 98 8 102 12 110 10 114 13 116 9 118 11 (cast i64 q))]
+                  (escaped! (mut out) esc false regex)))))))
+    out))

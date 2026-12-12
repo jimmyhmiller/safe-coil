@@ -1,0 +1,131 @@
+;;; File jobs share immutable options and paths. Each worker claims a small
+;;; batch at a time. Results are reduced only after every thread has joined.
+(module race.greprun)
+
+(export Targets add! files! run!)
+
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.sync" :use [Arc Mutex with-lock])
+(import "safe.thread" :use [Task spawn])
+(import "race.grepargs" :use [Options JSON])
+(import "race.grepmatch" :as search :use [Query])
+(import "race.grepengine" :as engine :use [Outcome Worker Publisher])
+(import "race.grepoutput" :as out)
+(import "race.darwin" :as os)
+(import "race.io" :as io)
+
+(defstruct Target [(path Str) (explicit bool)])
+
+(defstruct Targets
+  [(items (Vec Target) :default (Vec::new [Target]))
+   (failed bool :default false)
+   (stdin bool :default false)
+   (directory bool :default false)])
+
+(defn add! [(targets (mut Targets)) (file Str) (explicit bool)] (-> void)
+  (when (and explicit (io/eq? file "-")) (set! (.stdin targets) true))
+  (Vec::push! (mut (.items targets)) (Target :path file :explicit explicit)))
+
+(defn files! [(o (ref Options)) (targets (ref Targets))] (-> i64)
+  (block
+    :status
+      (let [(mut buf) (Str::with-capacity 65536)]
+        (unless (.quiet o)
+          (for i (range 0 (Vec::len (.items targets)))
+            (let [t (Vec::at (.items targets) i)]
+              (if (= (.path-sep o) #\/)
+                  (out/path-line! (mut buf) o (.path t))
+                  (out/path-line! (mut buf) o (out/display o (.path t)))))
+            (when (or (.line-buffered o) (> (Str::len buf) 65536))
+              (unless (io/write! 1 buf) (return-from :status 2))
+              (io/clear! (mut buf))))
+          (unless (io/write! 1 buf) (return-from :status 2)))
+        (cond
+          (and (.quiet o) (> (Vec::len (.items targets)) 0)) 0
+          (.failed targets) 2
+          (= (Vec::len (.items targets)) 0) 1
+          :else 0))))
+
+(defstruct Cursor [(next i64 :default 0) (stop bool :default false)])
+
+(defstruct Shared
+  [(options Options)
+   (targets Targets)
+   (publisher Publisher)
+   (batch i64)
+   (cursor (Mutex Cursor) :default (Mutex::new (Cursor)))])
+
+(defn next-job [(s (ref Shared))] (-> i64)
+  (with-lock (.cursor s)
+             work
+             (let [start (.next work)]
+               (set! (.next work) (+ start (.batch s)))
+               (if (.stop work) -1 start))))
+
+(defn drain! [(s (ref Shared)) (query Query)] (-> Outcome)
+  (let [(mut w) (Worker :query query)
+        n (Vec::len (.. s targets items))
+        (mut total) (Outcome)]
+    (loop (let [first (next-job s)]
+            (when (or (< first 0) (>= first n)) (break))
+            (for i (range first (+ first (.batch s)))
+              (when (>= i n) (break))
+              (let [t (Vec::at (.. s targets items) i)
+                    result
+                      (engine/process! (mut w) (.publisher s) (.options s) (.path t) (.explicit t) i)]
+                (engine/combine! (mut total) result)
+                (when (and (.. s options quiet) (.selected result) (not (.. s options stats)))
+                  (with-lock (.cursor s) work (set! (.stop work) true))
+                  (break))))))
+    (unless (engine/drain-output! (mut w) (.publisher s) (.options s))
+      (set! (.failed total) true))
+    total))
+
+(defn worker [(shared (Arc Shared))] (-> Outcome)
+  (let [s (Arc::get shared)]
+    (match (search/compile-query (.options s))
+      (Some [query] (drain! s query))
+      (None [] (Outcome :failed true)))))
+
+(defn shared-worker [(shared (Arc Shared)) (copy Query)] (-> Outcome)
+  (drain! (Arc::get shared) copy))
+
+(defn threads [(o (ref Options)) (targets (ref Targets))] (-> i64)
+  (let [n (Vec::len (.items targets))]
+    (if (or (< n 2) (.stdin targets) (.line-buffered o) (.quiet o))
+        1
+        (let [requested (if (= (.jobs o) 0) (os/cpus) (.jobs o))
+              limited (if (> requested 128) 128 requested)]
+          (if (> limited n) n limited)))))
+
+(defn run! [(opts Options) (targets Targets) (query Query) (start i64)] (-> i64)
+  (let [jobs (threads opts targets)
+        ordered (and (> jobs 1) (or (!= (.sort opts) 0) (not (.directory targets))))
+        batch (if (and (not ordered) (> (Vec::len (.items targets)) (* jobs 32))) 4 1)
+        shared
+          (Arc::new (Shared
+                      :options opts
+                      :targets targets
+                      :publisher (Publisher :ordered ordered)
+                      :batch batch))
+        (mut tasks) (Vec::new [(Task Outcome)])]
+    (for i (range 1 jobs)
+      (let [job
+              (match (search/share query)
+                (None [] (spawn (worker (Arc::clone shared))))
+                (Some [copy] (spawn (shared-worker (Arc::clone shared) copy))))]
+        (Vec::push! (mut tasks) job)))
+    (let [s (Arc::get shared)
+          (mut combined) (drain! s query)]
+      (loop (match (Vec::pop! (mut tasks))
+              (None [] (break))
+              (Some [task] (engine/combine! (mut combined) (Task::join task)))))
+      (when (or (.. s options stats) (= (.. s options mode) JSON))
+        (unless (out/summary! (.stats combined) (- (os/now-ns) start) (= (.. s options mode) JSON))
+          (set! (.failed combined) true)))
+      (cond
+        (and (.. s options quiet) (.selected combined)) 0
+        (or (.. s targets failed) (.failed combined)) 2
+        (.selected combined) 0
+        :else 1))))

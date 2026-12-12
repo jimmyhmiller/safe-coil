@@ -1,0 +1,254 @@
+;;; Parallel disk accounting. Siblings can share the parent's directory
+;;; handle. Each reader has its own buffer for packed metadata.
+(module race.duscan)
+
+(export scan)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "safe.thread" :use [spawn Task])
+(import "safe.sync" :use [Arc])
+(import "safe.core" :use [borrow replace!])
+(import "race.entry" :as ent :use [Attr File Folder Link])
+(import "race.io" :as io)
+(import "race.darwin" :as dar)
+(import "race.glob" :as glob)
+(import "race.jobs" :use [Jobs Local])
+(import "race.duargs" :as args :use [Options])
+(import "race.dutree" :as tree :use [Tree Part Key Scan Flags])
+
+(defstruct Job
+  [(path Str)
+   (info Attr)
+   (parent i64)
+   (depth i64)
+   (anchor ent/Anchor :default (ent/Anchor))
+   (parents (Vec Key) :default (Vec::new [Key]))])
+
+(defstruct Scratch
+  [(children (Local Job) :default (Local :stack (Vec::new [Job])))
+   (limit i64 :default (dar/parent-limit))
+   (seen (Map Key bool) :default (Map::new [Key bool]))
+   (data Str :default (dar/buffer 65536))
+   (stat Str :default (dar/buffer 4096))
+   (path Str :default (Str::with-capacity 256))])
+
+(defn cache? [(path (ref Str))] (-> bool)
+  (let [tag (ent/joined path (Str::from "CACHEDIR.TAG"))]
+    (and (= (ent/kind tag false) File)
+         (match (io/open-input tag)
+           (None [] false)
+           (Some [input]
+                 (let [(mut f) input
+                       (mut prefix) (Str::new)]
+                   (and (= (io/read-block! (mut f) (mut prefix) 43) 43)
+                        (io/eq? prefix "Signature: 8a477f597d28d172789f06886806bc55"))))))))
+
+(defn kernel? [(path (ref Str))] (-> bool)
+  (or (io/eq? path "/proc") (io/eq? path "/sys") (io/eq? path "/dev")))
+
+(defn excluded? [(o (ref Options)) (path (ref Str)) (base i64) (folder bool)] (-> bool)
+  (block :answer
+    (for i (range 0 (Vec::len (.exclude o)))
+      (let [pat (Vec::at (.exclude o) i)
+            n (Str::len pat)
+            dir (and (> n 0) (= (Str::byte pat (- n 1)) 47))
+            hi (if dir (- n 1) n)]
+        (when (and (> hi 0) (or (not dir) folder))
+          (let [from
+                  (cond
+                    (= (io/find-byte pat 0 hi 47) hi) base
+                    (and (>= base 2) (ent/same? path 0 2 "./")) 2
+                    :else 0)]
+            (when (if dir
+                      (glob/test? (ent/copy-range pat 0 hi) path from (Str::len path) false)
+                      (glob/test? pat path from (Str::len path) false))
+              (return-from :answer true))))))
+    false))
+
+(defn issue! [(p (mut Part)) (o (ref Options)) (path (ref Str))] (-> void)
+  (set! (.errors p) (+ (.errors p) 1))
+  (unless (.tty o) (io/write! 2 (str-of "cdu: cannot access '{}'\n" path)))
+  0)
+
+;;; With -L a filesystem can be a graph. Without -l, keep only one
+;;; directory per identity. When counting aliases, guard this path only.
+(defn repeated? [(work (mut Scratch)) (dir (ref Job)) (key Key) (aliases bool)] (-> bool)
+  (block :answer
+    (when aliases
+      (for i (range 0 (Vec::len (.parents dir)))
+        (when (= key (Vec::at (.parents dir) i)) (return-from :answer true)))
+      (return-from :answer false))
+    (when (Map::has? (.seen work) key) (return-from :answer true))
+    (Map::insert! (mut (.seen work)) key true)
+    false))
+
+(defn enqueue! [(work (mut Scratch))
+                (dir (ref Job))
+                (parent i64)
+                (o (ref Options))
+                (info (ref Attr))
+                (handle (ref (Arc dar/Directory)))
+                (base i64)] (-> void)
+  (block :done
+    (let [key (Key :dev (.dev info) :ino (.ino info))]
+      (when (or (and (.caches o) (cache? (.path work)))
+                (and (.kernfs o) (kernel? (.path work)))
+                (and (or (.follow o) (and (> (Vec::len (.roots o)) 1) (not (.links o))))
+                     (repeated? (mut work) dir key (.links o))))
+        (return-from :done 0))
+      (let [(mut next)
+              (Job
+                :path (clone (.path work))
+                :info info
+                :anchor (ent/anchor handle base (.limit work))
+                :parent parent
+                :depth (+ (.depth dir) 1))]
+        (when (and (.follow o) (.links o))
+          (for i (range 0 (Vec::len (.parents dir)))
+            (Vec::push! (mut (.parents next)) (Vec::at (.parents dir) i)))
+          (Vec::push! (mut (.parents next)) key))
+        (Vec::push! (mut (.stack (.children work))) next)))
+    0))
+
+(defn folder! [(dir (ref Job))
+               (o (ref Options))
+               (part (mut Part))
+               (work (mut Scratch))
+               (f Flags)
+               (layout i64)] (-> void)
+  (block :done
+    (let [id (tree/directory! (mut part) (.parent dir) (.depth dir) (.path dir) (.info dir) f)
+          depth (+ 1 (.depth dir))
+          handle
+            (match (ent/open-at (.anchor dir) (.path dir) (or (.follow o) (= (.depth dir) 0)))
+              (None [] (issue! (mut part) o (.path dir)) (return-from :done 0))
+              (Some [d] (Arc::new d)))
+          end (ent/read! (Arc::get handle) (mut (.data work)) layout)
+          (mut at) 0]
+      (when (< end 0) (issue! (mut part) o (.path dir)) (return-from :done 0))
+      (io/clear! (mut (.path work)))
+      (io/append! (mut (.path work)) (.path dir) 0 (Str::len (.path dir)))
+      (ent/slash! (mut (.path work)))
+      (let [base (Str::len (.path work))
+            exclusions (> (Vec::len (.exclude o)) 0)]
+        (while (< at end)
+          (let [pos at
+                rec (ent/record (.data work) at layout end)
+                k (.kind rec)
+                (mut a) (ent/attributes (.data work) pos layout k)]
+            (set! at (.next rec))
+            (when (= k 0) (issue! (mut part) o (.path dir)) (continue))
+            (when (and (.one-fs o) (!= (.dev a) (.dev (.info dir)))) (continue))
+            (when (or exclusions (= k Folder) (and (= k Link) (.follow o)))
+              (io/truncate! (mut (.path work)) base)
+              (io/append! (mut (.path work)) (.data work) (.lo rec) (.hi rec))
+              (when (and exclusions (excluded? o (.path work) base (= k Folder))) (continue))
+              (when (and (= k Link) (.follow o))
+                (set! a (ent/stat! (mut (.stat work)) (.path work) layout true))
+                (when (= (.kind a) 0)
+                  (set! (.links part) (+ (.links part) 1))
+                  (issue! (mut part) o (.path work))
+                  (continue))
+                (when (and (.one-fs o) (!= (.dev a) (.dev (.info dir)))) (continue))))
+            (if (= (.kind a) Folder)
+                (enqueue! (mut work) dir id o a handle base)
+                (tree/leaf! (mut part) id depth (.data work) (.lo rec) (.hi rec) a f))))))
+    0))
+
+(defn consume! [(o (ref Options))
+                (queue (ref (Jobs Job)))
+                (index i64)
+                (scratch (mut Scratch))] (-> Part)
+  (let [f (tree/flags o)
+        ; JSON, interactive and ranked reports retain both byte counts.
+        layout
+          (cond
+            (.meta f) ent/Times
+            (.keep f) ent/Usage
+            (.apparent f) ent/Apparent
+            :else ent/Disk)
+        (mut part) (Part :worker index)
+        (mut bytes) 0]
+    (loop (match (Jobs::next! queue (mut (.children scratch)))
+            (None [] (break))
+            (Some [dir]
+                  (when (and (.tty o) (not (args/begin! o index (.path dir))))
+                    (Jobs::cancel! queue)
+                    (break))
+                  (folder! dir o (mut part) (mut scratch) f layout)
+                  ; Each directory contains only its own charge and that of its
+                  ; immediate leaves until the post-join rollup and hardlink pass.
+                  (when (.tty o)
+                    (let [dirs (Vec::len (.dirs part))
+                          i (tree/slot (Vec::at (.dirs part) (- dirs 1)))
+                          n (Vec::at (.nodes part) i)]
+                      (set! bytes (+ bytes (tree/bytes n (.apparent o))))
+                      (args/progress! o index (.files part) dirs bytes (.errors part)))))))
+    (tree/finish-part! (mut part))
+    part))
+
+(defn worker [(args (Arc Options)) (queue (Jobs Job)) (index i64)] (-> Part)
+  (let [(mut scratch) (Scratch)]
+    (consume! (Arc::get args) queue index (mut scratch))))
+
+(defn collect! [(t (mut Tree))
+                (config (ref (Arc Options)))
+                (root (ref Str))
+                (a (ref Attr))
+                (state (mut Scan))]
+  (-> void)
+  (let [o (Arc::get config)
+        key (Key :dev (.dev a) :ino (.ino a))
+        ; Resolve directory aliases in a single traversal order under -L.
+        distinct (or (.follow o) (and (> (Vec::len (.roots o)) 1) (not (.links o))))
+        count (if distinct 1 (args/workers o))
+        (mut first)
+          (Job
+            :path (clone root)
+            :info a
+            :depth 0
+            :parent -1)
+        (mut tasks) (Vec::new [(Task Part)])]
+    (when (and (.follow o) (.links o)) (Vec::push! (mut (.parents first)) key))
+    (let [queue (Jobs::start first count)]
+      (for i (range 1 count)
+        (Vec::push! (mut tasks) (spawn (worker (Arc::clone config) (Jobs::clone queue) (- count i)))))
+      (if distinct
+          (let [(mut scratch) (Scratch :seen (replace! (mut (.roots state)) (Map::new [Key bool])))]
+            (Map::insert! (mut (.seen scratch)) key true)
+            (Vec::push! (mut (.parts t)) (consume! o queue 0 (mut scratch)))
+            (set! (.roots state) (.seen scratch)))
+          (Vec::push! (mut (.parts t)) (worker (Arc::clone config) (Jobs::clone queue) 0)))
+      (loop (match (Vec::pop! (mut tasks))
+              (None [] (break))
+              (Some [task] (Vec::push! (mut (.parts t)) (Task::join task)))))))
+  0)
+
+(defn scan [(config (ref (Arc Options))) (root (ref Str)) (state (mut Scan))] (-> Tree)
+  (let [o (Arc::get config)
+        f (tree/flags o)
+        (mut data) (dar/buffer 4096)
+        start (dar/now-ns)
+        a (ent/stat! (mut data) root (if (.meta f) ent/Times ent/Usage) (.follow o))
+        key (Key :dev (.dev a) :ino (.ino a))
+        (mut t) (Tree)]
+    (cond
+      (= (.kind a) 0)
+      (do
+        (set! (.error t) (dar/last-error))
+        (unless (or (.json o) (.tty o)) (io/write! 2 (str-of "cdu: {}: {}\n" root (.error t))))
+        (set! (.errors t) 1))
+      (and (not (.links o)) (Map::has? (.roots state) key)) 0
+      (= (.kind a) Folder)
+      (unless (and (.kernfs o) (kernel? root))
+        (collect! (mut t) config root a (mut state)))
+      :else
+      (let [(mut p) (Part :worker 0)]
+        (unless (.links o) (Map::insert! (mut (.roots state)) key true))
+        (tree/leaf! (mut p) -1 0 root 0 (Str::len root) a f)
+        (Vec::push! (mut (.parts t)) p)))
+    (tree/finish! (mut t) (mut state))
+    (set! (.ms t) (/ (- (dar/now-ns) start) 1000000))
+    t))

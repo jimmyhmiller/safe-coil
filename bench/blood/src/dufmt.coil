@@ -1,0 +1,110 @@
+;;; Exact decimal rendering for byte counts and shares. Multiplying in
+;;; i128 keeps the rounding correct for totals near the i64 limit.
+(module race.dufmt)
+
+(export human blocks ratio decimal pct! put! padded! row! indent! header! number!)
+
+(import "safe.str" :use [Str str-of])
+(import "race.io" :as io)
+(import "race.duargs" :use [Options])
+(import "race.dutree" :as tree :use [Tree])
+
+(defn put! :inline (Always) [(out (mut Str)) (s (ref Str))] (-> void)
+  (io/append! (mut out) s 0 (Str::len s)))
+
+(defn number! [(out (mut Str)) (n i64)] (-> void)
+  (put! (mut out) (str-of "{}" n)))
+
+(defn indent! [(out (mut Str)) (amount i64)] (-> void)
+  (for i (range 0 amount) (Str::push! (mut out) 32))
+  0)
+
+(defn padded! [(out (mut Str)) (s (ref Str)) (width i64)] (-> void)
+  (indent! (mut out) (- width (Str::len s)))
+  (put! (mut out) s))
+
+(defn ratio [(n i64) (total i64) (scale i64)] (-> i64)
+  (if (<= total 0)
+      0
+      (cast i64
+            (/ (+ (* (cast i128 n) (cast i128 scale)) (cast i128 (/ total 2)))
+               (cast i128 total)))))
+
+(defn decimal [(value i64)] (-> Str)
+  (str-of "{}.{}" (/ value 10) (% value 10)))
+
+(defn pct! [(out (mut Str)) (n i64) (total i64)] (-> void)
+  (let [v (ratio n total 10000)]
+    (put! (mut out) (str-of "{}.{}{}" (/ v 100) (% (/ v 10) 10) (% v 10)))))
+
+(defn unit [(power i64)] (-> Str)
+  (Str::from (cond
+               (= power 1) "K"
+               (= power 2) "M"
+               (= power 3) "G"
+               (= power 4) "T"
+               (= power 5) "P"
+               :else "E")))
+
+(defn human [(n i64) (si bool) (short bool)] (-> Str)
+  (let [base (if (and si (not short)) 1000 1024)
+        (mut div) 1
+        (mut power) 0]
+    (while (>= (/ n div) base)
+      (set! div (* div base))
+      (set! power (+ 1 power)))
+    (cond
+      (= power 0) (if short (str-of "{}" n) (str-of "{} B" n))
+      short
+      (let [tenths (ratio n div 10)]
+        (if (< tenths 100)
+            (str-of "{}{}" (decimal tenths) (unit power))
+            (str-of "{}{}" (/ tenths 10) (unit power))))
+      :else
+      (str-of "{} {}{}"
+              (decimal (ratio n div 10))
+              (unit power)
+              (if si "B" "iB")))))
+
+(defn blocks [(o (ref Options)) (n i64)] (-> Str)
+  (let [unit (if (= (.block-size o) 0) 1024 (.block-size o))]
+    (if (and (.human o) (!= unit 1))
+        (human n false true)
+        (str-of "{}" (+ (/ n unit) (if (= (% n unit) 0) 0 1))))))
+
+(defn header! [(out (mut Str)) (root (ref Str)) (t (ref Tree)) (o (ref Options))] (-> void)
+  (let [logical (.apparent o)
+        unit (.si o)]
+    (put! (mut out)
+          (str-of "cdu: {}  total={} ({}={})  files={}"
+                  root
+                  (human (tree/totals t logical) unit false)
+                  (if logical "apparent; disk" "disk; apparent")
+                  (human (tree/totals t (not logical)) unit false)
+                  (.files t)))
+    (when (> (.links t) 0) (put! (mut out) (str-of " symlinks={}" (.links t))))
+    (put! (mut out) (str-of " dirs={} errors={} scan={}ms\n" (.dirs t) (.errors t) (.ms t)))))
+
+(defn cell! [(out (mut Str)) (eighths i64)] (-> void)
+  (Str::push-text! (mut out)
+                   (cond
+                     (<= eighths 0) " "
+                     (= eighths 1) "▏"
+                     (= eighths 2) "▎"
+                     (= eighths 3) "▍"
+                     (= eighths 4) "▌"
+                     (= eighths 5) "▋"
+                     (= eighths 6) "▊"
+                     (= eighths 7) "▉"
+                     :else "█")))
+
+(defn row! [(out (mut Str)) (n i64) (total i64) (si bool) (bar bool)] (-> void)
+  (padded! (mut out) (human n si false) 10)
+  (padded! (mut out) (decimal (ratio n total 1000)) 7)
+  (Str::push-text! (mut out) "%  ")
+  (when bar
+    (Str::push! (mut out) 91)
+    (let [fraction (ratio n total 96)]
+      (for i (range 0 12) (cell! (mut out) (- fraction (* i 8)))))
+    (Str::push-text! (mut out) "]  "))
+  0)

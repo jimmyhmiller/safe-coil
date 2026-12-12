@@ -1,0 +1,260 @@
+;;; Grouping by field spans. Occupied buckets refer to a dense list of keys.
+;;; A new key is copied once. A hit compares the input bytes in place without
+;;; constructing a temporary Str. Numeric reductions update in input order.
+(module race.awkgroup)
+(import "safe.vec" :use [Vec])
+(import "safe.str" :use [Str])
+(import "safe.core" :use [replace!])
+(import "coil.primitive" :as primitive)
+(import "race.io" :as io)
+(import "race.awktext" :as tx)
+(import "race.awkscan" :as sc :use [Span])
+(import "race.awkstate" :as st :use [Machine])
+(import "race.awkvalue" :as v)
+(import "race.awkplan" :as plan :use [Plan])
+(import "race.awkparse" :as p)
+(import "race.awkio" :as stream)
+(import "race.awkformat" :as fmt)
+
+(defstruct Entry [(h u64) (s Str) (first f64) (second f64)])
+
+(defstruct Groups
+  [(buckets (Vec i64) :default (Vec::new [i64]))
+   (entries (Vec Entry) :default (Vec::new [Entry]))
+   (short (Vec Short) :default (Vec::new [Short]))
+   (used i64 :default 0)])
+
+;;; Fold the full product. A suffix in the most significant bytes must
+;;; influence the low bits used for the index, even in a small table.
+(defn mix :inline (Always) [(v u64)] (-> u64)
+  (let [x (* (cast u128 v) (: 0x9e3779b185ebca87 u128))]
+    (^ (cast u64 x) (cast u64 (>> x 64)))))
+
+(defn digest :inline (Always) [(s (ref Str)) (span Span)] (-> u64)
+  (let [at (.start span)
+        n (- (.end span) at)]
+    (cond
+      (and (< n 8) (<= (+ at 8) (Str::len s)))
+      (let [mask (- (<< (: 1 u64) (cast u64 (* n 8))) 1)]
+        (mix (^ (& (io/word s at) mask) (cast u64 n))))
+      (>= n 8)
+      (let [(mut x) (io/word s at)
+            (mut i) (+ 8 at)]
+        (while (< (+ i 8) (.end span))
+          (set! x (^ (mix x) (io/word s i)))
+          (set! i (+ i 8)))
+        (when (> n 8) (set! x (^ (mix x) (io/word s (- (.end span) 8)))))
+        (mix (^ x (cast u64 n))))
+      :else
+      (let [(mut h) (cast u64 n)]
+        (for j (range at (.end span))
+          (set! h (^ (mix h) (cast u64 (Str::byte s j)))))
+        h))))
+
+(defn grow! :inline (Never) [(g (mut Groups))] (-> void)
+  (let [n (if (= (len (.buckets g)) 0) 256 (* 2 (len (.buckets g))))
+        mask (- n 1)
+        (mut buckets) (Vec::new [i64])]
+    (for i (range 0 n) (Vec::push! (mut buckets) 0))
+    (for i (range 0 (len (.entries g)))
+      (let [(mut slot) (& (cast i64 (.h (Vec::at (.entries g) i))) mask)]
+        (while (!= (get buckets slot) 0) (set! slot (& (+ slot 1) mask)))
+        (set! (mut buckets) slot (+ i 1))))
+    (set! (.buckets g) buckets)))
+
+(defn insert! :inline (Never) [(g (mut Groups))
+                               (s (ref Str))
+                               (key Span)
+                               (h u64)
+                               (slot i64)
+                               (a f64)
+                               (b f64)] (-> void)
+  (let [text (tx/part s (.start key) (.end key))]
+    (Vec::push! (mut (.entries g))
+                (Entry
+                  :h h
+                  :s text
+                  :first a
+                  :second b))
+    (set! (mut (.buckets g)) slot (len (.entries g)))
+    (when (> (* 3 (len (.entries g))) (* 2 (len (.buckets g)))) (grow! (mut g)))))
+
+(defn add! :inline (Always) [(g (mut Groups)) (s (ref Str)) (key Span) (a f64) (b f64)] (-> void)
+  (let [h (digest s key)
+        mask (- (len (.buckets g)) 1)
+        (mut i) (& (cast i64 h) mask)]
+    (loop (let [index (get (.buckets g) i)]
+            (when (= index 0) (insert! (mut g) s key h i a b) (break))
+            (let [(mut e) (Vec::at-mut (mut (.entries g)) (- index 1))]
+              (when (and (= h (.h e)) (sc/same? s key (.s e)))
+                (set! (.first e) (+ (.first e) a))
+                (set! (.second e) (+ (.second e) b))
+                (break))))
+      (set! i (& (+ i 1) mask)))))
+
+;;; Most word keys fit in two registers. Store their length and bytes in the
+;;; bucket itself. Length plus one leaves zero as the empty marker even for
+;;; an empty field, and embedded NUL bytes remain part of the key.
+(defstruct Short
+  [(lo u64 :default 0) (hi u64 :default 0) (count f64 :default 0.0) (second f64 :default 0.0)])
+
+(defn pack :inline (Always) [(s (ref Str)) (at i64) (n i64)] (-> u64)
+  (if (<= (+ at 8) (Str::len s))
+      (& (io/word s at) (- (<< (: 1 u64) (cast u64 (* 8 n))) 1))
+      (let [(mut x) (: 0 u64)]
+        (for i (range 0 n) (set! x (| x (<< (cast u64 (Str::byte s (+ at i))) (cast u64 (* 8 i))))))
+        x)))
+
+(defn packed :inline (Always) [(s (ref Str)) (key Span) (a f64) (b f64)] (-> Short)
+  (let [i (.start key)
+        n (- (.end key) i)
+        length (<< (cast u64 (+ 1 n)) 56)]
+    (if (< n 8)
+        (Short
+          :lo (pack s i n)
+          :hi length
+          :count a
+          :second b)
+        (Short
+          :lo (io/word s i)
+          :hi (| length (pack s (+ i 8) (- n 8)))
+          :count a
+          :second b))))
+
+(defn append-packed! [(out (mut Str)) (key Short)] (-> void)
+  (let [n (- (cast i64 (>> (.hi key) 56)) 1)]
+    (for i (range 0 n)
+      (let [word (if (< i 8) (.lo key) (.hi key))]
+        (Str::push! (mut out) (cast u8 (& (>> word (cast u64 (* (& i 7) 8))) 255)))))))
+
+(defn bucket :inline (Always) [(key Short) (mask i64)] (-> i64)
+  (& (cast i64 (mix (^ (.lo key) (primitive/imul (.hi key) 0xc2b2ae3d27d4eb4f)))) mask))
+
+(defn grow-words! :inline (Never) [(g (mut Groups))] (-> void)
+  (let [size (len (.short g))
+        n (if (= size 0) 512 (* size 2))
+        mask (- n 1)
+        (mut table) (Vec::new [Short])]
+    (for i (range 0 n) (Vec::push! (mut table) (Short)))
+    (for j (range 0 size)
+      (let [entry (get (.short g) j)]
+        (when (!= (.hi entry) 0)
+          (let [(mut i) (bucket entry mask)]
+            (while (!= (.hi (Vec::at table i)) 0) (set! i (& (+ i 1) mask)))
+            (set! (mut table) i entry)))))
+    (set! (.short g) table)))
+
+(defn accumulate! :inline (Always) [(g (mut Groups)) (s (ref Str)) (key Span) (a f64) (b f64)] (-> void)
+  (if (> (- (.end key) (.start key)) 15)
+      (add! (mut g) s key a b)
+      (let [entry (packed s key a b)
+            mask (- (len (.short g)) 1)
+            (mut i) (bucket entry mask)]
+        (loop (let [current (get (.short g) i)]
+                (when (= (.hi current) 0)
+                  (set! (mut (.short g)) i entry)
+                  (set! (.used g) (+ (.used g) 1))
+                  (when (> (* (.used g) 5) (* (len (.short g)) 3)) (grow-words! (mut g)))
+                  (break))
+                (when (and (= (.lo current) (.lo entry)) (= (.hi current) (.hi entry)))
+                  (set! (.count (Vec::at-mut (mut (.short g)) i)) (+ a (.count current)))
+                  (set! (.second (Vec::at-mut (mut (.short g)) i)) (+ b (.second current)))
+                  (break)))
+          (set! i (& (+ i 1) mask))))))
+
+(defn publish! [(g (mut Groups)) (plan (ref Plan)) (m (mut Machine))] (-> void)
+  (for i (range 0 (len (.short g)))
+    (let [item (get (.short g) i)]
+      (unless (= (.hi item) 0)
+        (let [(mut key) (Str::new)]
+          (append-packed! (mut key) item)
+          (when (>= (.slot (.second plan)) 0)
+            (st/put-item! (mut m) (.slot (.second plan)) (Str::copy key) (v/num (.second item))))
+          (st/put-item! (mut m) (.slot (.first plan)) key (v/num (.count item)))))))
+  (for i (range 0 (len (.entries g)))
+    (let [(mut e) (Vec::at-mut (mut (.entries g)) i)]
+      (when (>= (.slot (.second plan)) 0)
+        (st/put-item! (mut m) (.slot (.second plan)) (Str::copy (.s e)) (v/num (.second e))))
+      (st/put-item! (mut m)
+                    (.slot (.first plan))
+                    (replace! (mut (.s e)) (Str::new))
+                    (v/num (.first e))))))
+
+;;; A terminal traversal that only projects the group key and its aggregated
+;;; value can read the dense table directly. If another input operand or
+;;; another action can still observe the array, publish it normally.
+(defstruct Column [(key bool)])
+
+(defstruct GroupDisplay
+  [(columns (Vec Column) :default (Vec::new [Column]))
+   (length bool :default false)])
+
+(defn display! [(view (mut GroupDisplay)) (pg (ref p/Program)) (plan (ref Plan)) (m (ref Machine))]
+  (-> bool)
+  (block :ok
+    (unless (and (= (len (.end pg)) 1)
+                 (< (.slot (.second plan)) 0)
+                 (>= (.operand m) (v/as-int (st/var m p/v-argc))))
+      (return-from :ok false))
+    (let [stmt (p/node pg (plan/single pg (get (.end pg) 0)))
+          id (.slot (.first plan))]
+      (when (and (= (.op stmt) p/k-print) (= (.b stmt) 0) (= (p/list-size pg (.a stmt)) 1))
+        (let [value (p/node pg (p/arg pg (.a stmt) 0))]
+          (when (= (.op value) p/fn-length)
+            (let [x (p/node pg (p/arg pg (.a value) 0))]
+              (when (and (= (.op x) p/ident) (= (.a x) id))
+                (set! (.length view) true)
+                (return-from :ok true))))))
+      (unless (and (= (.op stmt) p/for-in) (= (.b stmt) id)) (return-from :ok false))
+      (let [key (.a (p/node pg (.a stmt)))
+            body (p/node pg (plan/single pg (.c stmt)))]
+        (unless (and (plan/valid-slot? pg key)
+                     (= (.op body) p/k-print)
+                     (= (.b body) 0)
+                     (!= (.a body) 0))
+          (return-from :ok false))
+        (let [(mut args) (.a body)]
+          (while (!= args 0)
+            (let [entry (p/node pg args)
+                  n (p/node pg (.a entry))]
+              (cond
+                (and (= (.op n) p/ident) (= (.a n) key))
+                (Vec::push! (mut (.columns view)) (Column :key true))
+                (and (= (.op n) p/subscript) (= (.a n) id) (= (p/list-size pg (.b n)) 1))
+                (let [arg (p/node pg (p/arg pg (.b n) 0))]
+                  (unless (and (= (.op arg) p/ident) (= (.a arg) key)) (return-from :ok false))
+                  (Vec::push! (mut (.columns view)) (Column :key false)))
+                :else (return-from :ok false))
+              (set! args (.b entry))))))
+      true)))
+
+(defn emit-group! [(view (ref GroupDisplay)) (m (mut Machine)) (packed Short) (key (ref Str)) (n f64)]
+  (-> void)
+  (for i (range 0 (len (.columns view)))
+    (when (> i 0) (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ofs))))
+    (if (.key (get (.columns view) i))
+        (if (!= (.hi packed) 0)
+            (append-packed! (mut (.out m)) packed)
+            (io/append! (mut (.out m)) key 0 (Str::len key)))
+        (fmt/add-default! (mut (.out m)) n (.s (Vec::at (.vars m) p/v-ofmt)) (.utf m))))
+  (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ors)))
+  (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m))))
+
+(defn finish! [(g (mut Groups)) (pg (ref p/Program)) (plan (ref Plan)) (m (mut Machine))] (-> bool)
+  (let [(mut view) (GroupDisplay)]
+    (if (display! (mut view) pg plan m)
+        (do
+          (if (.length view)
+              (do
+                (Str::push-int! (mut (.out m)) (+ (.used g) (len (.entries g))))
+                (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ors))))
+              (let [empty (Str::new)]
+                (for i (range 0 (len (.short g)))
+                  (let [item (get (.short g) i)]
+                    (unless (= (.hi item) 0)
+                      (emit-group! view (mut m) item empty (.count item)))))
+                (for i (range 0 (len (.entries g)))
+                  (let [entry (Vec::at (.entries g) i)]
+                    (emit-group! view (mut m) (Short) (.s entry) (.first entry))))))
+          true)
+        (do (publish! (mut g) plan (mut m)) false))))

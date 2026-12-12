@@ -1,0 +1,197 @@
+;;; Paths refer to the unmodified input. Keep both the key as written and
+;;; its resolved position. A negative index needs the former for path()
+;;; and the latter for updates and deletion.
+(module race.jqpath)
+(import "race.jqjson" :as j :use [Value Doc])
+(import "race.jqops" :as op)
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+
+(const MaxDepth 512)
+
+(defstruct Place
+  [(parent i64)
+   (key Value)
+   (old Value)
+   (slot i64)
+   (until i64 :default -1)
+   (first i64 :default -1)
+   (last i64 :default -1)
+   (next i64 :default -1)
+   (editing bool)
+   (selected bool :default false)
+   (active bool :default false)])
+
+;;; Validate writable slices as each path is resolved, while an enclosing
+;;; optional step can still catch the error. path() can read string slices.
+(defn tree [(v Value) (editing bool)] (-> (Vec Place))
+  (let [(mut nodes) (Vec::new [Place])]
+    (Vec::push! (mut nodes)
+                (Place
+                  :parent -1
+                  :key (j/nil)
+                  :old v
+                  :editing editing
+                  :slot 0))
+    nodes))
+
+(defn place! [(tree (mut (Vec Place)))
+              (parent i64)
+              (key Value)
+              (old Value)
+              (slot i64)
+              (until i64)] (-> i64)
+  (let [index (len tree)
+        base (get tree parent)
+        last (.last base)]
+    (Vec::push! (mut tree)
+                (Place
+                  :parent parent
+                  :key key
+                  :old old
+                  :editing (.editing base)
+                  :slot slot
+                  :until until))
+    (if (< last 0)
+        (set! (.first (Vec::at-mut (mut tree) parent)) index)
+        (set! (.next (Vec::at-mut (mut tree) last)) index))
+    (set! (.last (Vec::at-mut (mut tree) parent)) index)
+    index))
+
+(defn bad-key [(d (ref Doc)) (v Value) (key Value)] (-> Str)
+  (str-of "Cannot index {} with {} ({})" (j/type-name v) (j/type-name key) (j/stringify d key)))
+
+(defn cut? [(d (ref Doc)) (key Value)] (-> bool)
+  (and (= (j/kind key) j/Object)
+       (or (!= (j/kind (j/named d key "start")) j/Missing)
+           (!= (j/kind (j/named d key "end")) j/Missing))))
+
+(defn endpoint [(x Value)] (-> Value)
+  (if (= (j/kind x) j/Missing) (j/nil) x))
+
+(defn descriptor! [(d (mut Doc)) (lo Value) (hi Value)] (-> Value)
+  (let [start (j/literal! (mut d) "start")
+        end (j/literal! (mut d) "end")
+        base (j/begin d)]
+    (j/push! (mut d) start)
+    (j/push! (mut d) lo)
+    (j/push! (mut d) end)
+    (j/push! (mut d) hi)
+    (j/finish! (mut d) j/Object base)))
+
+(defn part [(d (ref Doc)) (v Value) (key Value) (editing bool)] (-> (Result Value Str))
+  (if (cut? d key)
+      (op/slice d v (endpoint (j/named d key "start")) (endpoint (j/named d key "end")) editing)
+      (match (op/index d v key)
+        (Ok [x] (Ok x))
+        (Err [_] (Err (bad-key d v key))))))
+
+(defn get-value [(d (ref Doc)) (v Value) (path Value)] (-> (Result Value Str))
+  (block :out
+    (unless (= (j/kind path) j/Array)
+      (return-from :out (Err (Str::from "Path must be specified as an array"))))
+    (when (> (j/n path) 10000) (return-from :out (Err (Str::from "Path too deep"))))
+    (let [(mut result) v]
+      (for i (range (j/n path))
+        (match (part d result (j/item d path i) false)
+          (Err [reason] (return-from :out (Err reason)))
+          (Ok [x] (set! result x))))
+      (Ok result))))
+
+(defn append! [(d (ref Doc)) (tree (mut (Vec Place))) (parent i64) (key Value)] (-> (Result i64 Str))
+  (block
+    :out
+      (let [base (get tree parent)
+            v (.old base)]
+        (when (and (= (j/kind v) j/Array) (= (j/kind key) j/Array))
+          (return-from :out (Err (Str::from "Cannot update field at array index of array"))))
+        (match (part d v key (.editing base))
+          (Err [reason] (Err reason))
+          (Ok [old]
+              (cond
+                (= (j/kind key) j/Object)
+                (let [lo (j/named d key "start")
+                      slot (if (j/numeric? lo) (op/bound d lo (j/n v) false) 0)]
+                  (Ok (place! (mut tree) parent key old slot (+ slot (j/n old)))))
+                (= (j/kind key) j/StringValue)
+                (let [slot (if (= (j/kind v) j/Object) (j/lookup d v key) -1)]
+                  (Ok (place! (mut tree) parent key old slot -1)))
+                :else
+                (let [index (j/index-of-number d key)
+                      slot (cond (op/nan? d key) -1 (< index 0) (+ (j/n v) index) :else index)]
+                  (Ok (place! (mut tree) parent key old slot -1)))))))))
+
+(defn follow! [(d (ref Doc)) (tree (mut (Vec Place))) (parent i64) (keys Value)]
+  (-> (Result i64 Str))
+  (block :out
+    (unless (= (j/kind keys) j/Array)
+      (return-from :out (Err (Str::from "Path must be specified as an array"))))
+    (when (> (j/n keys) MaxDepth) (return-from :out (Err (Str::from "Path too deep"))))
+    (let [(mut at) parent]
+      (for i (range (j/n keys))
+        (match (append! d (mut tree) at (j/item d keys i))
+          (Err [reason] (return-from :out (Err reason)))
+          (Ok [id] (set! at id))))
+      (Ok at))))
+
+(defn keys! [(d (mut Doc)) (tree (ref (Vec Place))) (id i64)] (-> Value)
+  (let [(mut at) id
+        (mut reversed) (Vec::new [Value])
+        base (j/begin d)]
+    (while (> at 0)
+      (let [node (get tree at)]
+        (Vec::push! (mut reversed) (.key node))
+        (set! at (.parent node))))
+    (for i (range (len reversed))
+      (j/push! (mut d) (get reversed (- (len reversed) i 1))))
+    (j/finish! (mut d) j/Array base)))
+
+(defn select! [(tree (mut (Vec Place))) (id i64)] (-> bool)
+  (block
+    :out
+      (let [(mut at) id
+            (mut depth) 0]
+        (set! (.selected (Vec::at-mut (mut tree) at)) true)
+        (while (>= at 0)
+          (when (> depth MaxDepth) (return-from :out false))
+          (set! (.active (Vec::at-mut (mut tree) at)) true)
+          (set! at (.parent (get tree at)))
+          (set! depth (+ depth 1)))
+        true)))
+
+;;; del(.a[0], .a[1]) must delete two original elements, even though the
+;;; filter reaches .a twice. Join the sibling lists at each shared prefix.
+;;; The order of distinct object members is never changed.
+(defn coalesce! [(tree (mut (Vec Place))) (parent i64)] (-> void)
+  (let [root (get tree parent)]
+    (when (and (.active root)
+               (not (.selected root))
+               (>= (.first root) 0)
+               (j/container? (.old root)))
+      (when (!= (.first root) (.last root))
+        (let [(mut seen) (Vec::new [i64])
+              n (j/n (.old root))
+              (mut at) (.first root)]
+          (Vec::reserve! (mut seen) n)
+          (for i (range n) (Vec::push! (mut seen) -1))
+          (while (>= at 0)
+            (let [index at
+                  node (get tree index)
+                  slot (.slot node)]
+              (set! at (.next node))
+              (when (and (.active node) (< (.until node) 0) (>= slot 0) (< slot n))
+                (let [prior (get seen slot)]
+                  (if (< prior 0)
+                      (set! (mut seen) slot index)
+                      (let [last (.last (get tree prior))]
+                        (set! (.active (Vec::at-mut (mut tree) index)) false)
+                        (when (.selected node) (set! (.selected (Vec::at-mut (mut tree) prior)) true))
+                        (when (>= (.first node) 0)
+                          (if (< last 0)
+                              (set! (.first (Vec::at-mut (mut tree) prior)) (.first node))
+                              (set! (.next (Vec::at-mut (mut tree) last)) (.first node)))
+                          (set! (.last (Vec::at-mut (mut tree) prior)) (.last node)))))))))))
+      (let [(mut at) (.first root)]
+        (while (>= at 0)
+          (coalesce! (mut tree) at)
+          (set! at (.next (get tree at))))))))

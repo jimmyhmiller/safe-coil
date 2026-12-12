@@ -1,0 +1,187 @@
+;;; Correctly rounded decimal input for the tools that do arithmetic in binary64.
+;;; Callers delimit the token and check their own language's number grammar.
+(module race.decimal)
+
+(export number)
+
+(import "safe.vec" :use [Vec])
+(import "safe.str" :use [Str])
+
+;;; Small exact integers divided or multiplied by an exact power of ten need
+;;; just one rounded operation. Both 10^22 and the integers through 2^53 fit.
+(defn small [(n i64) (exponent i64)] (-> f64)
+  (let [(mut p) 1.0]
+    (for i (range 0 (if (< exponent 0) (- exponent) exponent))
+      (set! p (* p 10.0)))
+    (if (< exponent 0) (/ (cast f64 n) p) (* (cast f64 n) p))))
+
+;;; The slow path works with an exact ratio, in little-endian base 2^30.
+;;; Multiplication by up to 2^30 and addition of one limb fit in i64.
+(const base 1073741824)
+
+(defn multiply! [(digits (mut (Vec i64))) (factor i64) (addend i64)] (-> void)
+  (let [(mut carry) addend]
+    (for i (range 0 (len digits))
+      (let [x (+ (* (get digits i) factor) carry)]
+        (set! (mut digits) i (% x base))
+        (set! carry (/ x base))))
+    (unless (= carry 0) (Vec::push! (mut digits) carry))))
+
+(defn scale! [(digits (mut (Vec i64))) (places i64) (radix i64)] (-> void)
+  (let [batch (if (= radix 10) 9 30)
+        step (if (= radix 10) 1000000000 base)
+        (mut n) 1]
+    (for i (range 0 (/ places batch))
+      (multiply! (mut digits) step 0))
+    (for i (range 0 (% places batch))
+      (set! n (* n radix)))
+    (unless (= n 1) (multiply! (mut digits) n 0))))
+
+(defn bits [(digits (ref (Vec i64)))] (-> i64)
+  (let [top (- (len digits) 1)
+        (mut n) (get digits top)
+        (mut count) (* top 30)]
+    (while (> n 0)
+      (set! count (+ count 1))
+      (set! n (/ n 2)))
+    count))
+
+(defn compare [(a (ref (Vec i64))) (b (ref (Vec i64)))] (-> i64)
+  (block :order
+    (unless (= (len a) (len b)) (return-from :order (- (len a) (len b))))
+    (let [(mut i) (len a)]
+      (while (> i 0)
+        (set! i (- i 1))
+        (let [d (- (get a i) (get b i))]
+          (unless (= d 0) (return-from :order d)))))
+    0))
+
+(defn subtract! [(a (mut (Vec i64))) (b (ref (Vec i64)))] (-> void)
+  (let [(mut carry) 0]
+    (for i (range 0 (len a))
+      (let [d (- (get a i) (if (< i (len b)) (get b i) 0) carry)]
+        (set! (mut a) i (if (< d 0) (+ d base) d))
+        (set! carry (if (< d 0) 1 0))))
+    (while (and (> (len a) 0) (= (get a (- (len a) 1)) 0))
+      (Vec::pop! (mut a)))))
+
+(defn times-two-power [(n i64) (exponent i64)] (-> f64)
+  (let [(mut x) (cast f64 n)
+        (mut e) exponent]
+    (while (>= e 32)
+      (set! x (* x 4294967296.0))
+      (set! e (- e 32)))
+    (while (<= e -32)
+      (set! x (/ x 4294967296.0))
+      (set! e (+ e 32)))
+    (if (> e 0)
+        (for i (range 0 e) (set! x (* x 2.0)))
+        (for i (range 0 (- e)) (set! x (* x 0.5))))
+    x))
+
+;;; Normalize the ratio, take as many bits as a normal or subnormal value
+;;; permits, then compare the exact remaining fraction to one half.
+(defn rounded [(a (mut (Vec i64))) (b (mut (Vec i64))) (sticky bool)] (-> f64)
+  (block
+    :out
+      (let [(mut e) (- (bits a) (bits b))]
+        (if (> e 0) (scale! (mut b) e 2) (scale! (mut a) (- e) 2))
+        (when (< (compare a b) 0)
+          (multiply! (mut a) 2 0)
+          (set! e (- e 1)))
+        (when (< e -1075) (return-from :out 0.0))
+        (when (> e 1023) (return-from :out (/ 1.0 0.0)))
+        (let [places (if (< e -1022) (+ e 1074) 52)
+              (mut q) 0]
+          (for i (range 0 (+ places 1))
+            (set! q (* q 2))
+            (when (>= (compare a b) 0)
+              (set! q (+ q 1))
+              (subtract! (mut a) b))
+            (multiply! (mut a) 2 0))
+          (let [d (compare a b)]
+            (when (or (> d 0) (and (= d 0) (or sticky (= (% q 2) 1))))
+              (set! q (+ q 1))))
+          (times-two-power q (- e places))))))
+
+;;; Every binary64 midpoint is a dyadic (an integer of at most 54 bits
+;;; times at worst 2^-1075), so its decimal expansion has at most 768
+;;; significant digits. Beyond 800, it suffices to know whether any nonzero
+;;; digit follows a possible tie. This also bounds work for very long tokens.
+(defn large [(s (ref Str)) (start i64) (stop i64) (count i64) (power i64)] (-> f64)
+  (block :out
+    (let [order (+ count power -1)]
+      (when (> order 308) (return-from :out (/ 1.0 0.0)))
+      (when (< order -324) (return-from :out 0.0)))
+    (let [(mut a) (Vec::new [i64])
+          (mut b) (Vec::new [i64])
+          (mut kept) 0
+          (mut chunk) 0
+          (mut factor) 1
+          (mut sticky) false]
+      (Vec::push! (mut b) 1)
+      (for i (range start stop)
+        (let [c (Str::byte s i)]
+          (when (and (>= c 48) (<= c 57) (or (> kept 0) (!= c 48)))
+            (if (= kept 800)
+                (when (!= c 48) (set! sticky true))
+                (do
+                  (set! kept (+ kept 1))
+                  (set! chunk (+ (* chunk 10) (- (cast i64 c) 48)))
+                  (set! factor (* factor 10))
+                  (when (= factor 1000000000)
+                    (multiply! (mut a) factor chunk)
+                    (set! factor 1)
+                    (set! chunk 0)))))))
+      (unless (= factor 1) (multiply! (mut a) factor chunk))
+      (let [e (+ power (- count kept))]
+        (if (> e 0)
+            (scale! (mut a) e 10)
+            (scale! (mut b) (- e) 10)))
+      (rounded (mut a) (mut b) sticky))))
+
+;;; Read a decimal from the half-open byte range [start, end), with an
+;;; optional sign, optional decimal point and optional signed e/E exponent.
+(defn number [(s (ref Str)) (start i64) (end i64)] (-> f64)
+  (let [(mut i) start
+        neg (and (< i end) (= (Str::byte s i) 45))
+        (mut n) 0
+        (mut digits) 0
+        (mut exponent) 0
+        (mut fraction) false]
+    (when (or neg (and (< i end) (= (Str::byte s i) 43)))
+      (set! i (+ i 1)))
+    (while (< i end)
+      (let [c (Str::byte s i)]
+        (cond
+          (= c 46) (set! fraction true)
+          (and (>= c 48) (<= c 57))
+          (do
+            (when fraction (set! exponent (- exponent 1)))
+            (when (or (> digits 0) (!= c 48))
+              (set! digits (+ digits 1))
+              (when (<= digits 16)
+                (set! n (+ (* n 10) (- (cast i64 c) 48))))))
+          :else (break)))
+      (set! i (+ i 1)))
+    (let [stop i]
+      (when (and (< i end) (or (= (Str::byte s i) 69) (= (Str::byte s i) 101)))
+        (set! i (+ i 1))
+        (let [minus (and (< i end) (= (Str::byte s i) 45))
+              (mut e) 0]
+          (when (or minus (and (< i end) (= (Str::byte s i) 43)))
+            (set! i (+ i 1)))
+          (while (< i end)
+            (let [c (Str::byte s i)]
+              (unless (and (>= c 48) (<= c 57)) (break))
+              (when (< e 1000000000000)
+                (set! e (+ (* e 10) (- (cast i64 c) 48)))))
+            (set! i (+ i 1)))
+          (set! exponent (+ exponent (if minus (- e) e)))))
+      (let [x
+              (cond
+                (= digits 0) 0.0
+                (and (<= digits 16) (<= n 9007199254740992) (>= exponent -22) (<= exponent 22))
+                (small n exponent)
+                :else (large s start stop digits exponent))]
+        (if neg (- x) x)))))

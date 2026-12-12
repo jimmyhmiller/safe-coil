@@ -11,6 +11,7 @@ CASES = {
     "ok_closure_once": (0, b"4 12 3\n"),
     "ok_closure_thread": (0, b"7\n"),
     "ok_dyn": (0, b"3\n4\n11\n14\n16\n"),
+    "ok_linear": (45, b""),
     "ok_map": (37, b"alan was 41\n2 37 false\n50 5000\n"),
     "ok_print_literal": (0, b"text 5\n"),
     "ok_sync": (0, b"40000 1999000\n"),

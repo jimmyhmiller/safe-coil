@@ -21,10 +21,27 @@
 (defn hand [(T Settle)] [(x T)] (-> i64) (Settle::settle x))
 ;; a type parameter bounded Droppable takes what is not linear
 (defn toss [(T Droppable)] [(x T)] (-> i64) 0)
+;; Taking the generic field leaves no linear obligation in its wrapper.
+;; Refill an empty place before reading it, even in an abstract body.
+(defstruct Tagged [T] [(payload T) (tag i64)])
+(defn take-field [T] [(x T)] (-> T)
+  (let [item (Tagged [T] :payload x :tag 1)] (.payload item)))
+(defn fill [T] [(dest (out T)) (x T)] (-> void) (set! dest x))
+(defn refill [T] [(x T)] (-> T)
+  (let [(mut slot) x previous slot] (fill (mut slot) previous) slot))
+(defn exchange [T] [(item (mut (Tagged T))) (x T)] (-> T)
+  (let [old (.payload item)] (set! (.payload item) x) old))
+(defn exchange-transactions [] (-> i64)
+  (let [(mut a) (open 2) (mut b) (open 3)]
+    (debit (mut a) 10)
+    (debit (mut b) 20)
+    (let [(mut item) (Tagged :payload (take-field a) :tag 1)
+          old (exchange (mut item) (refill b))]
+      (+ (* 2 (commit old)) (commit (.payload item))))))
 (defn main [] (-> i64)
   (let [(mut t) (open 1)]
     (debit (mut t) 5)
     (let [u (keep t)
           n (either true u)
           m (settle (Deal :a (open 2) :b (open 3)))]
-      (+ n m (maybe (Some (open 4))) (toss 7) (hand (open 5))))))
+      (+ n m (exchange-transactions) (maybe (Some (open 4))) (toss 7) (hand (open 5))))))

@@ -1,0 +1,653 @@
+;;; Partial evaluation over recurring record shapes. The compiler resolves
+;;; static field paths to slots and folds constant output fragments. The
+;;; scanner must validate the whole record before any result is observed.
+(module race.jqplan)
+(import "race.io" :as io)
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "race.jqsyntax" :as q :use [Program Parser Node])
+(import "race.jqscan" :as scan :use [Layout Step])
+(import "race.jqops" :as op)
+(import "race.jqmembers" :as members)
+(import "race.jqrun" :as run :use [Machine])
+(import "race.jqoutput" :as out :use [Options Output])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [replace!])
+
+(const Each 0)
+
+(const Slurp 1)
+
+(const Count 2)
+
+(const Pick 3)
+
+(const Gather 4)
+
+(const Whole 0)
+
+(const Scalar 1)
+
+(const Construct 2)
+
+(const Edit 3)
+
+(defstruct Focus [(v Value) (cell i64)])
+
+(defstruct Ref [(slot i64) (literal Value)])
+
+(defstruct Test [(op i64) (left Ref) (right Ref)])
+
+(defstruct Part [(prefix Str) (slot i64)])
+
+(defstruct Shape
+  [(steps (Vec Step))
+   (tests (Vec Test))
+   (parts (Vec Part))
+   (tail Str)
+   (leaf Ref)
+   (kind i64 :default 0)
+   (edit i64 :default -1)
+   (ordered bool :default false)
+   (members members/Index :default (members/new))])
+
+(defstruct Batch [(bytes Str) (ends (Vec i64))])
+
+(defstruct Plan
+  [(mode i64)
+   (body i64)
+   (index i64 :default 0)
+   (count i64 :default 0)
+   (saved (Vec Str))
+   (shapes (Vec Shape))
+   (slots (Vec Value))
+   (packed Str :default (Str::new))
+   (ends (Vec i64) :default (Vec::new [i64]))
+   (batches (Vec Batch) :default (Vec::new [Batch]))
+   (reverse bool :default false)
+   (attempts i64 :default 0)
+   (flex i64 :default -1)
+   (last-lo i64 :default -1)
+   (last-hi i64 :default 0)])
+
+(defn plan [(mode i64) (body i64)] (-> Plan)
+  (Plan
+    :mode mode
+    :body body
+    :saved (Vec::new [Str])
+    :shapes (Vec::new [Shape])
+    :slots (Vec::new [Value])))
+
+;;; Left-associative operators form long chains. Use an explicit stack here,
+;;; independent of the nesting depth of a query.
+(defn flatten! [(code (ref Program)) (id i64) (op i64) (skip i64) (stages (mut (Vec i64)))] (-> void)
+  (let [(mut pending) (Vec::new [i64])]
+    (Vec::push! (mut pending) id)
+    (while (> (len pending) 0)
+      (let [index (get pending (- (len pending) 1))
+            n (q/node code index)]
+        (Vec::pop! (mut pending))
+        (if (= (.op n) op)
+            (do
+              (Vec::push! (mut pending) (.b n))
+              (Vec::push! (mut pending) (.a n)))
+            (unless (= (.op n) skip) (Vec::push! (mut stages) index)))))))
+
+(defn pipeline! [(code (ref Program)) (id i64) (stages (mut (Vec i64)))] (-> void)
+  (flatten! code id q/Pipe q/Identity (mut stages)))
+
+(defn suffix! [(parser (mut Parser)) (stages (ref (Vec i64))) (from i64)] (-> i64)
+  (let [(mut id) 0]
+    (for i (range from (len stages))
+      (let [next (get stages i)]
+        (if (= id 0) (set! id next) (set! id (q/make! (mut parser) q/Pipe id next -1)))))
+    id))
+
+(defn constant-index [(code (ref Program)) (d (ref Doc)) (id i64)] (-> i64)
+  (let [expr (q/node code id)
+        neg (= (.op expr) q/Negate)
+        n (if neg (q/node code (.a expr)) expr)]
+    (if (and (= (.op n) q/Constant) (j/numeric? (.v n)))
+        (let [index (j/index-of-number d (.v n))]
+          (cond
+            (or (< index -1000000000) (> index 1000000000)) -1000000001
+            neg (- index)
+            :else index))
+        -1000000001)))
+
+;;; A slurp is a logical array. Counting its elements, counting the stream
+;;; produced by map, and indexing through any reversals only need bounded
+;;; state. An unchanged compact array needs just its values' spellings and
+;;; offsets. Everything else retains an array for the general evaluator.
+(defn prepare! [(parser (mut Parser)) (opt Options)] (-> Plan)
+  (block
+    :out
+      (let [root (.. parser code root)]
+        (unless (.slurp opt) (return-from :out (plan Each root)))
+        (when (or (.lines opt) (out/styled? opt) (> (len (.. parser code nodes)) 512))
+          (return-from :out (plan Slurp root)))
+        (let [(mut stages) (Vec::new [i64])
+              (mut i) 0
+              (mut reverse) false]
+          (pipeline! (.code parser) root (mut stages))
+          (while (and (< i (len stages)) (= (.op (q/node (.code parser) (get stages i))) q/Reverse))
+            (set! i (+ i 1))
+            (set! reverse (not reverse)))
+          (when (= i (len stages))
+            (when (and (.compact opt) (not (.sorted opt)))
+              (let [(mut result) (plan Gather 0)]
+                (set! (.reverse result) reverse)
+                (return-from :out result)))
+            (return-from :out (plan Slurp root)))
+          (let [node (q/node (.code parser) (get stages i))
+                op (.op node)]
+            (when (and (= op q/Length) (= (+ i 1) (len stages))) (return-from :out (plan Count 0)))
+            (when (and (= i 0)
+                       (= (len stages) 2)
+                       (= op q/Map)
+                       (= (.op (q/node (.code parser) (get stages 1))) q/Length))
+              (return-from :out (plan Count (.a node))))
+            (let [idx
+                    (cond
+                      (and (= op q/First) (< (.a node) 0)) 0
+                      (and (= op q/Last) (< (.a node) 0)) -1
+                      (and (= op q/Index) (= (.a node) 0))
+                      (constant-index (.code parser) (.doc parser) (.b node))
+                      (and (= op q/Nth) (< (.b node) 0))
+                      (constant-index (.code parser) (.doc parser) (.a node))
+                      :else -1000000001)
+                  at (if reverse (- -1 idx) idx)]
+              (when (and (>= idx -1000000000) (>= at -1024))
+                (let [body (suffix! (mut parser) stages (+ i 1))
+                      (mut result) (plan Pick body)]
+                  (set! (.index result) at)
+                  (return-from :out result))))))
+        (plan Slurp root))))
+
+(defn no-focus [] (-> Focus)
+  (Focus :v (j/missing) :cell -1))
+
+(defn fixed [(v Value)] (-> Focus)
+  (Focus :v v :cell -1))
+
+(defn constant [(v Value)] (-> Ref)
+  (Ref :slot -1 :literal v))
+
+(defn invalid [] (-> Ref)
+  (constant (j/missing)))
+
+(defn valid? [(ref Ref)] (-> bool)
+  (or (>= (.slot ref) 0) (!= (j/kind (.literal ref)) j/Missing)))
+
+(defn resolve-key [(d (ref Doc)) (v Value) (key Value)] (-> Focus)
+  (cond
+    (and (= (j/kind v) j/Object) (= (j/kind key) j/StringValue))
+    (let [k (j/lookup d v key)]
+      (if (< k 0)
+          (fixed (j/nil))
+          (Focus :v (j/child d v k) :cell (+ (.at v) (* 2 k) 1))))
+    (and (= (j/kind v) j/Array) (j/numeric? key))
+    (let [idx (j/index-of-number d key)
+          k (if (< idx 0) (+ (j/n v) idx) idx)]
+      (if (or (< k 0) (>= k (j/n v)))
+          (fixed (j/nil))
+          (Focus :v (j/item d v k) :cell (+ (.at v) k))))
+    (and (= (j/kind v) j/Null) (or (j/numeric? key) (= (j/kind key) j/StringValue))) (fixed (j/nil))
+    :else (no-focus)))
+
+(defn resolve-at [(code (ref Program)) (d (ref Doc)) (id i64) (in Focus) (depth i64)] (-> Focus)
+  (let [node (q/node code id)
+        next (+ depth 1)]
+    (if (> depth 128)
+        (no-focus)
+        (case (.op node)
+          q/Identity in
+          q/Constant (fixed (.v node))
+          q/Field (resolve-key d (.v in) (.v node))
+          q/Index
+            (let [base (resolve-at code d (.a node) in next)
+                  key (q/node code (.b node))]
+              (if (= (.op key) q/Constant) (resolve-key d (.v base) (.v key)) (no-focus)))
+          q/Pipe
+            (let [base (resolve-at code d (.a node) in next)]
+              (if (= (j/kind (.v base)) j/Missing) base (resolve-at code d (.b node) base next)))
+          (no-focus)))))
+
+(defn resolve [(code (ref Program)) (d (ref Doc)) (id i64) (in Focus)] (-> Focus)
+  (resolve-at code d id in 0))
+
+(defn reference! [(l (mut Layout)) (focus Focus)] (-> Ref)
+  (block
+    :out
+      (let [v (.v focus)
+            cell (.cell focus)]
+        (when (or (= (j/kind v) j/Missing) (j/container? v)) (return-from :out (invalid)))
+        (when (or (< cell (.base l)) (<= (j/kind v) j/True)) (return-from :out (constant v)))
+        (let [i (get (.slots l) (- cell (.base l)))]
+          (when (< i 0) (return-from :out (invalid)))
+          (set! (.target (Vec::at-mut (mut (.steps l)) i)) (cast i32 i))
+          (Ref :slot i :literal (j/missing))))))
+
+(defn test-ref! [(code (ref Program)) (d (ref Doc)) (l (mut Layout)) (id i64) (in Focus)] (-> Ref)
+  (let [r (reference! (mut l) (resolve code d id in))]
+    (if (< (.slot r) 0) (constant (j/sort-key d (.literal r))) r)))
+
+(defn predicate! [(code (ref Program))
+                  (d (ref Doc))
+                  (l (mut Layout))
+                  (s (mut Shape))
+                  (id i64)
+                  (in Focus)] (-> bool)
+  (block :out
+    (let [(mut clauses) (Vec::new [i64])]
+      (flatten! code id q/And -1 (mut clauses))
+      (for i (range (len clauses))
+        (let [clause (get clauses i)
+              node (q/node code clause)
+              op (.op node)
+              compare (and (>= op q/Equal) (<= op q/GreaterEq))
+              a (test-ref! code d (mut l) (if compare (.a node) clause) in)
+              b (if compare (test-ref! code d (mut l) (.b node) in) (invalid))]
+          (unless (and (valid? a) (or (not compare) (valid? b))) (return-from :out false))
+          (Vec::push! (mut (.tests s))
+                      (Test
+                        :op (if compare op q/Identity)
+                        :left a
+                        :right b)))))
+    true))
+
+;;; A compiled output consists of fixed punctuation, keys and constants
+;;; interleaved with varying scalar slots. Both projected subtrees and the
+;;; results of constructors can be formatted this way.
+(defn before! [(s (mut Shape)) (i i64) (compact bool) (level i64)] (-> void)
+  (when (> i 0) (Str::push! (mut (.tail s)) 44))
+  (unless compact (j/indent! (mut (.tail s)) (+ level 1))))
+
+(defn name! [(d (ref Doc)) (s (mut Shape)) (key Value) (compact bool)] (-> void)
+  (j/render! d key (mut (.tail s)) true false 0)
+  (Str::push! (mut (.tail s)) 58)
+  (unless compact (Str::push! (mut (.tail s)) 32)))
+
+(defn close! [(s (mut Shape)) (n i64) (compact bool) (level i64) (object bool)] (-> void)
+  (when (and (> n 0) (not compact)) (j/indent! (mut (.tail s)) level))
+  (Str::push! (mut (.tail s)) (if object 125 93)))
+
+(defn subtree! [(d (ref Doc))
+                (l (mut Layout))
+                (s (mut Shape))
+                (in Focus)
+                (opt Options)
+                (level i64)] (-> bool)
+  (block :out
+    (let [v (.v in)]
+      (cond
+        (= (j/kind v) j/Missing) (return-from :out false)
+        (and (!= (.cell in) -2) (< (.cell in) (.base l)))
+        (j/render! d v (mut (.tail s)) (.compact opt) (.sorted opt) level)
+        (j/container? v)
+        (let [object (= (j/kind v) j/Object)
+              sorted (and object (.sorted opt))
+              order (if sorted (j/key-order d v) (Vec::new [i64]))]
+          (when (and (= (.cell in) -2) object (not sorted)) (set! (.ordered s) true))
+          (Str::push! (mut (.tail s)) (if object 123 91))
+          (for i (range (j/n v))
+            (let [k (if sorted (get order i) i)
+                  at (+ (.at v) (if object (+ (* k 2) 1) k))
+                  child (Focus :v (j/child d v k) :cell at)]
+              (before! (mut s) i (.compact opt) level)
+              (when object (name! d (mut s) (j/key d v k) (.compact opt)))
+              (unless (subtree! d (mut l) (mut s) child opt (+ level 1)) (return-from :out false))))
+          (close! (mut s) (j/n v) (.compact opt) level object))
+        :else
+        (let [r (reference! (mut l) in)]
+          (unless (valid? r) (return-from :out false))
+          (if (< (.slot r) 0)
+              (j/render! d (.literal r) (mut (.tail s)) true false 0)
+              (let [prefix (replace! (mut (.tail s)) (Str::new))]
+                (Vec::push! (mut (.parts s)) (Part :prefix prefix :slot (.slot r))))))))
+    true))
+
+(defn template! [(code (ref Program))
+                 (d (ref Doc))
+                 (l (mut Layout))
+                 (s (mut Shape))
+                 (id i64)
+                 (in Focus)
+                 (opt Options)
+                 (level i64)] (-> bool)
+  (block :out
+    (let [node (q/node code id)]
+      (cond
+        (= (.op node) q/Array)
+        (let [(mut entries) (Vec::new [i64])]
+          (flatten! code (.a node) q/Comma q/Empty (mut entries))
+          (Str::push! (mut (.tail s)) 91)
+          (for i (range (len entries))
+            (before! (mut s) i (.compact opt) level)
+            (unless (template! code d (mut l) (mut s) (get entries i) in opt (+ level 1))
+              (return-from :out false)))
+          (close! (mut s) (len entries) (.compact opt) level false))
+        (= (.op node) q/Object)
+        (let [(mut names) (Vec::new [Value])]
+          (for i (range (.b node))
+            (let [key (q/node code (q/link code (+ (.a node) (* 2 i))))]
+              (unless (and (= (.op key) q/Constant) (= (j/kind (.v key)) j/StringValue))
+                (return-from :out false))
+              (for k (range i)
+                (when (j/equal-text? d (.v key) (get names k)) (return-from :out false)))
+              (Vec::push! (mut names) (.v key))))
+          (let [order (if (.sorted opt) (j/order d names) (Vec::new [i64]))]
+            (Str::push! (mut (.tail s)) 123)
+            (for i (range (.b node))
+              (let [at (if (.sorted opt) (get order i) i)
+                    key (get names at)
+                    expr (q/link code (+ (.a node) (* 2 at) 1))]
+                (before! (mut s) i (.compact opt) level)
+                (name! d (mut s) key (.compact opt))
+                (unless (template! code d (mut l) (mut s) expr in opt (+ level 1))
+                  (return-from :out false))))
+            (close! (mut s) (.b node) (.compact opt) level true)))
+        :else (return-from :out (subtree! d (mut l) (mut s) (resolve code d id in) opt level))))
+    true))
+
+(defn configure! [(code (ref Program))
+                  (plan (ref Plan))
+                  (d (ref Doc))
+                  (opt Options)
+                  (v Value)
+                  (l (mut Layout))
+                  (s (mut Shape))] (-> bool)
+  (block :out
+    (when (= (.mode plan) Pick) (return-from :out true))
+    (when (= (.mode plan) Gather) (return-from :out (.canonical l)))
+    (let [(mut stages) (Vec::new [i64])
+          (mut focus) (Focus :v v :cell -2)]
+      (pipeline! code (.body plan) (mut stages))
+      (for i (range (len stages))
+        (let [id (get stages i)
+              node (q/node code id)
+              op (.op node)]
+          (cond
+            (= op q/Select)
+            (unless (predicate! code d (mut l) (mut s) (.a node) focus) (return-from :out false))
+            (and (or (= op q/Object) (= op q/Array)) (= (+ i 1) (len stages)))
+            (do
+              (set! (.kind s) Construct)
+              (return-from :out (template! code d (mut l) (mut s) id focus opt 0)))
+            (and (or (= op q/Update) (= op q/Assign) (and (>= op q/Inc) (<= op q/Default)))
+                 (= (.cell focus) -2)
+                 (= (+ i 1) (len stages))
+                 (.compact opt)
+                 (not (.sorted opt))
+                 (.canonical l))
+            (let [ref (reference! (mut l) (resolve code d (.a node) focus))
+                  rhs (q/node code (.b node))]
+              (unless (and (>= (.slot ref) 0)
+                           (or (= (.op rhs) q/Constant)
+                               (and (= op q/Update)
+                                    (>= (.op rhs) q/Plus)
+                                    (<= (.op rhs) q/Modulo)
+                                    (= (.a rhs) 0)
+                                    (= (.op (q/node code (.b rhs))) q/Constant))))
+                (return-from :out false))
+              (set! (.kind s) Edit)
+              (set! (.edit s) id)
+              (set! (.leaf s) ref)
+              (return-from :out true))
+            :else
+            (do
+              (set! focus (resolve code d id focus))
+              (when (= (j/kind (.v focus)) j/Missing) (return-from :out false))))))
+      (when (= (.mode plan) Count) (return-from :out true))
+      (when (and (= (.cell focus) -2) (.compact opt) (not (.sorted opt)) (.canonical l))
+        (return-from :out true))
+      (when (j/container? (.v focus))
+        (set! (.kind s) Construct)
+        (return-from :out (subtree! d (mut l) (mut s) focus opt 0)))
+      (set! (.kind s) Scalar)
+      (let [ref (reference! (mut l) focus)]
+        (set! (.leaf s) ref)
+        (valid? ref)))))
+
+(defn train! [(code (ref Program))
+              (plan (mut Plan))
+              (m (ref Machine))
+              (v Value)
+              (base j/Mark)
+              (start i64)
+              (end i64)] (-> void)
+  (when (and (< (.attempts plan) 24)
+             (< (len (.shapes plan)) 8)
+             (<= (len (.nodes code)) 512)
+             (j/container? v))
+    (set! (.attempts plan) (+ (.attempts plan) 1))
+    (let [(mut l) (scan/layout (.cells base) start)]
+      (when (scan/learn! (mut l) (.d m) v end)
+        (let [(mut s)
+                (Shape
+                  :steps (Vec::new [Step])
+                  :tests (Vec::new [Test])
+                  :parts (Vec::new [Part])
+                  :leaf (invalid)
+                  :tail (Str::new))]
+          (when (configure! code plan (.d m) (.. m out opt) v (mut l) (mut s))
+            (while (< (len (.slots plan)) (len (.steps l)))
+              (Vec::push! (mut (.slots plan)) (j/nil)))
+            ; A few recurring orders are cheapest to check in sequence.
+            ; After that, use a member table when the output permits it.
+            (when (and (>= (len (.shapes plan)) 2) (not (.ordered s)))
+              (set! (.members s) (members/compile l (.d m) v)))
+            (set! (.steps s) (replace! (mut (.steps l)) (Vec::new [Step])))
+            (Vec::push! (mut (.shapes plan)) s)))))))
+
+(defn deref [(slots (ref (Vec Value))) (r Ref)] (-> Value)
+  (if (< (.slot r) 0) (.literal r) (get slots (.slot r))))
+
+(defn pass? [(d (mut Doc)) (slots (ref (Vec Value))) (shape (ref Shape))] (-> bool)
+  (block :out
+    (for i (range (len (.tests shape)))
+      (let [test (get (.tests shape) i)
+            left (scan/decode! (mut d) (deref slots (.left test)))]
+        (if (= (.op test) q/Identity)
+            (unless (j/truthy? left) (return-from :out false))
+            (let [right (scan/decode! (mut d) (deref slots (.right test)))]
+              (unless (op/relation (.op test)
+                                   (j/key-ordering d (j/sort-key d left) (j/sort-key d right)))
+                (return-from :out false))))))
+    true))
+
+(defn quoted? :inline (Always) [(v Value)] (-> bool)
+  (or (= (j/kind v) j/StringValue) (= (j/kind v) scan/Escaped) (= (j/kind v) scan/Recode)))
+
+(defn copy-token! [(dst (mut Str)) (d (mut Doc)) (v Value)] (-> void)
+  (if (scan/recode? (j/kind v))
+      (let [value (scan/decode! (mut d) v)]
+        (j/render! d value (mut dst) true false 0))
+      (let [quotes (if (quoted? v) 1 0)]
+        (io/append! (mut dst) (.input d) (- (j/start v) quotes) (+ (j/end v) quotes)))))
+
+(defn emit! [(code (ref Program))
+             (m (mut Machine))
+             (s (ref Shape))
+             (slots (ref (Vec Value)))
+             (lo i64)
+             (hi i64)] (-> void)
+  (block :done
+    (case (.kind s)
+      Whole (io/append! (mut (.. m out bytes)) (.. m d input) lo hi)
+      Scalar
+        (let [v (deref slots (.leaf s))]
+          (if (or (< (.. s leaf slot) 0) (and (.. m out opt raw) (quoted? v)))
+              (let [decoded (scan/decode! (mut (.d m)) v)]
+                (out/write! (mut (.out m)) (.d m) decoded)
+                (return-from :done 0))
+              (copy-token! (mut (.. m out bytes)) (mut (.d m)) v)))
+      Construct
+        (do
+          (for i (range (len (.parts s)))
+            (let [part (Vec::at (.parts s) i)]
+              (io/append! (mut (.. m out bytes)) (.prefix part) 0 (Str::len (.prefix part)))
+              (copy-token! (mut (.. m out bytes)) (mut (.d m)) (get slots (.slot part)))))
+          (io/append! (mut (.. m out bytes)) (.tail s) 0 (Str::len (.tail s))))
+      Edit
+        (let [raw (deref slots (.leaf s))
+              old (scan/decode! (mut (.d m)) raw)
+              node (q/node code (.edit s))
+              expr (q/node code (.b node))
+              rhs (if (= (.op node) q/Update) (j/nil) (.v expr))
+              value (run/replacement! code (mut m) node -1 old rhs)
+              quotes (if (quoted? raw) 1 0)]
+          (when (run/failed? m) (run/report! (mut m)) (return-from :done 0))
+          (io/append! (mut (.. m out bytes)) (.. m d input) lo (- (j/start raw) quotes))
+          (j/render! (.d m) value (mut (.. m out bytes)) true false 0)
+          (io/append! (mut (.. m out bytes)) (.. m d input) (+ (j/end raw) quotes) hi))
+      (run/error! (mut m) "invalid stream operation"))
+    (out/complete! (mut (.out m)) true)
+    0))
+
+(defn remember! [(saved (mut (Vec Str))) (index i64) (text (ref Str)) (lo i64) (hi i64)] (-> void)
+  (when (= index (len saved)) (Vec::push! (mut saved) (Str::new)))
+  (let [target (Vec::at-mut (mut saved) index)]
+    (io/clear! (mut target))
+    (io/append! (mut target) text lo hi)))
+
+(defn pick! [(plan (mut Plan)) (text (ref Str)) (lo i64) (hi i64)] (-> void)
+  (let [at (.index plan)
+        n (.count plan)]
+    (cond
+      (= at -1) (do (set! (.last-lo plan) lo) (set! (.last-hi plan) hi))
+      (< at 0) (remember! (mut (.saved plan)) (% n (- at)) text lo hi)
+      (= at n) (remember! (mut (.saved plan)) 0 text lo hi)
+      :else 0)
+    (set! (.count plan) (+ n 1))))
+
+(defn begin-chunk! [(plan (mut Plan)) (bytes i64)] (-> void)
+  (when (= (.mode plan) Gather)
+    (set! (.packed plan) (Str::with-capacity bytes))))
+
+(defn end-chunk! [(plan (mut Plan)) (text (ref Str))] (-> void)
+  (when (and (= (.mode plan) Gather) (> (len (.ends plan)) 0))
+    ; Keep each batch separately so a large slurp never has to copy its
+    ; previous records into a larger allocation.
+    (let [bytes (replace! (mut (.packed plan)) (Str::new))
+          ends (replace! (mut (.ends plan)) (Vec::new [i64]))]
+      (Vec::push! (mut (.batches plan)) (Batch :bytes bytes :ends ends))))
+  (when (>= (.last-lo plan) 0)
+    (remember! (mut (.saved plan)) 0 text (.last-lo plan) (.last-hi plan))
+    (set! (.last-lo plan) -1)))
+
+(defn exact? [(mode i64) (s (ref Shape))] (-> bool)
+  (or (= mode Gather) (and (= mode Each) (or (= (.kind s) Whole) (= (.kind s) Edit)))))
+
+(defn consume! [(code (ref Program))
+                (plan (mut Plan))
+                (m (mut Machine))
+                (i i64)
+                (start i64)
+                (end i64)] (-> i64)
+  (case (.mode plan)
+    Pick (pick! (mut plan) (.. m d input) start end)
+    Gather
+      (do
+        (io/append! (mut (.packed plan)) (.. m d input) start end)
+        (Vec::push! (mut (.ends plan)) (Str::len (.packed plan))))
+    (let [shape (Vec::at (.shapes plan) i)]
+      (when (= (.mode plan) Each) (set! (.. m out error) 0))
+      (when (pass? (mut (.d m)) (.slots plan) shape)
+        (if (= (.mode plan) Count)
+            (set! (.count plan) (+ (.count plan) 1))
+            (emit! code (mut m) shape (.slots plan) start end)))))
+  end)
+
+(defn fast! [(code (ref Program)) (plan (mut Plan)) (m (mut Machine)) (start i64)] (-> i64)
+  (let [(mut index) (.flex plan)
+        (mut end) -1]
+    ; Try the member table first while successive rows keep permuting.
+    (when (>= index 0)
+      (let [s (Vec::at (.shapes plan) index)]
+        (set! end
+              (members/scan! (.members s)
+                             (.. m d input)
+                             start
+                             (mut (.slots plan))
+                             (exact? (.mode plan) s)))))
+    (when (< end 0)
+      (for i (range (len (.shapes plan)))
+        (let [s (Vec::at (.shapes plan) i)
+              canonical (exact? (.mode plan) s)
+              ordered (scan/scan! (.steps s) (.. m d input) start (mut (.slots plan)) canonical)]
+          (set! end
+                (if (or (>= ordered 0) (= (.flex plan) i) (= (len (.. s members bodies)) 0))
+                    ordered
+                    (members/scan! (.members s) (.. m d input) start (mut (.slots plan)) canonical)))
+          (when (>= end 0)
+            (set! index i)
+            (set! (.flex plan) (if (< ordered 0) i -1))
+            (break)))))
+    (if (< end 0) -1 (consume! code (mut plan) (mut m) index start end))))
+
+(defn slow! [(code (ref Program))
+             (plan (mut Plan))
+             (m (mut Machine))
+             (v Value)
+             (base j/Mark)
+             (start i64)
+             (end i64)] (-> void)
+  (when (and (< (+ end 16) (Str::len (.. m d input))) (not (out/styled? (.. m out opt))))
+    (train! code (mut plan) m v base start end))
+  (case (.mode plan)
+    Pick (pick! (mut plan) (.. m d input) start end)
+    Gather
+      (do
+        (j/render! (.d m) v (mut (.packed plan)) true false 0)
+        (Vec::push! (mut (.ends plan)) (Str::len (.packed plan))))
+    Count
+      (if (= (.body plan) 0)
+          (set! (.count plan) (+ (.count plan) 1))
+          (let [lo (len (.values m))]
+            (run/run! code (mut m) (.body plan) v -1 run/Collect)
+            (set! (.count plan) (+ (.count plan) (- (len (.values m)) lo)))
+            (j/trim! (mut (.values m)) lo)
+            (run/report! (mut m))))
+    (run/process! code (mut m) (.body plan) v)))
+
+;;; Retaining output until the entire slurp is valid also avoids emitting a
+;;; partial array on a late parse error. The offsets permit either direction.
+(defn write-array! [(plan (ref Plan)) (out (mut Output))] (-> void)
+  (let [blocks (len (.batches plan))
+        reverse (.reverse plan)]
+    (Str::push! (mut (.bytes out)) 91)
+    (for block-id (range blocks)
+      (when (.failed out) (break))
+      (let [batch (Vec::at (.batches plan) (if reverse (- blocks 1 block-id) block-id))
+            n (len (.ends batch))]
+        (for i (range n)
+          (when (.failed out) (break))
+          (let [k (if reverse (- n 1 i) i)
+                lo (if (= k 0) 0 (get (.ends batch) (- k 1)))
+                hi (get (.ends batch) k)]
+            (when (or (> block-id 0) (> i 0)) (Str::push! (mut (.bytes out)) 44))
+            (io/append! (mut (.bytes out)) (.bytes batch) lo hi)
+            (when (>= (Str::len (.bytes out)) 65536) (out/flush! (mut out)))))))
+    (Str::push! (mut (.bytes out)) 93)
+    (out/complete! (mut out) true)))
+
+(defn finish! [(code (ref Program)) (plan (mut Plan)) (m (mut Machine))] (-> void)
+  (when (and (= (.. m out error) 0) (not (.. m out failed)))
+    (case (.mode plan)
+      Gather (write-array! plan (mut (.out m)))
+      Count (out/write! (mut (.out m)) (.d m) (j/integer (.count plan)))
+      Pick
+        (let [at (.index plan)
+              count (.count plan)
+              missing (or (>= at count) (< at (- count)))
+              index (if (< at 0) (% count (- at)) 0)
+              value
+                (if missing
+                    (j/nil)
+                    (j/external! (mut (.d m)) (Str::copy (Vec::at (.saved plan) index)) false))]
+          (if (= (j/kind value) j/Missing)
+              (out/error! (mut (.out m)) 5 (Str::from "parse error: invalid JSON"))
+              (run/process! code (mut m) (.body plan) value)))
+      0)))

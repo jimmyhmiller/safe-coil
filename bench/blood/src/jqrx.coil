@@ -1,0 +1,219 @@
+;;; The shared regular expression engine works in byte ranges. jq exposes
+;;; offsets in Unicode scalars, and names the captures in replacement filters.
+(module race.jqrx)
+(import "race.regex" :as rx)
+(import "race.jqtext" :as t)
+(import "race.jqsyntax" :as q)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [replace!])
+
+(defstruct Cache [(pattern Str) (flags Str) (compiled (Vec rx/Regex))])
+
+(defstruct Hit [(start i64) (end i64) (value Value)])
+
+(defn cache [] (-> Cache)
+  (Cache
+    :pattern (Str::new)
+    :flags (Str::new)
+    :compiled (Vec::new [rx/Regex])))
+
+(defn has? [(s (ref Str)) (flag u8)] (-> bool)
+  (block :out
+    (for i (range (Str::len s))
+      (when (= (Str::byte s i) flag) (return-from :out true)))
+    false))
+
+(defn prepare! [(cache (mut Cache)) (pattern (ref Str)) (flags (ref Str))] (-> (Result bool Str))
+  (block :out
+    (when (and (> (len (.compiled cache)) 0) (= (.pattern cache) pattern) (= (.flags cache) flags))
+      (return-from :out (Ok true)))
+    (for i (range (Str::len flags))
+      (let [c (Str::byte flags i)]
+        (unless (or (= c 103)
+                    (= c 105)
+                    (= c 109)
+                    (= c 110)
+                    (= c 112)
+                    (= c 115)
+                    (= c 120)
+                    (= c 108))
+          (let [(mut message) (Str::from "Invalid regular expression flag ")]
+            (Str::push! (mut message) c)
+            (return-from :out (Err message))))))
+    (let [(mut source) (Str::new)]
+      (when (has? flags 120) (Str::push-text! (mut source) "(?x)"))
+      (Str::append! (mut source) pattern)
+      (match (rx/compile-with source
+                              (has? flags 105)
+                              false
+                              (or (has? flags 109) (has? flags 112))
+                              false
+                              (has? flags 108)
+                              true
+                              false
+                              false)
+        (None [] (Err (Str::from "Invalid regular expression")))
+        (Some [re]
+              (Vec::clear! (mut (.compiled cache)))
+              (Vec::push! (mut (.compiled cache)) re)
+              (set! (.pattern cache) (Str::copy pattern))
+              (set! (.flags cache) (Str::copy flags))
+              (Ok true))))))
+
+(defn add! [(d (mut Doc)) (label (slice u8)) (v Value)] (-> void)
+  (let [key (j/literal! (mut d) label)]
+    (j/push! (mut d) key)
+    (j/push! (mut d) v)))
+
+(defn details! [(d (mut Doc))
+                (text Value)
+                (m rx/Match)
+                (offset i64)
+                (name Value)
+                (captures Value)] (-> Value)
+  (let [base (j/begin d)]
+    (add! (mut d) "offset" (j/integer offset))
+    (if (< (.start m) 0)
+        (do
+          (add! (mut d) "string" (j/nil))
+          (add! (mut d) "length" (j/integer 0)))
+        (let [n (t/chars (j/text d text) (.start m) (.end m))
+              part (j/chunk text (- (.start m) (j/start text)) (- (.end m) (j/start text)))]
+          (add! (mut d) "length" (j/integer n))
+          (add! (mut d) "string" part)))
+    (if (= (j/kind captures) j/Missing)
+        (add! (mut d) "name" name)
+        (add! (mut d) "captures" captures))
+    (j/finish! (mut d) j/Object base)))
+
+(defn result! [(d (mut Doc))
+               (op i64)
+               (text Value)
+               (re (ref rx/Regex))
+               (m rx/Match)
+               (offset i64)] (-> Value)
+  (block
+    :out
+      (let [count (rx/group-count re)
+            base (j/begin d)
+            (mut groups) (j/object d)]
+        (when (or (= op q/Test) (= op q/Splits)) (return-from :out (j/yes true)))
+        (when (and (= op q/Scan) (= count 0))
+          (return-from :out (j/chunk text (- (.start m) (j/start text)) (- (.end m) (j/start text)))))
+        (for i (range 1 (+ count 1))
+          (let [group (rx/capture re i)
+                name (rx/group-name re i)
+                key (if (> (Str::len name) 0) (j/string! (mut d) name) (j/nil))
+                value
+                  (if (< (.start group) 0)
+                      (j/nil)
+                      (j/chunk text (- (.start group) (j/start text)) (- (.end group) (j/start text))))]
+            (cond
+              (= op q/Match)
+              (let [at
+                      (cond
+                        (< (.start group) 0) -1
+                        (< (.start group) (.start m))
+                        (- offset (t/chars (j/text d text) (.start group) (.start m)))
+                        :else (+ offset (t/chars (j/text d text) (.start m) (.start group))))
+                    info (details! (mut d) text group at key (j/missing))]
+                (j/push! (mut d) info))
+              (= op q/Scan) (j/push! (mut d) value)
+              (> (Str::len name) 0) (j/put! (mut d) (mut groups) key value)
+              :else 0)))
+        (cond
+          (= op q/Match)
+          (let [caps (j/finish! (mut d) j/Array base)]
+            (details! (mut d) text m offset (j/nil) caps))
+          (= op q/Scan) (j/finish! (mut d) j/Array base)
+          :else (j/finish! (mut d) j/Object base)))))
+
+;;; A search owns its compiled expression while suspended. A replacement
+;;; filter, or a pipe after a hit, can start a nested search independently.
+(defstruct Search
+  [(owner Cache)
+   (op i64)
+   (text Value)
+   (global bool)
+   (nonempty bool)
+   (pos i64)
+   (counted i64)
+   (offset i64 :default 0)])
+
+(defn start! [(store (mut Cache)) (d (ref Doc)) (op i64) (text Value) (pattern Value) (modifiers Value)]
+  (-> (Result Search Str))
+  (block :out
+    (unless (= (j/kind text) j/StringValue)
+      (return-from :out (Err (str-of "{} cannot be matched against a regex" (j/article text)))))
+    (unless (= (j/kind pattern) j/StringValue)
+      (return-from :out (Err (str-of "Regex must be a string, not {}" (j/article pattern)))))
+    (unless (or (= (j/kind modifiers) j/StringValue) (= (j/kind modifiers) j/Null))
+      (return-from :out (Err (str-of "Regex flags must be a string, not {}" (j/article modifiers)))))
+    (let [source (j/extract d pattern)
+          flags (if (= (j/kind modifiers) j/Null) (Str::new) (j/extract d modifiers))
+          global (or (= op q/Gsub) (= op q/Splits) (= op q/Scan) (and (!= op q/Test) (has? flags 103)))]
+      (match (prepare! (mut store) source flags)
+        (Err [msg] (Err msg))
+        (Ok [_]
+            (Ok (Search
+                  :owner (replace! (mut store) (cache))
+                  :op op
+                  :text text
+                  :global global
+                  :nonempty (has? flags 110)
+                  :pos (j/start text)
+                  :counted (j/start text))))))))
+
+(defn release! [(store (mut Cache)) (search (mut Search))] (-> void)
+  (set! store (replace! (mut (.owner search)) (cache))))
+
+(defn next! [(search (mut Search)) (d (mut Doc))] (-> (Result Hit Str))
+  (block
+    :out
+      (let [text (.text search)
+            start (j/start text)
+            end (j/end text)]
+        (while (<= (.pos search) end)
+          (let [m
+                  (rx/search! (mut (Vec::at-mut (mut (.. search owner compiled)) 0))
+                              (j/text d text)
+                              start
+                              end
+                              (.pos search))]
+            (when (rx/exhausted? (Vec::at (.. search owner compiled) 0))
+              (return-from :out (Err (Str::from "regex search budget exhausted"))))
+            (when (< (.start m) 0) (break))
+            (let [empty (= (.start m) (.end m))]
+              ; The next search can match the empty string at the end of
+              ; a nonempty hit. Advance one scalar only after an empty hit.
+              (set! (.pos search)
+                    (cond
+                      (not empty) (.end m)
+                      (= (.end m) end) (+ end 1)
+                      :else (t/advance (j/text d text) (.end m) end 1)))
+              (unless (and empty (.nonempty search))
+                (when (= (.op search) q/Match)
+                  (set! (.offset search)
+                        (+ (.offset search)
+                           (t/chars (j/text d text) (.counted search) (.start m))))
+                  (set! (.counted search) (.start m)))
+                (unless (.global search) (set! (.pos search) (+ end 1)))
+                (let [value
+                        (result! (mut d)
+                                 (.op search)
+                                 text
+                                 (Vec::at (.. search owner compiled) 0)
+                                 m
+                                 (.offset search))]
+                  (return-from
+                    :out
+                      (Ok (Hit
+                            :start (- (.start m) start)
+                            :end (- (.end m) start)
+                            :value value))))))))
+        (Ok (Hit
+              :start -1
+              :end -1
+              :value (j/missing))))))

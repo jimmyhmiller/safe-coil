@@ -1,0 +1,271 @@
+;;; Darwin file-system adapter. Name scans use dirent64. For metadata
+;;; the kernel packs the requested attributes in bulk. The scanner sees
+;;; checked byte offsets into an owned buffer, never pointers into readdir.
+(module race.darwin)
+
+(export Attributes
+        request
+        Directory
+        open-directory
+        open-child
+        parent-limit
+        open-relative
+        names!
+        batch
+        buffer
+        info!
+        u32-at
+        i64-at
+        current-dir
+        change-dir!
+        absolute
+        now-ns
+        unix-seconds
+        cpus
+        last-error)
+
+(import "race.io" :as io)
+(import "safe.core" :use [unsafe stop-range])
+(import "safe.str" :use [Str StrIn])
+(import "coil.libc" :as libc :use [Timespec])
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.mem" :as mem)
+(import "coil.fs" :as fs)
+(import "coil.primitive" :as primitive)
+
+;;; sys/attr.h lists a 16-bit bitmapcount and a zero 16-bit reserved
+;;; field, then five 32-bit attribute masks.
+(defstruct Attributes
+  [(count u16)
+   (reserved u16)
+   (common u32)
+   (vol u32)
+   (dir u32)
+   (file u32)
+   (fork u32)])
+
+(extern getattrlistbulk :cc (cc/C) [i32 (ptr Attributes) (ptr u8) u64 u64] (-> i32))
+
+(extern __getdirentries64 :cc (cc/C) [i32 (ptr u8) u64 (ptr i64)] (-> i64))
+
+(extern getattrlist :cc (cc/C) [(ptr i8) (ptr Attributes) (ptr u8) u64 u32] (-> i32))
+
+(extern realpath :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern sysctlbyname :cc (cc/C) [(ptr i8) (ptr i32) (ptr u64) (ptr i8) u64] (-> i32))
+
+(extern getdtablesize :cc (cc/C) [] (-> i32))
+
+(defn cpus [] (-> i64)
+  (unsafe (let [(mut n) (cast i32 1)
+                (mut size) (cast u64 4)]
+            (if (= 0 (sysctlbyname c"hw.logicalcpu" (mut n) (mut size) (primitive/cast (ptr i8) 0) 0))
+                (cast i64 n)
+                1))))
+
+(defn time-ns [(clock i32)] (-> i64)
+  (unsafe (let [(mut t) (Timespec :sec 0 :nsec 0)]
+            (if (= (libc/clock_gettime clock (mut t)) 0)
+                (+ (* (.sec t) 1000000000) (.nsec t))
+                0))))
+
+(defn now-ns [] (-> i64)
+  (time-ns 6))
+
+(defn unix-seconds [] (-> i64)
+  (/ (time-ns 0) 1000000000))
+
+(defn last-error [] (-> Str)
+  (unsafe (Str::from (cast (slice u8) (os/errno-message (os/errno))))))
+
+(defn ptr :inline (Always) [(s (ref Str))] (-> (ptr u8))
+  (unsafe (data (.items (.bytes (.in s))))))
+
+(defn path-z [(path (ref Str))] (-> Str)
+  (let [n (Str::len path)
+        (mut z) (Str::with-capacity (+ n 1))]
+    ; An embedded NUL is an invalid path, so hand the kernel an empty name.
+    (when (= (io/find-byte path 0 n 0) n) (io/append! (mut z) path 0 n))
+    (Str::push! (mut z) 0)
+    z))
+
+(defn current-dir [] (-> (Option Str))
+  (unsafe (let [(mut s) (Str::with-capacity 4096)
+                value (libc/getcwd (primitive/cast (ptr i8) (ptr s)) 4096)]
+            (if (= 0 (primitive/cast i64 value))
+                (None [Str])
+                (do
+                  (set! (.count (.bytes (.in s))) (cast i64 (libc/strlen value)))
+                  (Some s))))))
+
+(defn change-dir! [(path (ref Str))] (-> bool)
+  (let [z (path-z path)]
+    (unsafe (= (libc/chdir (primitive/cast (ptr i8) (ptr z))) 0))))
+
+;;; Darwin realpath uses at most PATH_MAX (1024) bytes in a caller buffer.
+(defn absolute [(path (ref Str))] (-> (Option Str))
+  (unsafe (let [z (path-z path)
+                (mut s) (Str::with-capacity 1024)
+                value (realpath (primitive/cast (ptr i8) (ptr z)) (primitive/cast (ptr i8) (ptr s)))]
+            (if (= 0 (primitive/cast i64 value))
+                (None [Str])
+                (do
+                  (set! (.count (.bytes (.in s))) (cast i64 (libc/strlen value)))
+                  (Some s))))))
+
+(defstruct Directory [(fd i32)])
+
+(impl Drop Directory
+  (drop [(dir (mut Directory))] (-> void)
+    (unsafe (libc/close (.fd dir)) 0)))
+
+;;; Only low-numbered descriptors can stay open for queued descendants.
+;;; Leave at least three quarters of the soft limit available to workers.
+(defn parent-limit [] (-> i64)
+  (let [n (/ (cast i64 (unsafe (getdtablesize))) 4)]
+    (if (> n 256) 256 n)))
+
+(defn open-from [(parent i32) (path (ref Str)) (base i64) (follow bool)] (-> (Option Directory))
+  (let [end (Str::len path)
+        n (- end base)
+        flags (| fs/O_DIRECTORY (| fs/O_CLOEXEC (if follow 0 fs/O_NOFOLLOW)))]
+    (if (or (< base 0) (<= n 0) (>= n 1024) (< (io/find-byte path base end 0) end))
+        (None [Directory])
+        (let [fd
+                (unsafe (let [buf (primitive/alloc-stack (array u8 1024))
+                              p (primitive/cast (ptr u8) buf)
+                              ; A trailing slash would cause O_NOFOLLOW to apply to
+                              ; an empty final component instead of the directory.
+                              len (if (and (> n 1) (= (Str::byte path (- end 1)) 47)) (- n 1) n)]
+                          (mem/copy p (primitive/index (ptr path) base) len)
+                          (store! (primitive/index p len) 0)
+                          (if (< parent 0)
+                              (libc/open (primitive/cast (ptr i8) p) (cast i32 flags) 0)
+                              (libc/openat parent (primitive/cast (ptr i8) p) (cast i32 flags) 0))))]
+          (if (< fd 0) (None [Directory]) (Some (Directory :fd fd)))))))
+
+(defn open-directory [(path (ref Str)) (follow bool)] (-> (Option Directory))
+  (open-from -1 path 0 follow))
+
+(defn open-child [(parent (ref Directory)) (path (ref Str)) (base i64) (follow bool)]
+  (-> (Option Directory))
+  (open-from (.fd parent) path base follow))
+
+;;; The walker already holds the directory open. Only copy the final
+;;; component for openat, with room for the trailing zero (PATH_MAX).
+(defn open-relative [(dir (ref Directory)) (path (ref Str)) (base i64)] (-> (Option io/Input))
+  (let [end (Str::len path)
+        n (- end base)]
+    (if (or (< base 0)
+            (<= n 0)
+            (>= n 1024)
+            (< (io/find-byte path base end 0) end)
+            (< (io/find-byte path base end 47) end))
+        (None [io/Input])
+        (let [fd
+                (unsafe (let [buf (primitive/alloc-stack (array u8 1024))
+                              p (primitive/cast (ptr u8) buf)]
+                          (mem/copy p (primitive/index (ptr path) base) n)
+                          (store! (primitive/index p n) 0)
+                          (libc/openat (.fd dir)
+                                       (primitive/cast (ptr i8) p)
+                                       (cast i32 (| fs/O_RDONLY fs/O_CLOEXEC))
+                                       0)))]
+          (if (< fd 0)
+              (None [io/Input])
+              (Some (io/Input
+                      :fd (cast i64 fd)
+                      :owned true
+                      :pending (Str::new)
+                      :done false)))))))
+
+;;; Preinitialize once. Padding between kernel records must never expose
+;;; uninitialized storage, even if a client inspects the complete buffer.
+(defn buffer [(size i64)] (-> Str)
+  (when (or (< size 1024) (> size 16777216)) (stop-range 0 size 16777216))
+  (let [(mut s) (Str::with-capacity size)]
+    (unsafe (mem/zero (ptr s) size))
+    (set! (.count (.bytes (.in s))) size)
+    s))
+
+(defn request [(common u32) (dir u32) (file u32)] (-> Attributes)
+  (Attributes
+    :count 5
+    :reserved 0
+    :common common
+    :vol 0
+    :dir dir
+    :file file
+    :fork 0))
+
+(defn space! [(data (mut Str)) (start i64)] (-> i64)
+  (when (or (< start 0) (> start (Str::len data)))
+    (stop-range start start (Str::len data)))
+  ; A full directory can span many batches. Keep prior records in place
+  ; so their names can be interpreted after loading directory-local rules.
+  (when (< (- (Str::len data) start) 4096)
+    (let [old (Str::len data)
+          extra (if (< old 65536) 65536 old)]
+      (when (> old 4611686018427387903) (stop-range 0 old 4611686018427387903))
+      (StrIn::reserve! (mut (.in data)) extra)
+      (unsafe (mem/zero (primitive/index (ptr data) old) extra))
+      (set! (.count (.bytes (.in data))) (+ old extra))))
+  (let [space (- (Str::len data) start)]
+    (if (> space 131072) 131072 space)))
+
+;;; Darwin's extended getdirentries64 ABI reserves the last four bytes
+;;; of a buffer >= 1024 bytes for flags. An EOF flag saves a second trip
+;;; into the kernel. Older implementations can just return zero bytes.
+(defn names! [(dir (ref Directory)) (data (mut Str))] (-> i64)
+  (let [(mut at) 0
+        (mut offset) 0]
+    (loop (let [capacity (space! (mut data) at)
+                flags (- (+ at capacity) 4)
+                n
+                  (unsafe (mem/zero (primitive/index (ptr data) flags) 4)
+                          (__getdirentries64 (.fd dir)
+                                             (primitive/index (ptr data) at)
+                                             (cast u64 capacity)
+                                             (mut offset)))]
+            (cond
+              (< n 0) (unless (= (os/errno) 4) (break -1))
+              (= n 0) (break at)
+              (> n capacity) (break -1)
+              :else
+              (do
+                (set! at (+ at n))
+                (when (and (<= at flags) (!= (& (u32-at data flags) 1) 0))
+                  (break at))))))))
+
+;;; FSOPT_PACK_INVAL_ATTRS keeps the requested fields at fixed offsets.
+(defn batch [(dir (ref Directory)) (data (mut Str)) (start i64) (requested Attributes)] (-> i64)
+  (let [nbytes (space! (mut data) start)
+        (mut a) requested]
+    (unsafe (loop (let [n
+                          (getattrlistbulk (.fd dir)
+                                           (mut a)
+                                           (primitive/index (ptr data) start)
+                                           (cast u64 nbytes)
+                                           8)]
+                    (when (or (>= n 0) (!= (os/errno) 4)) (break (cast i64 n))))))))
+
+(defn info! [(path (ref Str)) (data (mut Str)) (requested Attributes) (follow bool)] (-> bool)
+  (unsafe (let [z (path-z path)
+                (mut a) requested]
+            (= 0
+               (getattrlist (primitive/cast (ptr i8) (ptr z))
+                            (mut a)
+                            (ptr data)
+                            (cast u64 (Str::len data))
+                            (if follow 8 9))))))
+
+;;; Record offsets have four-byte alignment. Copy into an aligned value.
+(defn u32-at :inline (Always) [(data (ref Str)) (i i64)] (-> i64)
+  (when (or (< i 0) (> i (- (Str::len data) 4))) (stop-range i (+ i 4) (Str::len data)))
+  (let [(mut v) (cast u32 0)]
+    (unsafe (mem/copy (primitive/cast (ptr u8) (mut v)) (primitive/index (ptr data) i) 4))
+    (cast i64 v)))
+
+(defn i64-at :inline (Always) [(data (ref Str)) (i i64)] (-> i64)
+  (cast i64 (io/word data i)))

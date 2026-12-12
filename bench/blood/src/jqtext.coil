@@ -1,0 +1,399 @@
+;;; Byte ranges, UTF-8, JSON quoting, and the two number spellings jq uses.
+(module race.jqtext)
+(import "safe.str" :use [Str str-of])
+(import "safe.core" :use [size nth])
+(import "race.io" :as io)
+(import "coil.primitive" :as p)
+
+(defn digit? :inline (Always) [(c u8)] (-> bool)
+  (and (>= c 48) (<= c 57)))
+
+(defn space? :inline (Always) [(c u8)] (-> bool)
+  (or (= c 32) (= c 10) (= c 13) (= c 9)))
+
+(defn skip :inline (Always) [(s (ref Str)) (pos i64)] (-> i64)
+  (let [(mut i) pos]
+    (while (and (< i (Str::len s)) (space? (Str::byte s i)))
+      (set! i (+ i 1)))
+    i))
+
+(defn bom [(s (ref Str))] (-> i64)
+  (if (and (>= (Str::len s) 3)
+           (= (Str::byte s 0) 239)
+           (= (Str::byte s 1) 187)
+           (= (Str::byte s 2) 191))
+      3
+      0))
+
+(defn part [(s (ref Str)) (lo i64) (hi i64)] (-> Str)
+  (let [(mut text) (Str::with-capacity (- hi lo))]
+    (io/append! (mut text) s lo hi)
+    text))
+
+(defn matches? :inline (Always) [(s (ref Str)) (lo i64) (text (slice u8))] (-> bool)
+  (block :out
+    (when (> (+ lo (size text)) (Str::len s)) (return-from :out false))
+    (for i (range (size text))
+      (unless (= (Str::byte s (+ lo i)) (nth text i)) (return-from :out false)))
+    true))
+
+(defn same? [(a (ref Str)) (x i64) (b (ref Str)) (y i64) (n i64)] (-> bool)
+  (block :out
+    (let [(mut i) 0]
+      (while (<= (+ i 8) n)
+        (unless (= (io/word a (+ x i)) (io/word b (+ y i))) (return-from :out false))
+        (set! i (+ i 8)))
+      (while (< i n)
+        (unless (= (Str::byte a (+ x i)) (Str::byte b (+ y i))) (return-from :out false))
+        (set! i (+ i 1))))
+    true))
+
+(defn compare [(a (ref Str)) (x i64) (n i64) (b (ref Str)) (y i64) (m i64)] (-> i64)
+  (block :order
+    (for i (range (if (< n m) n m))
+      (let [left (Str::byte a (+ x i))
+            right (Str::byte b (+ y i))]
+        (unless (= left right) (return-from :order (- (cast i64 left) (cast i64 right))))))
+    (- n m)))
+
+;;; FNV-1a uses multiplication modulo 2^64. The table keeps the low bits.
+(defn hash-bytes [(s (ref Str)) (lo i64) (hi i64)] (-> i64)
+  (let [(mut h) (cast u64 0xcbf29ce484222325)]
+    (for i (range lo hi)
+      (set! h (p/imul (p/ixor h (cast u64 (Str::byte s i))) 1099511628211)))
+    (cast i64 h)))
+
+;;; Decode one Unicode scalar. A negative result gives the byte length
+;;; of the maximal invalid subpart. JSON rejects it and raw input replaces
+;;; just that subpart with a single replacement character.
+(defn scalar [(s (ref Str)) (i i64) (end i64)] (-> i64)
+  (block
+    :out
+      (let [a (cast i64 (Str::byte s i))]
+        (when (< a 128) (return-from :out a))
+        (when (or (< a 194) (> a 244) (>= (+ i 1) end)) (return-from :out -1))
+        (let [b (- (cast i64 (Str::byte s (+ i 1))) 128)]
+          (when (or (< b 0) (> b 63)) (return-from :out -1))
+          (when (< a 224) (return-from :out (+ (* (- a 192) 64) b)))
+          ; Reject overlong sequences, surrogate encodings and values above U+10FFFF.
+          (when (or (and (= a 224) (< b 32))
+                    (and (= a 237) (>= b 32))
+                    (and (= a 240) (< b 16))
+                    (and (= a 244) (>= b 16)))
+            (return-from :out -1))
+          (when (>= (+ i 2) end) (return-from :out -2))
+          (let [c (- (cast i64 (Str::byte s (+ i 2))) 128)]
+            (when (or (< c 0) (> c 63)) (return-from :out -2))
+            (when (< a 240) (return-from :out (+ (* (- a 224) 4096) (* b 64) c)))
+            (when (>= (+ i 3) end) (return-from :out -3))
+            (let [d (- (cast i64 (Str::byte s (+ i 3))) 128)]
+              (if (or (< d 0) (> d 63)) -3 (+ (* (- a 240) 262144) (* b 4096) (* c 64) d))))))))
+
+(defn width :inline (Always) [(x i64)] (-> i64)
+  (cond (< x 0) (- x) (< x 128) 1 (< x 2048) 2 (< x 65536) 3 :else 4))
+
+(defn continuation! [(out (mut Str)) (n i64)] (-> void)
+  (Str::push! (mut out) (cast u8 (+ 128 (% n 64)))))
+
+(defn put-scalar! [(out (mut Str)) (x i64)] (-> void)
+  (cond
+    (or (< x 0) (> x 1114111) (and (>= x 55296) (<= x 57343))) (Str::push-text! (mut out) "\xFFFD;")
+    (< x 128) (Str::push! (mut out) (cast u8 x))
+    :else
+    (do
+      (cond
+        (< x 2048) (Str::push! (mut out) (cast u8 (+ 192 (/ x 64))))
+        (< x 65536)
+        (do
+          (Str::push! (mut out) (cast u8 (+ 224 (/ x 4096))))
+          (continuation! (mut out) (/ x 64)))
+        :else
+        (do
+          (Str::push! (mut out) (cast u8 (+ 240 (/ x 262144))))
+          (continuation! (mut out) (/ x 4096))
+          (continuation! (mut out) (/ x 64))))
+      (continuation! (mut out) x))))
+
+(defn valid? [(s (ref Str)) (lo i64) (hi i64)] (-> bool)
+  (block :out
+    (let [(mut i) lo]
+      (while (< i hi)
+        (if (< (Str::byte s i) 128)
+            (set! i (+ i 1))
+            (let [x (scalar s i hi)]
+              (when (< x 0) (return-from :out false))
+              (set! i (+ i (width x)))))))
+    true))
+
+(defn chars [(s (ref Str)) (lo i64) (hi i64)] (-> i64)
+  (let [(mut n) 0]
+    (for i (range lo hi)
+      (let [b (Str::byte s i)]
+        (when (or (< b 128) (>= b 192)) (set! n (+ n 1)))))
+    n))
+
+(defn advance [(s (ref Str)) (lo i64) (hi i64) (n i64)] (-> i64)
+  (let [(mut i) lo
+        (mut left) n]
+    (while (and (< i hi) (> left 0))
+      (let [b (Str::byte s i)]
+        (set! i (+ i (cond (< b 128) 1 (< b 224) 2 (< b 240) 3 :else 4)))
+        (set! left (- left 1))))
+    (if (> i hi) hi i)))
+
+(defn hex-value [(c u8)] (-> i64)
+  (cond
+    (digit? c) (- (cast i64 c) 48)
+    (and (>= c 65) (<= c 70)) (- (cast i64 c) 55)
+    (and (>= c 97) (<= c 102)) (- (cast i64 c) 87)
+    :else -1))
+
+(defn hex4 [(s (ref Str)) (i i64) (end i64)] (-> i64)
+  (block :out
+    (when (> (+ i 4) end) (return-from :out -1))
+    (let [(mut n) 0]
+      (for k (range i (+ i 4))
+        (let [c (hex-value (Str::byte s k))]
+          (when (< c 0) (return-from :out -1))
+          (set! n (+ (* n 16) c))))
+      n)))
+
+;;; Validate a Unicode escape at its backslash. A supplementary scalar
+;;; consumes two escapes, an ordinary scalar consumes one.
+(defn unicode-escape [(s (ref Str)) (at i64) (end i64)] (-> i64)
+  (block
+    :out
+      (let [x (hex4 s (+ at 2) end)]
+        (when (or (< x 0) (and (>= x 56320) (<= x 57343))) (return-from :out -1))
+        (unless (and (>= x 55296) (< x 56320)) (return-from :out x))
+        (unless (and (<= (+ at 12) end) (matches? s (+ at 6) "\\u")) (return-from :out -1))
+        (let [y (hex4 s (+ at 8) end)]
+          (if (or (< y 56320) (> y 57343)) -1 (+ 65536 (* 1024 (- x 55296)) (- y 56320)))))))
+
+(defn escape-size :inline (Always) [(scalar i64)] (-> i64)
+  (if (< scalar 65536) 6 12))
+
+;;; Decode an escape at the backslash, returning the next byte or -1.
+(defn escape! [(s (ref Str)) (at i64) (end i64) (out (mut Str))] (-> i64)
+  (block :out
+    (when (>= (+ at 1) end) (return-from :out -1))
+    (let [c (cast i64 (Str::byte s (+ at 1)))]
+      (if (= c 117)
+          (let [x (unicode-escape s at end)]
+            (when (< x 0) (return-from :out -1))
+            (put-scalar! (mut out) x)
+            (+ at (escape-size x)))
+          (let [x (case c 34 34 47 47 92 92 98 8 102 12 110 10 114 13 116 9 -1)]
+            (when (< x 0) (return-from :out -1))
+            (Str::push! (mut out) (cast u8 x))
+            (+ at 2))))))
+
+(defn escaped-byte! [(out (mut Str)) (c u8)] (-> void)
+  (case (cast i64 c)
+    34 (Str::push-text! (mut out) "\\\"")
+    92 (Str::push-text! (mut out) "\\\\")
+    8 (Str::push-text! (mut out) "\\b")
+    9 (Str::push-text! (mut out) "\\t")
+    10 (Str::push-text! (mut out) "\\n")
+    12 (Str::push-text! (mut out) "\\f")
+    13 (Str::push-text! (mut out) "\\r")
+    (do
+      (Str::push-text! (mut out) "\\u00")
+      (Str::push! (mut out) (nth "0123456789abcdef" (/ (cast i64 c) 16)))
+      (Str::push! (mut out) (nth "0123456789abcdef" (% (cast i64 c) 16))))))
+
+(defn quote! [(out (mut Str)) (text (ref Str)) (lo i64) (hi i64)] (-> void)
+  (Str::push! (mut out) 34)
+  (let [(mut start) lo]
+    (for i (range lo hi)
+      (let [c (Str::byte text i)]
+        (when (or (= c 34) (= c 92) (< c 32) (= c 127))
+          (io/append! (mut out) text start i)
+          (escaped-byte! (mut out) c)
+          (set! start (+ i 1)))))
+    (io/append! (mut out) text start hi))
+  (Str::push! (mut out) 34))
+
+(defn escaped-unit! [(out (mut Str)) (x i64)] (-> void)
+  (Str::push-text! (mut out) "\\u")
+  (for i (range 4)
+    (let [digit (& (>> x (* 4 (- 3 i))) 15)]
+      (Str::push! (mut out) (nth "0123456789abcdef" digit)))))
+
+(defn quote-ascii! [(out (mut Str)) (text (ref Str)) (lo i64) (hi i64)] (-> void)
+  (Str::push! (mut out) 34)
+  (let [(mut i) lo]
+    (while (< i hi)
+      (let [x (scalar text i hi)]
+        (cond
+          (< x 0) (escaped-unit! (mut out) 0xfffd)
+          (or (= x 34) (= x 92) (< x 32) (= x 127)) (escaped-byte! (mut out) (cast u8 x))
+          (< x 128) (Str::push! (mut out) (cast u8 x))
+          (< x 65536) (escaped-unit! (mut out) x)
+          :else
+          (do
+            (escaped-unit! (mut out) (+ 0xd800 (/ (- x 65536) 1024)))
+            (escaped-unit! (mut out) (+ 0xdc00 (% (- x 65536) 1024)))))
+        (set! i (+ i (width x))))))
+  (Str::push! (mut out) 34))
+
+;;; A validated JSON number ends here, or -1 if the token is malformed.
+(defn number-end [(s (ref Str)) (start i64) (end i64)] (-> i64)
+  (block
+    :out
+      (let [(mut i) start]
+        (when (and (< i end) (= (Str::byte s i) 45)) (set! i (+ i 1)))
+        (unless (and (< i end) (digit? (Str::byte s i))) (return-from :out -1))
+        (if (= (Str::byte s i) 48)
+            (set! i (+ i 1))
+            (while (and (< i end) (digit? (Str::byte s i))) (set! i (+ i 1))))
+        (when (and (< i end) (= (Str::byte s i) 46))
+          (set! i (+ i 1))
+          (unless (and (< i end) (digit? (Str::byte s i))) (return-from :out -1))
+          (while (and (< i end) (digit? (Str::byte s i))) (set! i (+ i 1))))
+        (when (and (< i end) (or (= (Str::byte s i) 69) (= (Str::byte s i) 101)))
+          (set! i (+ i 1))
+          (when (and (< i end) (or (= (Str::byte s i) 45) (= (Str::byte s i) 43)))
+            (set! i (+ i 1)))
+          (unless (and (< i end) (digit? (Str::byte s i))) (return-from :out -1))
+          (while (and (< i end) (digit? (Str::byte s i))) (set! i (+ i 1))))
+        i)))
+
+(defn zeroes! [(out (mut Str)) (n i64)] (-> void)
+  (for i (range n) (Str::push! (mut out) 48)))
+
+;;; Input literals preserve significant trailing zeroes, in decimal notation
+;;; with the decimal128 rendering rules. Arithmetic results use the shortest
+;;; round-trip binary64 spelling and jq's exponent thresholds.
+(defn decimal! [(out (mut Str)) (s (ref Str)) (lo i64) (end i64) (computed bool)] (-> void)
+  (let [(mut i) lo
+        (mut power) 0
+        (mut dot) false
+        (mut digits) (Str::new)]
+    (when (and (< i end) (= (Str::byte s i) 45))
+      (Str::push! (mut out) 45)
+      (set! i (+ i 1)))
+    (while (< i end)
+      (let [c (Str::byte s i)]
+        (cond
+          (= c 46) (set! dot true)
+          (digit? c)
+          (do
+            (when dot (set! power (- power 1)))
+            (when (or (> (Str::len digits) 0) (!= c 48))
+              (Str::push! (mut digits) c)))
+          :else (break)))
+      (set! i (+ i 1)))
+    (when (< i end)
+      (set! i (+ i 1))
+      (let [neg (and (< i end) (= (Str::byte s i) 45))
+            (mut e) 0]
+        (when (or neg (and (< i end) (= (Str::byte s i) 43))) (set! i (+ i 1)))
+        (while (< i end)
+          (when (< e 100000000000000000)
+            (set! e (+ (* 10 e) (- (cast i64 (Str::byte s i)) 48))))
+          (set! i (+ i 1)))
+        (set! power (+ power (if neg (- e) e)))))
+    (when (= (Str::len digits) 0)
+      (Str::push! (mut digits) 48)
+      (when computed (set! power 0)))
+    (when computed
+      (while (and (> (Str::len digits) 1) (= (Str::byte digits (- (Str::len digits) 1)) 48))
+        (io/truncate! (mut digits) (- (Str::len digits) 1))
+        (set! power (+ power 1))))
+    (let [n (Str::len digits)
+          point (+ n power)
+          exponent (- point 1)
+          scientific
+            (if computed
+                (or (< exponent -4) (>= power 16))
+                (or (< exponent -6) (> power 0)))]
+      (cond
+        scientific
+        (do
+          (Str::push! (mut out) (Str::byte digits 0))
+          (when (> n 1)
+            (Str::push! (mut out) 46)
+            (io/append! (mut out) digits 1 n))
+          (Str::push! (mut out) (if computed 101 69))
+          (Str::push! (mut out) (if (< exponent 0) 45 43))
+          (let [e (if (< exponent 0) (- exponent) exponent)]
+            (when (and computed (< e 10)) (Str::push! (mut out) 48))
+            (Str::push-int! (mut out) e)))
+        (<= point 0)
+        (do
+          (Str::push-text! (mut out) "0.")
+          (zeroes! (mut out) (- point))
+          (io/append! (mut out) digits 0 n))
+        (< point n)
+        (do
+          (io/append! (mut out) digits 0 point)
+          (Str::push! (mut out) 46)
+          (io/append! (mut out) digits point n))
+        :else (do (io/append! (mut out) digits 0 n) (zeroes! (mut out) power))))))
+
+(defn float! [(out (mut Str)) (x f64)] (-> void)
+  (cond
+    (!= x x) (Str::push-text! (mut out) "null")
+    (> x 1.7976931348623157e308) (Str::push-text! (mut out) "1.7976931348623157e+308")
+    (< x -1.7976931348623157e308) (Str::push-text! (mut out) "-1.7976931348623157e+308")
+    :else (let [s (str-of "{:?}" x)] (decimal! (mut out) s 0 (Str::len s) true))))
+
+;;; Compare two decimal literals exactly when their binary64 approximations
+;;; coincide. A decimal's order is the position of its leading nonzero digit
+;;; relative to the decimal point, adjusted by its exponent.
+(defstruct Significant [(sign i64) (order i64) (first i64) (last i64)])
+
+(defn significant [(s (ref Str)) (start i64) (end i64)] (-> Significant)
+  (let [negative (= (Str::byte s start) 45)
+        (mut i) (if negative (+ start 1) start)
+        (mut first) -1
+        (mut point) -1
+        (mut digits) 0]
+    (while (< i end)
+      (let [c (Str::byte s i)]
+        (cond
+          (= c 46) (set! point i)
+          (not (digit? c)) (break)
+          :else
+          (do
+            (when (and (< first 0) (!= c 48)) (set! first i))
+            (when (>= first 0) (set! digits (+ digits 1))))))
+      (set! i (+ i 1)))
+    (let [last i
+          (mut power) (if (< point 0) 0 (- (+ point 1) i))]
+      (when (< i end)
+        (set! i (+ i 1))
+        (let [neg (= (Str::byte s i) 45)
+              (mut e) 0]
+          (when (or neg (= (Str::byte s i) 43)) (set! i (+ i 1)))
+          (while (< i end)
+            (when (< e 100000000000000000)
+              (set! e (+ (* e 10) (- (cast i64 (Str::byte s i)) 48))))
+            (set! i (+ i 1)))
+          (set! power (+ power (if neg (- e) e)))))
+      (Significant
+        :sign (cond (< first 0) 0 negative -1 :else 1)
+        :order (+ digits power)
+        :first first
+        :last last))))
+
+(defn compare-decimal [(a (ref Str)) (lo i64) (hi i64) (b (ref Str)) (start i64) (end i64)] (-> i64)
+  (block
+    :out
+      (let [x (significant a lo hi)
+            y (significant b start end)]
+        (unless (= (.sign x) (.sign y)) (return-from :out (- (.sign x) (.sign y))))
+        (when (= (.sign x) 0) (return-from :out 0))
+        (unless (= (.order x) (.order y)) (return-from :out (* (.sign x) (- (.order x) (.order y)))))
+        (let [(mut i) (.first x)
+              (mut j) (.first y)]
+          (while (or (< i (.last x)) (< j (.last y)))
+            (when (and (< i (.last x)) (= (Str::byte a i) 46)) (set! i (+ i 1)))
+            (when (and (< j (.last y)) (= (Str::byte b j) 46)) (set! j (+ j 1)))
+            (let [left (if (< i (.last x)) (cast i64 (Str::byte a i)) 48)
+                  right (if (< j (.last y)) (cast i64 (Str::byte b j)) 48)]
+              (unless (= left right) (return-from :out (* (.sign x) (- left right)))))
+            (set! i (+ i 1))
+            (set! j (+ j 1))))
+        0)))

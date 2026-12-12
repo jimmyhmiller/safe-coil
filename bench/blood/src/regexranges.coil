@@ -1,0 +1,96 @@
+;;; Decode only the properties a program actually uses. The compiled table
+;;; contains sorted disjoint intervals, referenced by integer set indices.
+(module race.regexranges)
+
+(export Table lookup! contains? read!)
+
+(import "safe.core" :use [nth size stop])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+
+(defstruct Interval [(lo i64) (hi i64)])
+
+(defstruct Set [(name Str) (first i64) (limit i64)])
+
+(defstruct Table
+  [(sets (Vec Set) :default (Vec::new [Set]))
+   (ranges (Vec Interval) :default (Vec::new [Interval]))])
+
+(defn locate [(s (slice u8)) (name (ref Str))] (-> i64)
+  (block
+    :offset
+      (let [(mut at) 0
+            n (size s)
+            len (Str::len name)]
+        (while (< at n)
+          (let [start at
+                (mut matches) true]
+            (while (and (< at n) (!= (nth s at) 32) (!= (nth s at) 58))
+              (when (or (>= (- at start) len) (!= (nth s at) (Str::byte name (- at start))))
+                (set! matches false))
+              (set! at (+ at 1)))
+            (when (>= at n) (break))
+            (when (and matches (= (- at start) len))
+              (while (and (< at n) (!= (nth s at) 58)) (set! at (+ at 1)))
+              (return-from :offset (+ at 1)))
+            (when (= (nth s at) 58)
+              (while (and (< at n) (!= (nth s at) 10)) (set! at (+ at 1))))
+            (set! at (+ at 1))))
+        -1)))
+
+(defn digit [(ch i64)] (-> i64)
+  (cond
+    (and (>= ch 65) (<= ch 90)) (- ch 65)
+    (and (>= ch 97) (<= ch 122)) (- ch 71)
+    (and (>= ch 48) (<= ch 57)) (+ ch 4)
+    (= ch 43) 62
+    (= ch 47) 63
+    :else (do (stop "invalid Unicode range table") 0)))
+
+(defn read! [(s (slice u8)) (at (mut i64))] (-> i64)
+  (let [(mut value) 0
+        (mut shift) 0]
+    (loop (when (or (>= at (size s)) (> shift 20)) (stop "malformed Unicode range"))
+      (let [v (digit (cast i64 (nth s at)))]
+        (set! at (+ at 1))
+        (set! value (| value (<< (& v 31) shift)))
+        (when (< v 32) (break value))
+        (set! shift (+ shift 5))))))
+
+(defn lookup! [(table (mut Table)) (name (ref Str)) (s (slice u8))] (-> i64)
+  (block
+    :set
+      (let [id (Vec::len (.sets table))]
+        (for i (range 0 id)
+          (when (Str::eq? (.name (Vec::at (.sets table) i)) name) (return-from :set i)))
+        (let [(mut at) (locate s name)
+              (mut next) 0
+              first (Vec::len (.ranges table))]
+          (when (< at 0) (return-from :set -1))
+          (while (and (< at (size s)) (!= (nth s at) 10))
+            (let [lo (+ next (read! s (mut at)))
+                  hi (+ lo (read! s (mut at)))]
+              (when (> hi 0x10ffff) (stop "Unicode range out of bounds"))
+              (Vec::push! (mut (.ranges table)) (Interval :lo lo :hi hi))
+              (set! next (+ hi 1))))
+          (Vec::push! (mut (.sets table))
+                      (Set
+                        :name (Str::copy name)
+                        :first first
+                        :limit (Vec::len (.ranges table))))
+          id))))
+
+(defn contains? [(table (ref Table)) (id i64) (ch i64)] (-> bool)
+  (block
+    :member
+      (let [set (Vec::at (.sets table) id)
+            (mut lo) (.first set)
+            (mut hi) (.limit set)]
+        (while (< lo hi)
+          (let [mid (/ (+ lo hi) 2)
+                range (Vec::at (.ranges table) mid)]
+            (cond
+              (< ch (.lo range)) (set! hi mid)
+              (> ch (.hi range)) (set! lo (+ mid 1))
+              :else (return-from :member true))))
+        false)))

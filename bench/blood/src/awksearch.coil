@@ -1,0 +1,117 @@
+;;; Specialize the linear fragment of a compiled ERE. Only the actual
+;;; Thompson instruction sequence decides eligibility. A literal prefix can
+;;; be followed by fixed-width ASCII tests. A non-ASCII candidate falls back
+;;; to the original machine, which advances by Unicode scalar.
+(module race.awksearch)
+(import "safe.core" :use [borrow])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "race.regex" :as rx)
+(import "race.regexparse" :as rp)
+(import "race.regexchars" :as rc)
+(import "race.awkscan" :as scan :use [Span])
+(import "race.awktext" :as tx)
+
+(defstruct ByteSet [(low u64) (high u64)])
+
+(defstruct Search
+  [(needle Str :default (Str::new))
+   (first u8 :default 0)
+   (bits u64 :default 0)
+   (mask u64 :default 0)
+   (tail (Vec ByteSet) :default (Vec::new [ByteSet]))])
+
+(defn literal [(s (ref Str))] (-> Search)
+  (let [n (Str::len s)
+        (mut bits) (: 0 u64)
+        (mut mask) (: 0 u64)]
+    (when (<= n 8)
+      (for i (range 0 n)
+        (set! bits (| bits (<< (cast u64 (Str::byte s i)) (cast u64 (* i 8)))))
+        (set! mask (| (<< mask 8) 255))))
+    (Search
+      :needle (Str::copy s)
+      :first (Str::byte s 0)
+      :bits bits
+      :mask mask)))
+
+(defn compile [(regex (ref rx/Regex))] (-> Search)
+  (block
+    :ready
+      (let [p (borrow (.program regex))
+            n (Str::len (.prefix p))]
+        (when (or (= n 0)
+                  (!= (& (.flags p) rc/FOLD) 0)
+                  (and (= (& (.flags p) rc/BYTES) 0) (not (tx/valid-utf8? (.prefix p)))))
+          (return-from :ready (Search)))
+        (let [(mut result) (literal (.prefix p))]
+          (when (rx/literal? regex) (return-from :ready result))
+          (let [(mut at) (.entry p)]
+            (for i (range 0 n)
+              (let [inst (get (.code p) at)]
+                (unless (and (= (.op inst) rp/CHAR) (< (.arg inst) 128))
+                  (return-from :ready (Search)))
+                (set! at (.next inst))))
+            (loop (let [inst (get (.code p) at)
+                        op (.op inst)]
+                    (when (= op rp/ACCEPT) (break))
+                    (unless (and (< (len (.tail result)) 64)
+                                 (or (= op rp/CHAR) (= op rp/CLASS) (= op rp/DOT)))
+                      (return-from :ready (Search)))
+                    (let [(mut lo) (: 0 u64)
+                          (mut hi) (: 0 u64)]
+                      (for c (range 0 128)
+                        (when (cond
+                                (= op rp/CLASS) (rc/accepts? (.classes p) (.arg inst) c (.flags inst))
+                                (= op rp/DOT) true
+                                :else (= (.arg inst) c))
+                          (if (< c 64)
+                              (set! lo (| lo (<< (: 1 u64) (cast u64 c))))
+                              (set! hi (| hi (<< (: 1 u64) (cast u64 (- c 64))))))))
+                      (Vec::push! (mut (.tail result)) (ByteSet :low lo :high hi)))
+                    (set! at (.next inst)))))
+          result))))
+
+(defn find :inline (Always) [(search (ref Search)) (s (ref Str)) (start i64) (end i64)] (-> i64)
+  (block
+    :hit
+      (let [n (Str::len (.needle search))
+            limit (+ (- end n) 1)
+            (mut at) start]
+        (when (= n 1) (return-from :hit (io/find-byte s at end (.first search))))
+        (when (> n 8) (return-from :hit (io/find-substr s at end (.needle search))))
+        (while (< at limit)
+          (let [candidate (io/find-byte s at limit (.first search))]
+            (when (= candidate limit) (break))
+            (when (if (<= (+ candidate 8) (Str::len s))
+                      (= (& (io/word s candidate) (.mask search)) (.bits search))
+                      (scan/same? s (Span :start candidate :end (+ candidate n)) (.needle search)))
+              (return-from :hit candidate))
+            (set! at (+ 1 candidate))))
+        end)))
+
+(defn match-linear [(search (ref Search)) (s (ref Str)) (lo i64) (hi i64)] (-> i64)
+  (block
+    :matched
+      (let [n (Str::len (.needle search))
+            tail (len (.tail search))
+            end (- hi tail)
+            (mut at) lo]
+        (when (= n 0) (return-from :matched -1))
+        (while (< at end)
+          (let [start (find search s at end)]
+            (when (= start end) (break))
+            (let [(mut ok) true]
+              (for i (range 0 tail)
+                (let [c (Str::byte s (+ start n i))
+                      bits (get (.tail search) i)]
+                  (when (>= c 128) (return-from :matched -1))
+                  (when (= (& (if (< c 64) (.low bits) (.high bits))
+                              (<< (: 1 u64) (cast u64 (& c 63))))
+                           0)
+                    (set! ok false)
+                    (break))))
+              (when ok (return-from :matched 1)))
+            (set! at (+ 1 start))))
+        0)))

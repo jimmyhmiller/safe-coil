@@ -1,0 +1,826 @@
+;;; Runtime regular expressions over owned, safe strings. Compiled programs
+;;; and scratch vectors are reused across calls, including across input files.
+;;; Matches and captures are half-open byte spans in the original input.
+(module race.regex)
+
+(export Regex
+        Match
+        compile
+        compile-posix
+        compile-with
+        compile-modes
+        compile-grep
+        find!
+        search!
+        capture
+        group-count
+        group-name
+        exhausted?
+        byte-mode?
+        required
+        literal?
+        literals
+        consumes?
+        assertion?
+        compile-literals
+        clone-literals
+        dictionary?
+        dictionary-hit
+        threshold)
+
+(import "safe.vec" :use [Vec])
+(import "safe.sync" :use [Arc])
+(import "safe.str" :use [Str])
+(import "safe.core" :use [borrow])
+(import "race.regexliteral" :as literal)
+(import "race.regexgrapheme" :as grapheme)
+(import "race.regexset" :as ac :use [Dictionary])
+(import "race.regexchars" :as c :use [FOLD MULTI DOTALL BYTES])
+(import "race.regexparse"
+        :as
+        parser
+        :use
+        [Program Instruction ACCEPT CHAR DOT CLASS SPLIT SAVE START END BOUNDARY BACKREF LOOK ATOMIC
+         GUARD RESET CURSOR NEWLINE GRAPHEME])
+
+; For small sets of alternatives, independent vectorized probes are
+; simpler and usually faster. A dictionary avoids linear work per branch
+; for large pattern files and large literal alternations.
+(const threshold 32)
+
+(defstruct Match [(start i64 :default -1) (end i64 :default -1)])
+
+;;; The ordered Thompson VM uses two frontiers. A frontier's captures are
+;;; packed consecutively by thread, avoiding one allocation per branch.
+(defstruct Thread [(pc i64) (start i64)])
+
+(derive Copy Thread)
+
+(defstruct Frontier
+  [(threads (Vec Thread) :default (Vec::new [Thread]))
+   (captures (Vec i64) :default (Vec::new [i64]))
+   (count i64 :default 0)])
+
+;;; A pending branch has slot = -1 and its destination in value. A restore
+;;; action has a capture slot and the offset it held before a SAVE.
+(defstruct Pending [(slot i64) (value i64)])
+
+(derive Copy Pending)
+
+(defstruct Pike
+  [(seen (Vec i64) :default (Vec::new [i64]))
+   (epoch i64 :default 0)
+   (overflow bool :default false)
+   (pending (Vec Pending) :default (Vec::new [Pending]))
+   (tags (Vec i64) :default (Vec::new [i64]))])
+
+;;; Backreferences, lookaround and atomic groups use a depth-first interpreter
+;;; with a heap stack and an undo log. Only nested assertions or atomic groups
+;;; recurse in native code, bounded by the parser's group nesting limit.
+(defstruct Frame [(pc i64) (at i64) (mark i64)])
+
+(derive Copy Frame)
+
+(defstruct Backtrack
+  [(frames (Vec Frame) :default (Vec::new [Frame]))
+   (top i64 :default 0)
+   (log (Vec Pending) :default (Vec::new [Pending]))
+   (used i64 :default 0)
+   (slots (Vec i64) :default (Vec::new [i64]))
+   (cursor i64 :default 0)
+   (fuel i64 :default 0)])
+
+(defstruct Regex
+  [(program Program)
+   (dictionary (Option (Arc Dictionary)) :default (None [(Arc Dictionary)]))
+   (a Frontier :default (Frontier))
+   (b Frontier :default (Frontier))
+   (pike Pike :default (Pike))
+   (back Backtrack :default (Backtrack))
+   (result (Vec i64) :default (Vec::new [i64]))
+   (exhausted bool :default false)])
+
+;;; Text consumers such as jq require captures to end on scalar boundaries.
+;;; In this mode (?-u) changes character classes and folding to ASCII while
+;;; the subject is still UTF-8. A caller requesting bytes explicitly can
+;;; still search raw buffers. Grep and filename matching have their own
+;;; byte-aware entry points below.
+(defn compile-with [(pattern (ref Str))
+                    (fold bool)
+                    (multi bool)
+                    (dotall bool)
+                    (ascii bool)
+                    (posix bool)
+                    (pcre bool)
+                    (word bool)
+                    (line bool)]
+  (-> (Option Regex))
+  (compile-pattern pattern
+                   fold
+                   multi
+                   dotall
+                   ascii
+                   posix
+                   pcre
+                   word
+                   line
+                   false
+                   false
+                   (and pcre (not ascii))))
+
+(defn compile-modes [(pattern (ref Str))
+                     (fold bool)
+                     (multi bool)
+                     (dotall bool)
+                     (ascii bool)
+                     (posix bool)
+                     (pcre bool)
+                     (word bool)
+                     (line bool)
+                     (crlf bool)]
+  (-> (Option Regex))
+  (compile-pattern pattern fold multi dotall ascii posix pcre word line crlf false false))
+
+;;; The extended grep dialect distinguishes Unicode properties, bracket
+;;; syntax and capture numbering from the regex dialect used by jq.
+(defn compile-grep [(pattern (ref Str))
+                    (fold bool)
+                    (multi bool)
+                    (dotall bool)
+                    (ascii bool)
+                    (pcre bool)
+                    (word bool)
+                    (line bool)
+                    (crlf bool)]
+  (-> (Option Regex))
+  (compile-pattern pattern fold multi dotall ascii false pcre word line crlf pcre false))
+
+(defn compile-pattern [(pattern (ref Str))
+                       (fold bool)
+                       (multi bool)
+                       (dotall bool)
+                       (ascii bool)
+                       (posix bool)
+                       (pcre bool)
+                       (word bool)
+                       (line bool)
+                       (crlf bool)
+                       (perl bool)
+                       (scalar-only bool)] (-> (Option Regex))
+  (let [flags
+          (| (if fold FOLD 0)
+             (if (or multi crlf) MULTI 0)
+             (if dotall DOTALL 0)
+             (if ascii BYTES 0)
+             (if (and posix (not pcre)) c/POSIX 0)
+             (if crlf c/CRLF 0)
+             (if perl c/PERL 0))]
+    (match (parser/parse pattern flags posix pcre word line scalar-only)
+      (None [] (None [Regex]))
+      (Some [program]
+            (let [(mut re) (Regex :program program)
+                  n (* 2 (Vec::len (.. re program names)))]
+              (when (>= (Vec::len (.. re program literals)) threshold)
+                (set! (.dictionary re) (Some (Arc::new (ac/compile (.. re program literals))))))
+              (for i (range 0 n)
+                (Vec::push! (mut (.result re)) -1))
+              (if (.. re program complex)
+                  (for i (range 0 (+ n (.. re program guards)))
+                    (Vec::push! (mut (.. re back slots)) -1))
+                  (do
+                    (for i (range 0 (Vec::len (.. re program code)))
+                      (Vec::push! (mut (.. re pike seen)) 0))
+                    (for i (range 2 n)
+                      (Vec::push! (mut (.. re pike tags)) -1))))
+              (Some re))))))
+
+;;; A literal dictionary needs one local pair of result offsets per
+;;; searcher. Its immutable transition tables can be shared by all workers.
+(defn from-dictionary [(dict (Arc Dictionary)) (posix bool)] (-> Regex)
+  (let [(mut re)
+          (Regex
+            :program (Program :posix posix)
+            :dictionary (Some dict))]
+    (Vec::push! (mut (.. re program names)) (Str::new))
+    (Vec::push! (mut (.result re)) -1)
+    (Vec::push! (mut (.result re)) -1)
+    re))
+
+;;; Direct compilation of byte-exact pattern files avoids constructing
+;;; a second, escaped regular-expression string and an instruction graph.
+(defn compile-literals [(patterns (ref (Vec Str)))] (-> (Option Regex))
+  (if (= (Vec::len patterns) 0)
+      (None [Regex])
+      (Some (from-dictionary (Arc::new (ac/compile patterns)) false))))
+
+(defn clone-literals [(re (ref Regex))] (-> (Option Regex))
+  (let [which (borrow (.dictionary re))]
+    (match which
+      (None [] (None [Regex]))
+      (Some [dict] (Some (from-dictionary (Arc::clone dict) (.. re program posix)))))))
+
+(defn dictionary? :inline (Always) [(re (ref Regex))] (-> bool)
+  (let [which (borrow (.dictionary re))]
+    (match which (None [] false) (Some [dict] true))))
+
+(defn sequence-hit [(re (ref Regex)) (text (ref Str)) (lo i64) (hi i64) (any bool)] (-> ac/Found)
+  (let [which (borrow (.dictionary re))]
+    (match which
+      (None [] (ac/Found))
+      (Some [dict] (ac/search (Arc::get dict) text lo hi (.. re program posix) any)))))
+
+;;; Suitable for detecting a matching record, independent of span priority.
+(defn dictionary-hit [(re (ref Regex)) (text (ref Str)) (from i64) (to i64)] (-> i64)
+  (let [hit (sequence-hit re text from to true)]
+    (if (< (.start hit) 0) to (.start hit))))
+
+(defn compile [(pattern (ref Str)) (fold bool)] (-> (Option Regex))
+  (compile-modes pattern fold false false false false true false false false))
+
+;;; AWK uses leftmost-longest selection and permits a dot to consume a newline
+;;; inside a record. Anchors still denote the ends of the entire record.
+(defn compile-posix [(pattern (ref Str)) (fold bool)] (-> (Option Regex))
+  (compile-with pattern fold false true false true false false false))
+
+(defn group-count [(re (ref Regex))] (-> i64)
+  (- (Vec::len (.. re program names)) 1))
+
+(defn group-name [(re (ref Regex)) (i i64)] (-> Str)
+  (if (and (>= i 0) (<= i (group-count re)))
+      (Str::copy (Vec::at (.. re program names) i))
+      (Str::new)))
+
+(defn capture [(re (ref Regex)) (i i64)] (-> Match)
+  (if (or (< i 0) (> i (group-count re)) (< (get (.result re) 0) 0))
+      (Match)
+      (Match :start (get (.result re) (* 2 i)) :end (get (.result re) (+ 1 (* 2 i))))))
+
+;;; Unicode-only consumers can reject a pattern that permits one-byte
+;;; matches inside encoded scalars, including localized (?-u:...) scopes.
+(defn byte-mode? [(re (ref Regex))] (-> bool)
+  (or (.. re program mixed) (!= (& (.. re program flags) BYTES) 0)))
+
+(defn exhausted? [(re (ref Regex))] (-> bool)
+  (.exhausted re))
+
+(defn required [(re (ref Regex))] (-> (ref Str))
+  (borrow (.. re program required)))
+
+(defn literal? [(re (ref Regex))] (-> bool)
+  (.. re program exact))
+
+(defn literals [(re (ref Regex))] (-> (ref (Vec Str)))
+  (borrow (.. re program literals)))
+
+(defn consumes? :inline (Always) [(p (ref Program)) (inst (ref Instruction)) (ch i64)] (-> bool)
+  (and (>= ch 0)
+       (case (.op inst)
+         CHAR (= (.arg inst) (c/fold-char ch (.flags inst)))
+         DOT
+           (and (or (<= ch 0x10ffff) (!= (& (.flags inst) c/POSIX) 0))
+                (or (!= (& (.flags inst) DOTALL) 0)
+                    (and (!= ch 10) (or (!= ch 13) (= (& (.flags inst) c/CRLF) 0)))))
+         CLASS (c/accepts? (.classes p) (.arg inst) ch (.flags inst))
+         false)))
+
+(defn internal-byte? [(s (ref Str)) (from i64) (to i64) (at i64) (ch i64)] (-> bool)
+  ; A search may resume after a zero-width match by advancing one byte.
+  ; Neither kind of word boundary exists in the middle of a scalar.
+  (and (> at from)
+       (>= ch 0x110080)
+       (<= ch 0x1100bf)
+       (let [(mut start) (- at 1)]
+         (while (and (> start from) (> start (- at 3)) (= (& (c/byte s start) 192) 128))
+           (set! start (- start 1)))
+         (> (+ start (c/width (c/rune s start to 0) 0)) at))))
+
+;;; Unicode boundary assertions need a reverse decode as well as the
+;;; forward one. At malformed input, the default expression dialect uses
+;;; the last available lead byte, even when the tail contains an extra
+;;; continuation. A cursor advance still treats each malformed byte as
+;;; one unit. The Perl dialect instead isolates runs of malformed bytes.
+(defn boundary-left [(text (ref Str)) (from i64) (at i64) (flags i64)] (-> i64)
+  (cond
+    (= at from) -1
+    (!= (& flags (| BYTES c/PERL c/POSIX)) 0) (c/rune text (c/previous text from at flags) at flags)
+    :else
+    (let [(mut i) (- at 1)]
+      (while (and (> i from) (> i (- at 4)) (= (& (c/byte text i) 192) 128))
+        (set! i (- i 1)))
+      (c/rune text i at flags))))
+
+(defn assertion? [(inst (ref Instruction)) (text (ref Str)) (from i64) (to i64) (at i64) (ch i64)]
+  (-> bool)
+  (let [flags (.flags inst)]
+    (case (.op inst)
+      START
+        (or (= at from)
+            (and (!= (& flags MULTI) 0)
+                 (let [prev (Str::byte text (- at 1))]
+                   (or (= prev 10) (and (!= (& flags c/CRLF) 0) (= prev 13) (!= ch 10))))))
+      END
+        (or (= at to)
+            (and (= ch 10) (= (.arg inst) 1) (= (+ at 1) to))
+            (and (!= (& flags MULTI) 0)
+                 (if (= (& flags c/CRLF) 0)
+                     (= ch 10)
+                     (or (= ch 13)
+                         (and (= ch 10) (or (= at from) (!= (Str::byte text (- at 1)) 13)))))))
+      BOUNDARY
+        (let [left (boundary-left text from at flags)
+              before (c/word? left flags)
+              after (c/word? ch flags)]
+          (and (not (internal-byte? text from to at ch))
+               (case (.arg inst)
+                 0 (!= before after)
+                 1
+                   (and (= before after)
+                        (cond
+                          (!= (& flags c/POSIX) 0) true
+                          (!= (& flags c/PERL) 0) (or (<= ch 0x10ffff) (<= left 0x10ffff))
+                          :else (and (<= ch 0x10ffff) (<= left 0x10ffff))))
+                 2 (and (not before) after)
+                 3 (and before (not after))
+                 4 (not before)
+                 (not after))))
+      false)))
+
+(defn candidate [(p (ref Program)) (text (ref Str)) (from i64) (to i64) (at i64)] (-> i64)
+  (cond
+    (.anchored p) (if (= from at) at -1)
+    (= (Str::len (.prefix p)) 0) at
+    :else (let [hit (literal/find text at to (.prefix p) (.prefix-probe p))] (if (= hit to) -1 hit))))
+
+(defn clear-captures! [(result (mut (Vec i64)))] (-> void)
+  (for i (range 2 (Vec::len result)) (set! (mut result) i -1)))
+
+;;; A strict end anchor determines the only possible positions of a fixed
+;;; suffix. Walk that chain in reverse, decoding only its own scalars.
+;;; Captures are written in reverse too, so the first visit to a repeated
+;;; slot retains the last iteration. For a variable prefix this is only a
+;;; necessary condition. The ordinary VM still selects the full match.
+(defn suffix! [(p (ref Program))
+               (result (mut (Vec i64)))
+               (text (ref Str))
+               (from i64)
+               (to i64)
+               (at i64)] (-> bool)
+  (block
+    :found
+      (let [whole (>= (.width p) 0)
+            flags (.flags p)
+            (mut pos) to]
+        (when whole (clear-captures! (mut result)))
+        (for pc (range 1 (+ (.suffix p) 1))
+          (let [ins (Vec::at (.code p) pc)
+                op (.op ins)]
+            (cond
+              (and (>= op CHAR) (<= op CLASS))
+              (do
+                (when (<= pos at) (return-from :found false))
+                (let [last (- pos 1)
+                      b (c/byte text last)
+                      byte (or (< b 128) (!= (& flags BYTES) 0))
+                      prev (if byte last (c/previous text from pos flags))
+                      ch (if byte b (c/rune text prev pos flags))]
+                  (when (or (< prev at) (not (consumes? p ins ch))) (return-from :found false))
+                  (set! pos prev)))
+              (= op SAVE)
+              (when (and whole (< (get result (.arg ins)) 0))
+                (set! (mut result) (.arg ins) pos))
+              (and (= op END) (= pos to)) 0
+              (not (assertion? ins text from to pos (c/rune text pos to flags)))
+              (return-from :found false)
+              :else 0)))
+        (when whole
+          (set! (mut result) 0 pos)
+          (set! (mut result) 1 to))
+        true)))
+
+;;; A straight path requires no thread list. Stop after the one candidate
+;;; when anchored. Otherwise resume at the next scalar, retaining overlaps.
+(defn straight! [(p (ref Program))
+                 (result (mut (Vec i64)))
+                 (text (ref Str))
+                 (from i64)
+                 (to i64)
+                 (at i64)] (-> void)
+  (let [(mut start) at
+        flags (.flags p)
+        last (- to (.width p))]
+    (clear-captures! (mut result))
+    (while (<= start last)
+      (set! start (candidate p text from to start))
+      (when (or (< start 0) (> start last)) (break))
+      (let [(mut pos) start
+            (mut pc) (.entry p)]
+        (while (> pc 0)
+          (let [ins (Vec::at (.code p) pc)
+                op (.op ins)
+                ch (c/rune text pos to flags)]
+            (cond
+              (and (>= op CHAR) (<= op CLASS))
+              (do
+                (unless (consumes? p ins ch) (break))
+                (set! pos (+ pos (c/width ch flags))))
+              (= op SAVE) (set! (mut result) (.arg ins) pos)
+              (not (assertion? ins text from to pos ch)) (break)
+              :else 0)
+            (set! pc (- pc 1))))
+        (when (= pc 0)
+          (set! (mut result) 0 start)
+          (set! (mut result) 1 pos)
+          (break)))
+      (when (.anchored p) (break))
+      (set! start (+ start (c/width (c/rune text start to flags) flags))))))
+
+;;; Store into the allocated part of a scratch vector, growing it only at
+;;; the high-water mark. A new frontier just sets its logical count to zero.
+;;; Scratch entries are copied over live slots, so they must be Copy.
+(defn put! :inline (Always) [(T Copy)] [(v (mut (Vec T))) (at i64) (value T)] (-> void)
+  (if (= at (Vec::len v))
+      (Vec::push! (mut v) value)
+      (set! (mut (Vec::at-mut (mut v) at)) value)))
+
+(defn enqueue! :inline (Always) [(out (mut Frontier)) (pc i64) (start i64) (tags (ref (Vec i64)))]
+  (-> void)
+  (let [i (.count out)
+        n (Vec::len tags)]
+    (put! (mut (.threads out)) i (Thread :pc pc :start start))
+    (for j (range 0 n)
+      (put! (mut (.captures out)) (+ (* i n) j) (get tags j)))
+    (set! (.count out) (+ i 1))))
+
+(defn record! [(result (mut (Vec i64))) (start i64) (end i64) (tags (ref (Vec i64)))] (-> void)
+  (set! (mut result) 0 start)
+  (set! (mut result) 1 end)
+  (for j (range 0 (Vec::len tags)) (set! (mut result) (+ j 2) (get tags j))))
+
+;;; Expand one thread's epsilon closure in order, retaining the first visit to
+;;; each instruction at a given input position. Two threads arriving there
+;;; have exactly the same future, so the lower-priority one can be discarded.
+;;; On a leftmost-first match only earlier threads may continue. With POSIX
+;;; selection all threads at the earliest possible start may continue.
+(defn expand! [(p (ref Program))
+               (vm (mut Pike))
+               (out (mut Frontier))
+               (result (mut (Vec i64)))
+               (text (ref Str))
+               (from i64)
+               (to i64)
+               (at i64)
+               (ch i64)
+               (thread (ref Thread))] (-> bool)
+  (block
+    :matched
+      (let [(mut pc) (.pc thread)
+            (mut top) 0
+            start (.start thread)]
+        (loop (loop (when (= (get (.seen vm) pc) (.epoch vm))
+                      ; Taking a nullable body once must outrank a lower-priority
+                      ; nonempty alternative in that same body. Re-entry skips the
+                      ; loop, retaining the captures of the empty iteration.
+                      (let [old (Vec::at (.code p) pc)]
+                        (unless (and (= (.op old) SPLIT) (> (.extra old) 0)) (break))
+                        (set! pc (- (.extra old) 1))
+                        (continue)))
+                (set! (mut (.seen vm)) pc (.epoch vm))
+                (let [inst (Vec::at (.code p) pc)
+                      op (.op inst)]
+                  (cond
+                    (and (>= op CHAR) (<= op CLASS))
+                    (do
+                      (when (consumes? p inst ch)
+                        ; Thread count and capture count can both grow
+                        ; linearly with pattern size. Bound their product
+                        ; independently, before allocating capture storage.
+                        (when (> (* (+ (.count out) 1) (Vec::len (.tags vm))) 4194304)
+                          (set! (.overflow vm) true)
+                          (return-from :matched true))
+                        (enqueue! (mut out) (.next inst) start (.tags vm)))
+                      (break))
+                    (= op SPLIT)
+                    (do
+                      (put! (mut (.pending vm)) top (Pending :slot -1 :value (.arg inst)))
+                      (set! top (+ top 1)))
+                    (= op SAVE)
+                    (let [slot (- (.arg inst) 2)]
+                      (put! (mut (.pending vm)) top (Pending :slot slot :value (get (.tags vm) slot)))
+                      (set! top (+ top 1))
+                      (set! (mut (.tags vm)) slot at))
+                    (= op ACCEPT)
+                    (do
+                      (record! (mut result) start at (.tags vm))
+                      (unless (.posix p) (return-from :matched true))
+                      (break))
+                    (not (assertion? inst text from to at ch)) (break))
+                  (set! pc (.next inst))))
+          (loop (when (= top 0) (return-from :matched false))
+            (set! top (- top 1))
+            (let [undo (get (.pending vm) top)]
+              (when (< (.slot undo) 0) (set! pc (.value undo)) (break))
+              (set! (mut (.tags vm)) (.slot undo) (.value undo))))))))
+
+(defn step! [(p (ref Program))
+             (vm (mut Pike))
+             (current (ref Frontier))
+             (out (mut Frontier))
+             (result (mut (Vec i64)))
+             (text (ref Str))
+             (from i64)
+             (to i64)
+             (at i64)
+             (ch i64)] (-> void)
+  (let [n (Vec::len (.tags vm))]
+    (set! (.count out) 0)
+    (set! (.epoch vm) (+ (.epoch vm) 1))
+    (for i (range 0 (.count current))
+      (let [thread (Vec::at (.threads current) i)]
+        (when (and (>= (get result 0) 0) (> (.start thread) (get result 0))) (break))
+        (for j (range 0 n)
+          (set! (mut (.tags vm)) j (get (.captures current) (+ (* n i) j))))
+        (when (expand! p (mut vm) (mut out) (mut result) text from to at ch thread)
+          (break))))
+    (when (and (not (.overflow vm)) (< (get result 0) 0) (or (not (.anchored p)) (= at from)))
+      (for j (range 0 n) (set! (mut (.tags vm)) j -1))
+      (expand! p
+               (mut vm)
+               (mut out)
+               (mut result)
+               text
+               from
+               to
+               at
+               ch
+               (Thread :pc (.entry p) :start at)))))
+
+(defn pike! [(re (mut Regex)) (text (ref Str)) (from i64) (to i64) (start i64)] (-> void)
+  (let [(mut at) start
+        (mut first) true]
+    (set! (.. re a count) 0)
+    (set! (.. re pike overflow) false)
+    (while (<= at to)
+      (when (= (if first (.. re a count) (.. re b count)) 0)
+        (when (>= (get (.result re) 0) 0) (break))
+        (set! at (candidate (.program re) text from to at))
+        (when (< at 0) (break)))
+      (let [ch (c/rune text at to (.. re program flags))]
+        (if first
+            (step! (.program re)
+                   (mut (.pike re))
+                   (.a re)
+                   (mut (.b re))
+                   (mut (.result re))
+                   text
+                   from
+                   to
+                   at
+                   ch)
+            (step! (.program re)
+                   (mut (.pike re))
+                   (.b re)
+                   (mut (.a re))
+                   (mut (.result re))
+                   text
+                   from
+                   to
+                   at
+                   ch))
+        (when (.. re pike overflow)
+          (set! (.exhausted re) true)
+          (set! (mut (.result re)) 0 -1)
+          (set! (mut (.result re)) 1 -1)
+          (break))
+        (set! first (not first))
+        (set! at (+ at (c/width ch (.. re program flags))))))))
+
+;;; Backtracking interpreter -------------------------------------------------
+
+(defn save! [(vm (mut Backtrack)) (slot i64) (offset i64)] (-> void)
+  (if (>= (.used vm) 2000000)
+      (set! (.fuel vm) 0)
+      (do
+        (put! (mut (.log vm)) (.used vm) (Pending :slot slot :value (get (.slots vm) slot)))
+        (set! (.used vm) (+ (.used vm) 1))
+        (set! (mut (.slots vm)) slot offset))))
+
+(defn rollback! [(vm (mut Backtrack)) (mark i64)] (-> void)
+  (while (> (.used vm) mark)
+    (set! (.used vm) (- (.used vm) 1))
+    (let [undo (get (.log vm) (.used vm))]
+      (set! (mut (.slots vm)) (.slot undo) (.value undo)))))
+
+(defn compare-ref [(vm (ref Backtrack))
+                   (text (ref Str))
+                   (to i64)
+                   (at i64)
+                   (group i64)
+                   (flags i64)] (-> i64)
+  (block
+    :end
+      (let [a (get (.slots vm) (* 2 group))
+            b (get (.slots vm) (+ (* 2 group) 1))]
+        (when (or (< a 0) (< b a)) (return-from :end -1))
+        (if (= (& flags FOLD) 0)
+            (let [n (- b a)]
+              (when (> n (- to at)) (return-from :end -1))
+              (for i (range 0 n)
+                (when (!= (Str::byte text (+ a i)) (Str::byte text (+ at i)))
+                  (return-from :end -1)))
+              (+ at n))
+            (let [(mut i) a
+                  (mut j) at]
+              (while (< i b)
+                (let [x (c/rune text i b flags)
+                      y (c/rune text j to flags)]
+                  (when (or (< y 0) (!= (c/fold-char x flags) (c/fold-char y flags)))
+                    (return-from :end -1))
+                  (set! i (+ i (c/width x flags)))
+                  (set! j (+ j (c/width y flags)))))
+              j)))))
+
+(defn behind! [(p (ref Program))
+               (vm (mut Backtrack))
+               (text (ref Str))
+               (from i64)
+               (to i64)
+               (at i64)
+               (inst (ref Instruction))] (-> i64)
+  (block
+    :answer
+      (if (and (not (.mixed p)) (>= (.extra inst) 0))
+          (let [(mut pos) at]
+            (for i (range 0 (.extra inst))
+              (when (<= pos from) (return-from :answer -1))
+              (set! pos (c/previous text from pos (.flags p))))
+            (run! p (mut vm) text from to pos (.arg inst) at))
+          ; A negative encoded bound admits several possible starts. Begin
+          ; at the earliest one to preserve greedy captures. Each scalar
+          ; occupies at most four bytes when byte and Unicode modes mix.
+          (let [(mut pos) at
+                upper (if (< (.extra inst) -1) (- -2 (.extra inst)) (.extra inst))]
+            (cond
+              (< upper 0) (set! pos from)
+              (.mixed p) (set! pos (if (< (- at from) (* 4 upper)) from (- at (* 4 upper))))
+              :else
+              (for i (range 0 upper)
+                (when (= pos from) (break))
+                (set! pos (c/previous text from pos (.flags p)))))
+            (while (and (<= pos at) (> (.fuel vm) 0))
+              (let [end (run! p (mut vm) text from to pos (.arg inst) at)]
+                (when (>= end 0) (return-from :answer end)))
+              (set! pos (+ pos (if (.mixed p) 1 (c/width (c/rune text pos to (.flags p)) (.flags p))))))
+            -1))))
+
+;;; Inspect the next consuming instruction of the lower-priority branch.
+;;; If it cannot start with the current character, there is no reason to
+;;; allocate a fallback frame (e.g. a word run followed by a delimiter).
+(defn possible? [(p (ref Program)) (entry i64) (ch i64)] (-> bool)
+  (let [(mut pc) entry]
+    (while (= (.op (Vec::at (.code p) pc)) SAVE)
+      (set! pc (.next (Vec::at (.code p) pc))))
+    (let [inst (Vec::at (.code p) pc)]
+      (or (< (.op inst) CHAR) (> (.op inst) CLASS) (consumes? p inst ch)))))
+
+(defn run! [(p (ref Program))
+            (vm (mut Backtrack))
+            (text (ref Str))
+            (from i64)
+            (to i64)
+            (start i64)
+            (entry i64)
+            (target i64)] (-> i64)
+  (block
+    :answer
+      (let [base (.top vm)
+            original (.used vm)
+            (mut at) start
+            (mut pc) entry]
+        (loop (while (> (.fuel vm) 0)
+                (set! (.fuel vm) (- (.fuel vm) 1))
+                (let [inst (Vec::at (.code p) pc)
+                      op (.op inst)
+                      arg (.arg inst)
+                      flags (if (.mixed p) (.flags inst) (.flags p))
+                      ch (c/rune text at to flags)]
+                  (cond
+                    (= op ACCEPT)
+                    (if (or (< target 0) (= at target))
+                        (do (set! (.top vm) base) (return-from :answer at))
+                        (break))
+                    (and (>= op CHAR) (<= op CLASS))
+                    (if (consumes? p inst ch) (set! at (+ at (c/width ch flags))) (break))
+                    (= op CURSOR) (when (!= at (.cursor vm)) (break))
+                    (= op GRAPHEME)
+                    (let [end (grapheme/next (.graphemes p) text at to)]
+                      (when (< end 0) (break))
+                      (set! (.fuel vm) (- (.fuel vm) (- end at)))
+                      (set! at end))
+                    (= op NEWLINE)
+                    (if (c/vertical? ch)
+                        (let [pair (and (= ch 13) (< (+ at 1) to) (= (Str::byte text (+ at 1)) 10))]
+                          (set! at (+ at (if pair 2 (c/width ch flags)))))
+                        (break))
+                    (= op SPLIT)
+                    (when (or (.mixed p) (possible? p arg ch))
+                      (when (>= (.top vm) 2000000) (set! (.fuel vm) 0) (break))
+                      (put! (mut (.frames vm))
+                            (.top vm)
+                            (Frame
+                              :pc arg
+                              :at at
+                              :mark (.used vm)))
+                      (set! (.top vm) (+ (.top vm) 1)))
+                    (= op SAVE) (save! (mut vm) arg at)
+                    (= op RESET) (save! (mut vm) 0 at)
+                    (= op GUARD)
+                    (let [slot (+ (* 2 (Vec::len (.names p))) arg)]
+                      (when (= (get (.slots vm) slot) at) (break))
+                      (save! (mut vm) slot at))
+                    (= op BACKREF)
+                    (let [end (compare-ref vm text to at arg (.flags inst))]
+                      (when (< end 0) (break))
+                      (set! at end))
+                    (= op LOOK)
+                    (let [negative (!= (& (.flags inst) 1) 0)
+                          mark (.used vm)
+                          end
+                            (if (!= (& (.flags inst) 2) 0)
+                                (behind! p (mut vm) text from to at inst)
+                                (run! p (mut vm) text from to at arg -1))]
+                      (when negative (rollback! (mut vm) mark))
+                      (when (= negative (>= end 0)) (break)))
+                    (= op ATOMIC)
+                    (let [end (run! p (mut vm) text from to at arg -1)]
+                      (when (< end 0) (break))
+                      (set! at end))
+                    (not (assertion? inst text from to at ch)) (break))
+                  (set! pc (.next inst))))
+          (when (or (<= (.fuel vm) 0) (= (.top vm) base))
+            (set! (.top vm) base)
+            (rollback! (mut vm) original)
+            (return-from :answer -1))
+          (set! (.top vm) (- (.top vm) 1))
+          (let [frame (get (.frames vm) (.top vm))]
+            (set! at (.at frame))
+            (set! pc (.pc frame))
+            (rollback! (mut vm) (.mark frame)))))))
+
+(defn backtrack! [(re (mut Regex)) (text (ref Str)) (from i64) (to i64) (start i64)] (-> void)
+  (let [(mut at) start
+        flags (if (.. re program mixed) BYTES (.. re program flags))]
+    (set! (.. re back cursor) start)
+    (set! (.. re back top) 0)
+    (set! (.. re back used) 0)
+    (set! (.. re back fuel) (+ 1000000 (* 512 (- to from))))
+    (for i (range 0 (Vec::len (.. re back slots)))
+      (set! (mut (.. re back slots)) i -1))
+    (while (<= at to)
+      (set! at (candidate (.program re) text from to at))
+      (when (< at 0) (break))
+      (set! (mut (.. re back slots)) 0 at)
+      (let [end (run! (.program re) (mut (.back re)) text from to at (.. re program entry) -1)]
+        (when (>= end 0)
+          (for i (range 0 (Vec::len (.result re)))
+            (set! (mut (.result re)) i (get (.. re back slots) i)))
+          (set! (mut (.result re)) 1 end)
+          (break))
+        (when (<= (.. re back fuel) 0)
+          (set! (.exhausted re) true)
+          (break)))
+      (set! at (+ at (c/width (c/rune text at to flags) flags))))))
+
+;;; Find at or after AT. The anchor positions remain FROM and TO, independent
+;;; of AT, so scanning repeatedly does not invent new line beginnings.
+(defn search! [(re (mut Regex)) (text (ref Str)) (from i64) (to i64) (at i64)] (-> Match)
+  (set! (.exhausted re) false)
+  (set! (mut (.result re)) 0 -1)
+  (set! (mut (.result re)) 1 -1)
+  (when (and (>= from 0) (>= at from) (<= at to) (<= to (Str::len text)))
+    (cond
+      (.. re program exact)
+      (let [n (Str::len (.. re program prefix))
+            hit (literal/find text at to (.. re program prefix) (.. re program prefix-probe))]
+        (when (or (= n 0) (< hit to))
+          (set! (mut (.result re)) 0 hit)
+          (set! (mut (.result re)) 1 (+ hit n))))
+      (dictionary? re)
+      (let [hit (sequence-hit re text at to false)]
+        (set! (mut (.result re)) 0 (.start hit))
+        (set! (mut (.result re)) 1 (.end hit)))
+      (and (> (.. re program suffix) 0)
+           (or (not (suffix! (.program re) (mut (.result re)) text from to at))
+               (>= (.. re program width) 0)))
+      0
+      (and (>= (.. re program width) 0)
+           (or (.. re program anchored) (<= (.. re program width) 32)))
+      (straight! (.program re) (mut (.result re)) text from to at)
+      (and (> (Str::len (.. re program required)) (Str::len (.. re program prefix)))
+           (= (literal/find text from to (.. re program required) (.. re program required-probe)) to))
+      0
+      (.. re program complex) (backtrack! (mut re) text from to at)
+      :else (pike! (mut re) text from to at)))
+  (capture re 0))
+
+(defn find! [(re (mut Regex)) (text (ref Str)) (from i64) (to i64)] (-> Match)
+  (search! (mut re) text from to from))

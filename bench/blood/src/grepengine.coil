@@ -1,0 +1,898 @@
+;;; Chunked file search. Each worker keeps its regex scratch, read buffer,
+;;; output buffer and capture list across files. Only writes contend on a
+;;; shared mutex. Sorted runs block at publication, bounding pending output
+;;; by the number of workers instead of the size of the tree.
+(module race.grepengine)
+
+(export Publisher Worker Outcome process! process-at! combine! drain-output! publish!)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.sync" :use [Mutex Guard Condvar])
+(import "safe.core" :use [borrow replace! move])
+(import "race.io" :as io)
+(import "race.compression" :use [OK TRUNCATED CORRUPT])
+(import "race.darwin" :as os)
+(import "race.grepargs" :as args :use [Options NORMAL COUNT HITS WITH WITHOUT FILES JSON AUTO RAW UTF8])
+(import "race.grepmatch" :as search :use [Query])
+(import "race.grepoutput" :as out :use [Line Stats Batch Piece])
+(import "race.regex" :as rx :use [Match])
+
+(defstruct Published [(next i64 :default 0) (any bool :default false) (failed bool :default false)])
+
+(defstruct Publisher
+  [(ordered bool)
+   (state (Mutex Published) :default (Mutex::new (Published)))
+   (ready Condvar :default (Condvar::new))])
+
+(defstruct Worker
+  [(query Query)
+   (data Str :default (Str::new))
+   (buffer Str :default (Str::new))
+   (batch Batch :default (Batch))
+   (partial Batch :default (Batch))])
+
+(defstruct Outcome
+  [(selected bool :default false)
+   (failed bool :default false)
+   (stats Stats :default (Stats))])
+
+(defn combine! [(a (mut Outcome)) (b (ref Outcome))] (-> void)
+  (set! (.selected a) (or (.selected a) (.selected b)))
+  (set! (.failed a) (or (.failed a) (.failed b)))
+  (out/add! (mut (.stats a)) (.stats b)))
+
+(defstruct Run
+  [(index i64)
+   (explicit bool)
+   (first bool :default true)
+   (began bool :default false)
+   (joined bool :default false)
+   (stopped bool :default false)
+   (skipped bool :default false)
+   (failed bool :default false)
+   (binary i64 :default -1)
+   (rows i64 :default 0)
+   (groups i64 :default 0)
+   (total-hits i64 :default 0)
+   (last i64 :default 0)
+   (last-end i64 :default 0)
+   (remaining i64 :default 0)
+   (written i64 :default 0)
+   (decoration i64 :default 0)
+   (separator i64 :default 0)
+   (stats Stats :default (Stats :searches 1))])
+
+(defn flush! [(pub (ref Publisher))
+              (r (mut Run))
+              (o (ref Options))
+              (buf (mut Str))
+              (final bool)] (-> void)
+  (let [n (Str::len buf)]
+    (when (or (> n 0) (and final (.ordered pub)))
+      (let [(mut guard) (Mutex::lock (.state pub))]
+        (when (.ordered pub)
+          (while (!= (.next (Guard::get guard)) (.index r))
+            (Guard::wait (mut guard) (.ready pub))))
+        (let [state (Guard::get-mut (mut guard))]
+          (when (and (> n 0) (not (.failed state)))
+            (when (and (.first r) (.any state) (= (.mode o) NORMAL))
+              (cond
+                (and (.heading o) (= (.names o) 1))
+                (do
+                  (set! (.separator r) 1)
+                  (unless (io/write! 1 (Str::from "\n")) (set! (.failed state) true)))
+                (and (.group-separator o) (or (> (.before o) 0) (> (.after o) 0)))
+                (let [(mut sep) (Str::copy (.group-sep o))]
+                  (when (.crlf o) (Str::push! (mut sep) 13))
+                  (Str::push! (mut sep) (.term o))
+                  (set! (.separator r) (Str::len sep))
+                  (unless (io/write! 1 sep) (set! (.failed state) true)))))
+            (unless (io/write! 1 buf) (set! (.failed state) true))
+            (set! (.any state) true)
+            (set! (.written r) (+ (.written r) n))
+            (set! (.first r) false))
+          (when (.failed state)
+            (set! (.failed r) true)
+            (set! (.stopped r) true))
+          (when (and final (.ordered pub))
+            (set! (.next state) (+ 1 (.next state)))
+            (Condvar::notify-all (.ready pub))))))
+    (io/clear! (mut buf))))
+
+(defn failure! [(r (mut Run)) (o (ref Options)) (path (ref Str)) (reason (slice u8))] (-> void)
+  (set! (.failed r) true)
+  (set! (.stopped r) true)
+  (when (.messages o) (args/error! (str-of "{}: {}" path reason))))
+
+(defn limited? [(r (ref Run)) (o (ref Options))] (-> bool)
+  (and (>= (.limit o) 0) (>= (.groups r) (.limit o))))
+
+(defn early? [(o (ref Options))] (-> bool)
+  (and (not (.stats o)) (or (.quiet o) (= (.mode o) WITH) (= (.mode o) WITHOUT))))
+
+(defn printing? [(r (ref Run)) (o (ref Options))] (-> bool)
+  (and (not (.quiet o)) (or (= (.mode o) JSON) (and (= (.mode o) NORMAL) (< (.binary r) 0)))))
+
+(defn simple? [(o (ref Options))] (-> bool)
+  (and (not (.invert o))
+       (not (.stats o))
+       (not (.multi o))
+       (not (.crlf o))
+       (not (.passthru o))
+       (or (< (.limit o) 0) (= (.after o) 0))
+       (!= (.mode o) HITS)
+       (!= (.mode o) JSON)
+       (or (!= (.mode o) NORMAL)
+           (.quiet o)
+           (and (not (.only o))
+                (not (.number o))
+                (not (.column o))
+                (not (.offset o))
+                (not (.trim o))
+                (not (.replace o))
+                (not (.passthru o))
+                (not (.color o))
+                (not (.heading o))
+                (not (.crlf o))
+                (= (.columns o) 0)
+                (not (.line-buffered o))
+                (= (.before o) 0)
+                (= (.after o) 0)))))
+
+(defn record-line! :inline (Always) [(r (mut Run))] (-> void)
+  (set! (.groups r) (+ (.groups r) 1))
+  (set! (.. r stats lines) (+ (.. r stats lines) 1)))
+
+;;; No line index is needed for the default format. Jump from one required
+;;; literal to the next and find the bounds of those records alone. For -l
+;;; and -c on exact literals even the beginning of the record is immaterial.
+(defn sparse! [(q (mut Query))
+               (buf (mut Str))
+               (r (mut Run))
+               (o (ref Options))
+               (path (ref Str))
+               (s (ref Str))
+               (from i64)
+               (to i64)] (-> void)
+  (let [(mut at) from
+        skip (search/skip? q)
+        exact (search/exact? q)
+        print (printing? r o)
+        early (early? o)
+        names (= (.names o) 1)
+        term (.term o)]
+    (search/reset! (mut q))
+    (while (< at to)
+      (let [hit (if skip (search/candidate! (mut q) s at to) at)]
+        (when (= hit to) (break))
+        (when (and exact early)
+          (record-line! (mut r))
+          (set! (.stopped r) true)
+          (break))
+        (let [end (io/find-byte s hit to term)
+              prev (if (and (> hit at) (or print (not exact))) (io/find-last s at hit term) hit)
+              lo (if (= prev hit) at (+ prev 1))
+              hi (if (and (.crlf o) (> end lo) (= (Str::byte s (- end 1)) 13)) (- end 1) end)
+              selected (or exact (search/test! (mut q) s lo hi hit))]
+          (when (and (not exact) (rx/exhausted? (.re q)))
+            (failure! (mut r) o path "regular expression exceeded the work or capture limit")
+            (break))
+          (when selected
+            (record-line! (mut r))
+            (when print
+              (when names
+                (io/append! (mut buf) path 0 (Str::len path))
+                (if (.null o)
+                    (Str::push! (mut buf) 0)
+                    (io/append! (mut buf) (.match-sep o) 0 (Str::len (.match-sep o)))))
+              (if (< end to)
+                  (io/append! (mut buf) s lo (+ end 1))
+                  (do (io/append! (mut buf) s lo end) (Str::push! (mut buf) term))))
+            (when (or early (limited? r o))
+              (set! (.stopped r) true)
+              (break)))
+          (set! at (+ end 1)))))))
+
+(defn line-at [(o (ref Options))
+               (s (ref Str))
+               (start i64)
+               (to i64)
+               (number i64)
+               (offset i64)] (-> Line)
+  (let [end (io/find-byte s start to (.term o))
+        cr
+          (and (.crlf o)
+               (= (.term o) 10)
+               (< end to)
+               (> end start)
+               (= (Str::byte s (- end 1)) 13))]
+    (Line
+      :start start
+      :end (if cr (- end 1) end)
+      :next (if (< end to) (+ end 1) end)
+      :number number
+      :offset offset)))
+
+;;; A trailing CR on an unterminated CRLF record is outside the match
+;;; subject but is still part of the original bytes printed for the line.
+(defn subject-end [(o (ref Options)) (s (ref Str)) (line (ref Line))] (-> i64)
+  (let [hi (.end line)]
+    (if (and (.crlf o) (= hi (.next line)) (> hi (.start line)) (= (Str::byte s (- hi 1)) 13))
+        (- hi 1)
+        hi)))
+
+(defn save-piece! [(batch (mut Batch))
+                   (q (ref Query))
+                   (o (ref Options))
+                   (s (ref Str))
+                   (hit (ref Match))] (-> void)
+  (let [lo (Str::len (.values batch))]
+    (when (.replace o) (search/replacement! (mut (.values batch)) (.replacement o) (.re q) s))
+    (out/add-piece! (mut batch)
+                    (Piece
+                      :span hit
+                      :value (Match :start lo :end (Str::len (.values batch)))))))
+
+;;; Skip a zero-length match abutting a preceding nonempty match. After an
+;;; empty match, the byte-indexed CLI resumes one byte later. Character
+;;; classes and assertions still see Unicode scalar boundaries.
+(defn advance! [(q (mut Query))
+                (s (ref Str))
+                (lo i64)
+                (hi i64)
+                (m (ref Match))] (-> Match)
+  (let [empty (= (.start m) (.end m))
+        at (if empty (+ 1 (.end m)) (.end m))
+        hit (search/next! (mut q) s lo hi at)]
+    (if (and (not empty) (= (.start hit) (.end hit)) (= (.end hit) (.end m)))
+        (search/next! (mut q) s lo hi (+ 1 (.end hit)))
+        hit)))
+
+(defn all-hits? [(o (ref Options))] (-> bool)
+  (or (= (.mode o) JSON)
+      (= (.mode o) HITS)
+      (.stats o)
+      (.vim o)
+      (.replace o)
+      (.only o)
+      (.color o)
+      (and (> (.columns o) 0) (.column o))))
+
+(defn gather! [(batch (mut Batch))
+               (q (mut Query))
+               (o (ref Options))
+               (s (ref Str))
+               (line (ref Line))
+               (first (ref Match))] (-> i64)
+  (let [(mut m) (Match :start (.start first) :end (.end first))
+        (mut hits) 0
+        all (all-hits? o)
+        end (subject-end o s line)
+        limit (if (< end (.end line)) end (.next line))
+        save (and (not (.quiet o)) (or (= (.mode o) NORMAL) (= (.mode o) JSON)))]
+    (while (and (>= (.start m) 0) (< (.start m) limit))
+      (when save (save-piece! (mut batch) q o s m))
+      (set! hits (+ hits 1))
+      (unless all (break))
+      (set! m (advance! (mut q) s (.start line) end m)))
+    hits))
+
+(defn render! [(buf (mut Str))
+               (r (mut Run))
+               (o (ref Options))
+               (path (ref Str))
+               (s (ref Str))
+               (line (ref Line))
+               (selected bool)
+               (batch (ref Batch))] (-> void)
+  (let [extra (out/render! (mut buf) o path s line selected batch)]
+    (set! (.decoration r) (+ (.decoration r) extra))))
+
+;;; Recover prior context from the original file. Inverted searches may
+;;; need the excluded matches for colors, columns or substitution text.
+(defn preceding! [(buf (mut Str))
+                  (r (mut Run))
+                  (o (ref Options))
+                  (path (ref Str))
+                  (s (ref Str))
+                  (from i64)
+                  (line (ref Line))
+                  (batch (mut Batch))
+                  (q (mut Query))] (-> void)
+  (let [(mut i) (.start line)
+        (mut number) (.number line)]
+    (when (and (or (> (.before o) 0) (> (.after o) 0)) (not (.passthru o)))
+      (while (and (> i from) (> number (+ (.last r) 1)) (< (- (.number line) number) (.before o)))
+        (let [prev (io/find-last s from (- i 1) (.term o))]
+          (set! i (if (= prev (- i 1)) from (+ prev 1)))
+          (set! number (- number 1))))
+      (when (and (> (.last r) 0)
+                 (> number (+ (.last r) 1))
+                 (.group-separator o)
+                 (!= (.mode o) JSON))
+        (io/append! (mut buf) (.group-sep o) 0 (Str::len (.group-sep o)))
+        (when (.crlf o) (Str::push! (mut buf) 13))
+        (Str::push! (mut buf) (.term o)))
+      (while (< i (.start line))
+        (let [prev (line-at o s i (.start line) number (+ (.offset line) (- i (.start line))))]
+          (out/reset! (mut batch))
+          (when (.invert o)
+            (let [hit (search/next! (mut q) s i (subject-end o s prev) i)]
+              (when (>= (.start hit) 0) (gather! (mut batch) (mut q) o s prev hit))))
+          (render! (mut buf) (mut r) o path s prev false batch)
+          (set! i (.next prev))
+          (set! number (+ number 1)))))))
+
+(defn print-group! [(buf (mut Str))
+                    (partial (mut Batch))
+                    (r (mut Run))
+                    (o (ref Options))
+                    (path (ref Str))
+                    (s (ref Str))
+                    (line (ref Line))
+                    (batch (ref Batch))
+                    (rows i64)
+                    (cross bool)] (-> void)
+  (cond
+    (= (.mode o) JSON) (render! (mut buf) (mut r) o path s line true batch)
+    (and cross (.replace o) (or (not (.vim o)) (.only o)))
+    (let [extra (out/multi-replace! (mut buf) o path s line batch (mut (.joined r)))]
+      (set! (.decoration r) (+ (.decoration r) extra)))
+    (and (.replace o) (not cross))
+    (let [end (.. (Vec::at (.items batch) (- (.count batch) 1)) span end)
+          (mut whole)
+            (Line
+              :start (.start line)
+              :end (.end line)
+              :next (.next line)
+              :number (.number line)
+              :offset (.offset line))]
+      (when (> end (.end whole)) (set! (.end whole) end))
+      (render! (mut buf) (mut r) o path s whole true batch))
+    :else
+    (let [(mut at) (.start line)
+          (mut index) 0
+          column (+ 1 (- (.. (Vec::at (.items batch) 0) span start) (.start line)))]
+      (for row (range 0 rows)
+        (let [physical
+                (line-at o
+                         s
+                         at
+                         (.next line)
+                         (+ (.number line) row)
+                         (+ (.offset line) (- at (.start line))))]
+          (out/reset! (mut partial))
+          (while (< index (.count batch))
+            (let [piece (Vec::at (.items batch) index)
+                  lo (.. piece span start)
+                  hi (.. piece span end)]
+              (when (and (>= lo (.next physical)) (< row (- rows 1))) (break))
+              (when (and (or (>= lo at) (> hi at)) (or (not (.vim o)) (>= lo at)))
+                (let [start (if (< lo at) at lo)
+                      last (if (> hi (.end physical)) (.end physical) hi)
+                      end
+                        (if (and (.crlf o) (.only o) (> last start) (= (Str::byte s (- last 1)) 13))
+                            (- last 1)
+                            last)]
+                  ; A match consisting of only a terminator still
+                  ; contributes a column and a vimgrep entry.
+                  (when (or (> end start)
+                            (and (= hi lo) (= end start))
+                            (and (not (.only o)) (>= lo at) (< lo (.next physical))))
+                    (out/add-piece! (mut partial)
+                                    (Piece
+                                      :span (Match :start start :end (if (< end start) start end))
+                                      :origin (+ (.offset line) (- lo (.start line)))
+                                      :column
+                                        (cond
+                                          (.vim o) 0
+                                          (.only o) (+ 1 (- lo (.start line)))
+                                          :else column))))))
+              (when (> hi (.next physical)) (break))
+              (set! index (+ index 1))))
+          (when (or (and (not (.vim o)) (not (.only o))) (> (.count partial) 0))
+            (let [extra (out/text! (mut buf) o path s physical true partial)]
+              (set! (.decoration r) (+ (.decoration r) extra))))
+          (set! at (.next physical)))))))
+
+(defn end-joined! [(buf (mut Str)) (r (mut Run)) (o (ref Options))] (-> void)
+  (when (.joined r)
+    (when (.crlf o) (Str::push! (mut buf) 13))
+    (Str::push! (mut buf) (.term o))
+    (set! (.joined r) false)))
+
+(defn dispatch! [(buf (mut Str))
+                 (partial (mut Batch))
+                 (r (mut Run))
+                 (q (mut Query))
+                 (o (ref Options))
+                 (path (ref Str))
+                 (s (ref Str))
+                 (from i64)
+                 (line (ref Line))
+                 (batch (ref Batch))
+                 (rows i64)
+                 (hits i64)
+                 (matched bool)] (-> void)
+  (let [limited (limited? r o)
+        selected (and (!= (.invert o) matched) (not (and limited (.passthru o))))
+        context (or (> (.remaining r) 0) (.passthru o))]
+    (unless selected (end-joined! (mut buf) (mut r) o))
+    (when selected
+      (set! (.last-end r) (+ (.offset line) (- (.next line) (.start line))))
+      (set! (.groups r) (+ (.groups r) (if (and (.multi o) (.cross q) (> hits 0)) hits 1)))
+      (set! (.total-hits r) (+ (.total-hits r) (if (> hits 0) hits 1)))
+      (set! (.. r stats lines) (+ (.. r stats lines) rows))
+      (set! (.. r stats matches) (+ (.. r stats matches) hits)))
+    (when (and (printing? r o) (or selected context))
+      (unless (.began r)
+        (let [before (Str::len buf)]
+          (out/begin! (mut buf) o path)
+          (when (and (.color o) (.heading o) (= (.names o) 1))
+            (let [term (if (and (.crlf o) (not (.null o))) 2 1)]
+              (set! (.decoration r) (+ (.decoration r) (- (Str::len buf) before (Str::len path) term))))))
+        (set! (.began r) true))
+      (when selected (preceding! (mut buf) (mut r) o path s from line (mut partial) (mut q)))
+      (if (and selected (.multi o) (!= (.term o) 0) (> hits 0))
+          (print-group! (mut buf) (mut partial) (mut r) o path s line batch rows (.cross q))
+          (render! (mut buf) (mut r) o path s line selected batch))
+      (set! (.last r) (+ (.number line) rows -1)))
+    (if (and selected (not limited))
+        (set! (.remaining r) (.after o))
+        (when (> (.remaining r) 0) (set! (.remaining r) (- (.remaining r) rows))))
+    (when (or (and selected (early? o))
+              (and (limited? r o) (not (.passthru o)) (<= (.remaining r) 0)))
+      (set! (.. r stats bytes) (.last-end r))
+      (set! (.stopped r) true))
+    (set! (.rows r) (+ (.rows r) rows))))
+
+(defn records! [(w (mut Worker))
+                (pub (ref Publisher))
+                (r (mut Run))
+                (o (ref Options))
+                (path (ref Str))
+                (s (ref Str))
+                (from i64)
+                (to i64)] (-> void)
+  (let [(mut at) from
+        base (.. r stats bytes)]
+    (while (and (< at to) (not (.stopped r)))
+      (let [line (line-at o s at to (+ 1 (.rows r)) (+ base (- at from)))
+            first (search/next! (mut (.query w)) s at (subject-end o s line) at)]
+        (out/reset! (mut (.batch w)))
+        (let [hits
+                (cond
+                  (< (.start first) 0) 0
+                  (and (.invert o) (not (.passthru o)) (<= (.remaining r) 0)) 1
+                  :else (gather! (mut (.batch w)) (mut (.query w)) o s line first))]
+          (when (rx/exhausted? (.. w query re))
+            (failure! (mut r) o path "regular expression exceeded the work or capture limit")
+            (break))
+          (dispatch! (mut (.buffer w))
+                     (mut (.partial w))
+                     (mut r)
+                     (mut (.query w))
+                     o
+                     path
+                     s
+                     from
+                     line
+                     (.batch w)
+                     1
+                     hits
+                     (>= (.start first) 0)))
+        (when (or (.line-buffered o) (>= (Str::len (.buffer w)) 65536))
+          (flush! pub (mut r) o (mut (.buffer w)) false))
+        (set! at (.next line))))))
+
+;;; Aggregate intersecting matches into a group of complete physical lines.
+;;; The stream cursor and all offsets are byte positions in the original file.
+(defn multiline! [(w (mut Worker))
+                  (pub (ref Publisher))
+                  (r (mut Run))
+                  (o (ref Options))
+                  (path (ref Str))
+                  (s (ref Str))
+                  (from i64)
+                  (to i64)] (-> void)
+  (let [(mut at) from
+        (mut hit) (search/next! (mut (.query w)) s from to from)]
+    (while (and (< at to) (not (.stopped r)))
+      (let [(mut line) (line-at o s at to (+ 1 (.rows r)) (- at from))
+            (mut rows) 1
+            (mut hits) 0]
+        (out/reset! (mut (.batch w)))
+        (while (and (>= (.start hit) 0)
+                    (< (.start hit) (.next line))
+                    (or (.. w query cross)
+                        (= (.end line) (subject-end o s line))
+                        (< (.start hit) (subject-end o s line))))
+          (unless (.invert o) (save-piece! (mut (.batch w)) (.query w) o s hit))
+          (set! hits (+ hits 1))
+          (while (> (.end hit) (.next line))
+            (let [last (line-at o s (.next line) to 0 0)]
+              (set! (.end line) (.end last))
+              (set! (.next line) (.next last))
+              (set! rows (+ rows 1))))
+          (when (and (.. w query cross)
+                     (not (.invert o))
+                     (>= (.limit o) 0)
+                     (>= (+ (.groups r) hits) (.limit o)))
+            (set! hit (Match))
+            (break))
+          (set! hit (advance! (mut (.query w)) s from to hit)))
+        (when (rx/exhausted? (.. w query re))
+          (failure! (mut r) o path "regular expression exceeded the work or capture limit")
+          (break))
+        (if (and (.invert o) (> rows 1))
+            ; An excluded multiline span may contain only part of a
+            ; requested context window. Account for every physical line.
+            (let [(mut pos) at]
+              (for row (range 0 rows)
+                (when (.stopped r) (break))
+                (let [part (line-at o s pos to (+ (.number line) row) (- pos from))]
+                  (dispatch! (mut (.buffer w))
+                             (mut (.partial w))
+                             (mut r)
+                             (mut (.query w))
+                             o
+                             path
+                             s
+                             from
+                             part
+                             (.batch w)
+                             1
+                             0
+                             true)
+                  (set! pos (.next part)))))
+            (dispatch! (mut (.buffer w))
+                       (mut (.partial w))
+                       (mut r)
+                       (mut (.query w))
+                       o
+                       path
+                       s
+                       from
+                       line
+                       (.batch w)
+                       rows
+                       hits
+                       (> hits 0)))
+        (when (or (.line-buffered o) (>= (Str::len (.buffer w)) 65536))
+          (flush! pub (mut r) o (mut (.buffer w)) false))
+        (set! at (.next line))))
+    (end-joined! (mut (.buffer w)) (mut r) o)))
+
+(defn scan-text! [(w (mut Worker))
+                  (pub (ref Publisher))
+                  (r (mut Run))
+                  (o (ref Options))
+                  (path (ref Str))
+                  (s (ref Str))
+                  (from i64)
+                  (to i64)] (-> void)
+  (cond
+    (and (simple? o) (or (search/skip? (.query w)) (search/planned? (.query w))))
+    (sparse! (mut (.query w)) (mut (.buffer w)) (mut r) o path s from to)
+    (and (.multi o) (!= (.term o) 0)) (multiline! (mut w) pub (mut r) o path s from to)
+    :else (records! (mut w) pub (mut r) o path s from to))
+  (unless (.stopped r)
+    (set! (.. r stats bytes) (+ (.. r stats bytes) (- to from))))
+  (when (>= (Str::len (.buffer w)) 65536)
+    (flush! pub (mut r) o (mut (.buffer w)) false)))
+
+;;; Split opaque binary runs at NUL when only a match indication will be
+;;; printed. Count and JSON modes instead inspect the original records.
+(defn split-binary [(s (ref Str)) (nul i64)] (-> Str)
+  (let [n (Str::len s)
+        (mut out) (Str::with-capacity n)
+        (mut at) 0
+        (mut end) nul]
+    (while (< end n)
+      (io/append! (mut out) s at end)
+      (Str::push! (mut out) 10)
+      (set! at (+ end 1))
+      (set! end (io/find-byte s at n 0)))
+    (io/append! (mut out) s at n)
+    out))
+
+(defn scan! [(w (mut Worker))
+             (pub (ref Publisher))
+             (r (mut Run))
+             (o (ref Options))
+             (path (ref Str))
+             (s (ref Str))
+             (from i64)] (-> void)
+  (let [to (Str::len s)
+        nul (if (and (= (.term o) 10) (!= (.binary o) 2)) (io/find-byte s from to 0) to)
+        offset (+ (.. r stats bytes) (- nul from))]
+    (cond
+      (= nul to) (scan-text! (mut w) pub (mut r) o path s from to)
+      ; Ordinary traversal stops at the first binary record. Preserve
+      ; output already selected on complete records before that record.
+      (and (not (.explicit r)) (= (.binary o) 0))
+      (do
+        (if (or (= (.mode o) COUNT)
+                (= (.mode o) HITS)
+                (= (.mode o) WITHOUT)
+                (and (= (.mode o) WITH) (.invert o) (not (.quiet o))))
+            (set! (.skipped r) true)
+            (let [last (io/find-last s from nul 10)]
+              (when (< last nul)
+                (scan-text! (mut w) pub (mut r) o path s from (+ last 1)))))
+        (unless (.stopped r) (set! (.binary r) offset))
+        (set! (.stopped r) true))
+      :else
+      (do
+        (when (< (.binary r) 0) (set! (.binary r) offset))
+        (if (or (= (.mode o) COUNT)
+                (= (.mode o) HITS)
+                (= (.mode o) JSON)
+                (= (.mode o) WITH)
+                (= (.mode o) WITHOUT))
+            (scan-text! (mut w) pub (mut r) o path s from to)
+            (scan-text! (mut w) pub (mut r) o path (split-binary s nul) from to))))))
+
+(defn narrow! [(w (mut Worker))
+               (pub (ref Publisher))
+               (r (mut Run))
+               (o (ref Options))
+               (path (ref Str))
+               (s (ref Str))
+               (first bool)] (-> void)
+  (let [start (if first (search/encoding-offset s (.encoding o)) 0)]
+    (if (= (.encoding o) UTF8)
+        (let [data (search/utf8-text s start)]
+          (scan! (mut w) pub (mut r) o path data 0))
+        (scan! (mut w) pub (mut r) o path s start))))
+
+(defn all! [(w (mut Worker))
+            (pub (ref Publisher))
+            (r (mut Run))
+            (o (ref Options))
+            (path (ref Str))
+            (s (ref Str))] (-> void)
+  (if (search/wide? s (.encoding o))
+      (let [data (search/decode s (.encoding o))]
+        (scan! (mut w) pub (mut r) o path data 0))
+      (narrow! (mut w) pub (mut r) o path s true)))
+
+;;; A literal existence check can succeed before the rest of the line
+;;; has arrived. No record-sensitive assertion may use that shortcut.
+(defn found-early? [(q (mut Query)) (o (ref Options)) (s (ref Str))] (-> bool)
+  (and (early? o)
+       (not (.invert o))
+       (not (.crlf o))
+       (search/skip? q)
+       (search/exact? q)
+       (not (search/wide? s (.encoding o)))
+       (do
+         (search/reset! (mut q))
+         (< (search/candidate! (mut q) s (search/encoding-offset s (.encoding o)) (Str::len s))
+            (Str::len s)))))
+
+;;; Read the first block directly when the walker knows a regular file's
+;;; length. An extra byte detects growth since reading the directory. A
+;;; short or longer read falls back to the line reader without losing its
+;;; partial record. Unknown stream sizes always require an explicit EOF.
+(defn stream! [(w (mut Worker))
+               (pub (ref Publisher))
+               (r (mut Run))
+               (o (ref Options))
+               (path (ref Str))
+               (file (mut io/Input))
+               (size i64)] (-> void)
+  ; Detach the scratch buffer so the entire Worker is available to a scan
+  ; while its current chunk is borrowed immutably.
+  (let [(mut data) (replace! (mut (.data w)) (Str::new))
+        (mut first) true
+        known (and (> size 0) (< size 1048576))
+        small
+          (and (early? o)
+               (not (.invert o))
+               (search/skip? (.query w))
+               (search/exact? (.query w)))]
+    (while (not (.stopped r))
+      (let [direct (and first (or known small))
+            amount (if (and small (or (not known) (>= size 4096))) 4096 (+ size 1))
+            n
+              (if direct
+                  (io/read-block! (mut file) (mut data) amount)
+                  (io/read-chunk! (mut file) (mut data)))]
+        (when (< n 0) (failure! (mut r) o path "read failed") (break))
+        (when (= n 0) (break))
+        (when direct
+          (when (or (and known (= n size) (< n amount))
+                    (found-early? (mut (.query w)) o data))
+            (all! (mut w) pub (mut r) o path data)
+            (break))
+          (when (!= (Str::byte data (- n 1)) 10)
+            (let [(mut suffix) (Str::new)
+                  more (io/read-chunk! (mut file) (mut suffix))]
+              (when (< more 0) (failure! (mut r) o path "read failed") (break))
+              (io/append! (mut data) suffix 0 more))))
+        (when (and first (search/wide? data (.encoding o)))
+          ; UTF-16 can split a byte-oriented chunk in the middle of a code
+          ; unit. Reassemble that stream before decoding its BOM and pairs.
+          (let [(mut more) (Str::new)]
+            (loop (let [read (io/read-chunk! (mut file) (mut more))]
+                    (when (< read 0) (failure! (mut r) o path "read failed") (break))
+                    (when (= read 0) (break))
+                    (io/append! (mut data) more 0 read))))
+          (unless (.failed r) (all! (mut w) pub (mut r) o path data))
+          (break))
+        ; The same kernel read may end in a partial binary record. For
+        ; explicit inputs that already means a notice instead of raw text.
+        (when (and (< (.binary r) 0)
+                   (or (.explicit r) (= (.binary o) 1))
+                   (!= (.binary o) 2)
+                   (> (Str::len (.pending file)) 0))
+          (let [length (Str::len (.pending file))
+                next (io/find-byte (.pending file) 0 length 0)]
+            (when (and (< next length) (= (io/find-byte data 0 (Str::len data) 0) (Str::len data)))
+              (set! (.binary r) (+ (.. r stats bytes) (Str::len data) next)))))
+        (narrow! (mut w) pub (mut r) o path data first)
+        (set! first false)))
+    (set! (.data w) data)))
+
+(defn finish! [(r (mut Run))
+               (pub (ref Publisher))
+               (o (ref Options))
+               (path (ref Str))
+               (buf (mut Str))
+               (started i64)] (-> Outcome)
+  (let [found (> (.groups r) 0)
+        selected
+          (and (not (.failed r))
+               (if (.skipped r)
+                   (= (.mode o) WITHOUT)
+                   (!= (= (.mode o) WITHOUT) found)))]
+    (when (or (.stats o) (= (.mode o) JSON))
+      (set! (.. r stats nanos) (- (os/now-ns) started))
+      (when (and (limited? r o) (not (.passthru o)))
+        (set! (.. r stats bytes) (.last-end r)))
+      (when (and (>= (.binary r) 0) (or (= (.mode o) NORMAL) (> (.. r stats bytes) (.binary r))))
+        (set! (.. r stats bytes) (.binary r)))
+      (set! (.. r stats printed) (- (+ (Str::len buf) (.written r)) (.decoration r))))
+    (when found (set! (.. r stats files) 1))
+    (unless (or (.failed r) (.skipped r) (.quiet o))
+      (case (.mode o)
+        COUNT (out/count! (mut buf) o path (.groups r))
+        HITS (out/count! (mut buf) o path (.total-hits r))
+        WITH (when selected (out/path-line! (mut buf) o path))
+        WITHOUT (when selected (out/path-line! (mut buf) o path))
+        JSON
+          (when (.began r)
+            (set! (.. r stats files) 1)
+            (out/end! (mut buf) path (.stats r) (.binary r))
+            (unless found (set! (.. r stats files) 0)))
+        (when (and found (>= (.binary r) 0))
+          (out/binary! (mut buf) o path (.binary r) (and (not (.explicit r)) (= (.binary o) 0))))))
+    (when (and (.stats o) (= (.mode o) NORMAL) found (>= (.binary r) 0))
+      (when (or (.explicit r) (!= (.binary o) 0))
+        (set! (.. r stats matches) 1)
+        (set! (.. r stats lines) 1))
+      (set! (.. r stats printed) (- (+ (Str::len buf) (.written r)) (.decoration r))))
+    ; Unordered worker output is block-buffered across small files. Keep
+    ; one write per completed block and relinquish the writer immediately.
+    (when (or (.ordered pub)
+              (.stats o)
+              (= (.mode o) JSON)
+              (.line-buffered o)
+              (.heading o)
+              (> (.before o) 0)
+              (> (.after o) 0)
+              (>= (Str::len buf) 65536))
+      (flush! pub (mut r) o (mut buf) true))
+    (when (> (.separator r) 0)
+      (set! (.. r stats printed) (+ (.. r stats printed) (.separator r))))
+    (Outcome
+      :selected selected
+      :failed (.failed r)
+      :stats (.stats r))))
+
+(defn streaming? [(o (ref Options))] (-> bool)
+  (not (or (.zip o) (.multi o) (= (.term o) 0) (> (.before o) 0) (>= (.encoding o) 3))))
+
+(defn archive-error! [(path (ref Str)) (status i64)] (-> void)
+  (case status
+    TRUNCATED (args/error! (str-of "{}: truncated compressed file" path))
+    CORRUPT (args/error! (str-of "{}: not a valid compressed file" path))
+    (args/error! (str-of "{}: could not decompress input" path)))
+  0)
+
+(defn process-as! [(w (mut Worker))
+                   (pub (ref Publisher))
+                   (o (ref Options))
+                   (path (ref Str))
+                   (display (ref Str))
+                   (explicit bool)
+                   (index i64)
+                   (input (Option io/Input))
+                   (size i64)] (-> Outcome)
+  (let [(mut r) (Run :index index :explicit explicit)
+        (mut damaged) false
+        started (if (or (.stats o) (= (.mode o) JSON)) (os/now-ns) 0)]
+    (cond
+      (streaming? o)
+      (match (move input)
+        (None [] (failure! (mut r) o path "could not open input"))
+        (Some [opened]
+              (let [(mut file) opened] (stream! (mut w) pub (mut r) o display (mut file) size))))
+      (.zip o)
+      (match (io/read-z path)
+        (None [] (failure! (mut r) o path "could not read input"))
+        (Some [decoded]
+              (all! (mut w) pub (mut r) o display (.data decoded))
+              (when (!= (.status decoded) OK)
+                (set! damaged true)
+                (when (.messages o) (archive-error! path (.status decoded))))))
+      :else
+      (match (io/read-all path)
+        (Some [s] (all! (mut w) pub (mut r) o display s))
+        (None [] (failure! (mut r) o path "could not read input"))))
+    ; A compressed stream can produce matches before its trailer fails.
+    ; Report those matches and still make the complete command fail.
+    (let [(mut result) (finish! (mut r) pub o display (mut (.buffer w)) started)]
+      (when damaged (set! (.failed result) true))
+      result)))
+
+(defn process-input! [(w (mut Worker))
+                      (pub (ref Publisher))
+                      (o (ref Options))
+                      (path (ref Str))
+                      (explicit bool)
+                      (index i64)
+                      (input (Option io/Input))
+                      (size i64)] (-> Outcome)
+  (if (or (!= (.path-sep o) #\/) (io/eq? path "-"))
+      (let [shown (out/display o path)]
+        (process-as! (mut w) pub o path shown explicit index input size))
+      (process-as! (mut w) pub o path path explicit index input size)))
+
+(defn process! [(w (mut Worker))
+                (pub (ref Publisher))
+                (o (ref Options))
+                (path (ref Str))
+                (explicit bool)
+                (index i64)] (-> Outcome)
+  (process-input! (mut w)
+                  pub
+                  o
+                  path
+                  explicit
+                  index
+                  (if (streaming? o)
+                      (io/open-input path)
+                      (None [io/Input]))
+                  0))
+
+;;; Use the visitor's current directory. Only the basename is resolved
+;;; again by the kernel, while all output still uses the original path.
+(defn process-at! [(w (mut Worker))
+                   (pub (ref Publisher))
+                   (o (ref Options))
+                   (path (ref Str))
+                   (base i64)
+                   (dir (ref os/Directory))
+                   (size i64)] (-> Outcome)
+  (process-input! (mut w)
+                  pub
+                  o
+                  path
+                  false
+                  0
+                  (if (streaming? o)
+                      (os/open-relative dir path base)
+                      (None [io/Input]))
+                  size))
+
+(defn publish! [(buf (mut Str)) (pub (ref Publisher)) (o (ref Options))] (-> bool)
+  (let [(mut r) (Run :index 0 :explicit false)]
+    (when (> (Str::len buf) 0)
+      (flush! pub (mut r) o (mut buf) false))
+    (not (.failed r))))
+
+(defn drain-output! [(w (mut Worker)) (pub (ref Publisher)) (o (ref Options))] (-> bool)
+  (publish! (mut (.buffer w)) pub o))

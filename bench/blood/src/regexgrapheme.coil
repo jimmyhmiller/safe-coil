@@ -1,0 +1,139 @@
+;;; Extended grapheme clusters, Unicode 17.0.0 UAX #29, section 3.1.1.
+;;; All three properties for a scalar share one range lookup. Compile this
+;;; small auxiliary table only for expressions that contain the \X atom.
+(module race.regexgrapheme)
+
+(export Table load! next)
+
+(import "safe.core" :use [size stop])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "race.regexchars" :as c)
+(import "race.regexranges" :as ranges)
+(import "race.regexdata" :as data)
+
+(defstruct Interval [(lo i64) (hi i64) (tag i64)])
+
+(defstruct Table [(rows (Vec Interval) :default (Vec::new [Interval]))])
+
+; Low nibble, in the order of the break class list in regexdata.py.
+(const CR 1)
+
+(const LF 2)
+
+(const CONTROL 3)
+
+(const L 4)
+
+(const V 5)
+
+(const T 6)
+
+(const LV 7)
+
+(const LVT 8)
+
+(const EXTEND 9)
+
+(const ZWJ 10)
+
+(const SPACING 11)
+
+(const PREPEND 12)
+
+(const REGIONAL 13)
+
+; Independent Extended_Pictographic and Indic_Conjunct_Break fields.
+(const PICTOGRAPH 16)
+
+(const CONSONANT 32)
+
+(const INDIC-EXTEND 64)
+
+(const LINKER 96)
+
+(defn load! [(table (mut Table))] (-> void)
+  (when (= (Vec::len (.rows table)) 0)
+    (let [s (data/graphemes)
+          (mut at) 0
+          (mut cursor) 0]
+      (while (< at (size s))
+        (let [lo (+ cursor (ranges/read! s (mut at)))
+              hi (+ lo (ranges/read! s (mut at)))
+              tag (ranges/read! s (mut at))]
+          (when (or (> hi 0x10ffff) (> tag 127)) (stop "invalid grapheme data"))
+          (Vec::push! (mut (.rows table))
+                      (Interval
+                        :lo lo
+                        :hi hi
+                        :tag tag))
+          (set! cursor (+ hi 1)))))))
+
+(defn classify [(table (ref Table)) (ch i64)] (-> i64)
+  (block :found
+    (when (< ch 128)
+      (return-from :found (case ch 13 CR 10 LF (if (or (< ch 32) (= ch 127)) CONTROL 0))))
+    (when (c/between? ch 0xac00 0xd7a3)
+      (return-from :found (if (= (% (- ch 0xac00) 28) 0) LV LVT)))
+    (let [(mut lo) 0
+          (mut hi) (Vec::len (.rows table))]
+      (while (< lo hi)
+        (let [mid (/ (+ lo hi) 2)
+              row (Vec::at (.rows table) mid)]
+          (cond
+            (< ch (.lo row)) (set! hi mid)
+            (> ch (.hi row)) (set! lo (+ mid 1))
+            :else (return-from :found (.tag row))))))
+    0))
+
+;;; The three context-dependent rules use only suffix information. An
+;;; Indic chain starts at a consonant and becomes joinable after a linker.
+;;; A pictograph may have extending marks before the joining ZWJ. The
+;;; regional flag tracks parity within the current run of indicators.
+(defn joined? [(prev i64) (tag i64) (indic i64) (emoji i64) (odd bool)] (-> bool)
+  (let [cur (& tag 15)]
+    (cond
+      (and (= prev CR) (= cur LF)) true
+      (or (c/between? prev CR CONTROL) (c/between? cur CR CONTROL)) false
+      (and (= prev L) (or (= cur L) (= cur V) (= cur LV) (= cur LVT))) true
+      (and (or (= prev LV) (= prev V)) (or (= cur V) (= cur T))) true
+      (and (or (= prev LVT) (= prev T)) (= cur T)) true
+      (or (= cur EXTEND) (= cur ZWJ) (= cur SPACING) (= prev PREPEND)) true
+      (and (= indic 2) (= (& tag 96) CONSONANT)) true
+      (and (= emoji 2) (!= (& tag PICTOGRAPH) 0)) true
+      :else (and odd (= cur REGIONAL)))))
+
+;;; Consume one whole cluster starting at AT. Invalid bytes terminate
+;;; clusters and cannot themselves satisfy \X. This atom always decodes
+;;; UTF-8, including in a pattern containing byte-oriented instructions.
+(defn next [(table (ref Table)) (s (ref Str)) (at i64) (hi i64)] (-> i64)
+  (block :end
+    (when (or (< at 0) (>= at hi) (> hi (Str::len s))) (return-from :end -1))
+    (let [first (c/rune s at hi 0)
+          (mut pos) (+ at (c/width first 0))
+          (mut tag) (classify table first)
+          (mut indic) 0
+          (mut emoji) 0
+          (mut odd) false]
+      (when (> first 0x10ffff) (return-from :end -1))
+      (while (< pos hi)
+        (let [prev (& tag 15)
+              ch (c/rune s pos hi 0)]
+          (when (> ch 0x10ffff) (break))
+          (set! indic
+                (case (& tag 96)
+                  CONSONANT 1
+                  INDIC-EXTEND indic
+                  LINKER (if (= indic 0) 0 2)
+                  0))
+          (set! emoji
+                (cond
+                  (!= (& tag PICTOGRAPH) 0) 1
+                  (and (= emoji 1) (= prev EXTEND)) 1
+                  (and (= emoji 1) (= prev ZWJ)) 2
+                  :else 0))
+          (set! odd (and (= prev REGIONAL) (not odd)))
+          (set! tag (classify table ch))
+          (unless (joined? prev tag indic emoji odd) (break))
+          (set! pos (+ pos (c/width ch 0)))))
+      pos)))

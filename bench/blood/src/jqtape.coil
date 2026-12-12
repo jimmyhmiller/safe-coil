@@ -1,0 +1,121 @@
+;;; Materialized arrays and slurps keep all of their records. For repeated
+;;; layouts, reconstruct the tape from an earlier decoded sibling. Structural
+;;; links are relocated to the new record, keys share their original bytes,
+;;; and the validated scalar slots supply all varying data.
+(module race.jqtape)
+(import "race.jqjson" :as j :use [Value Doc Cursor])
+(import "race.jqscan" :as scan :use [Step])
+(import "race.jqtext" :as t)
+(import "safe.vec" :use [Vec])
+(import "safe.str" :use [Str])
+(import "safe.core" :use [replace!])
+
+(defstruct Model [(steps (Vec Step)) (slots (Vec i64)) (base i64) (root Value) (canonical bool)])
+
+(defstruct Cache
+  [(models (Vec Model))
+   (values (Vec Value))
+   (tried i64 :default 0)
+   (first-byte i64)
+   (first-cell i64)
+   (samples i64 :default 0)])
+
+(defn cache [(d (ref Doc)) (lo i64)] (-> Cache)
+  (Cache
+    :models (Vec::new [Model])
+    :values (Vec::new [Value])
+    :first-byte lo
+    :first-cell (len (.cells d))))
+
+(defn learn! [(cache (mut Cache)) (d (ref Doc)) (v Value) (base i64) (lo i64) (hi i64)] (-> void)
+  (when (and (< (.tried cache) 16)
+             (< (len (.models cache)) 6)
+             (< (+ hi 16) (Str::len (.input d)))
+             (j/container? v))
+    (set! (.tried cache) (+ 1 (.tried cache)))
+    (let [(mut l) (scan/layout base lo)]
+      (when (scan/learn! (mut l) d v hi)
+        (for i (range (len (.steps l)))
+          (set! (.target (Vec::at-mut (mut (.steps l)) i)) (cast i32 i)))
+        (while (< (len (.values cache)) (len (.steps l)))
+          (Vec::push! (mut (.values cache)) (j/nil)))
+        (Vec::push! (mut (.models cache))
+                    (Model
+                      :steps (replace! (mut (.steps l)) (Vec::new [Step]))
+                      :slots (replace! (mut (.slots l)) (Vec::new [i64]))
+                      :base base
+                      :root v
+                      :canonical (.canonical l)))))))
+
+(defn shifted :inline (Always) [(v Value) (delta i64)] (-> Value)
+  (if (j/container? v) (Value :shape (.shape v) :at (+ (.at v) delta)) v))
+
+(defn rebuild! [(d (mut Doc)) (model (ref Model)) (values (ref (Vec Value))) (lo i64) (hi i64)]
+  (-> Value)
+  (let [start (len (.cells d))
+        delta (- start (.base model))
+        (mut canonical) (.canonical model)]
+    (Vec::reserve! (mut (.cells d)) (len (.slots model)))
+    (for i (range (len (.slots model)))
+      (let [slot (get (.slots model) i)
+            value
+              (if (< slot 0)
+                  (shifted (get (.cells d) (+ (.base model) i)) delta)
+                  (let [v (get values slot)]
+                    (when (scan/recode? (j/kind v)) (set! canonical false))
+                    (scan/decode! (mut d) v)))]
+        (Vec::push! (mut (.cells d)) value)))
+    (let [v (shifted (.root model) delta)]
+      (if canonical (j/save-source! (mut d) v lo hi) v))))
+
+;;; Once the input provides a meaningful sample, reserve space for the
+;;; expected number of cells. Keep the estimate bounded for mixed documents.
+(defn reserve! [(d (mut Doc)) (c (ref Cache)) (pos i64)] (-> void)
+  (let [bytes (- pos (.first-byte c))
+        remaining (- (Str::len (.input d)) pos)
+        slots (- (len (.cells d)) (.first-cell c))]
+    (when (and (> bytes 0) (> remaining 16384) (> slots 0))
+      (let [rate (/ (* (+ slots (.samples c)) 1024) bytes)
+            expected (/ (* remaining rate) 1024)
+            extra (+ expected (/ expected 8))]
+        (when (and (> extra 0) (< extra 8388608))
+          (Vec::reserve! (mut (.cells d)) extra))))))
+
+(defn next! [(d (mut Doc)) (p (mut Cursor)) (cache (mut Cache)) (depth i64)] (-> Value)
+  (block
+    :out
+      (let [lo (.pos p)]
+        (when (= (.samples cache) 32) (reserve! (mut d) cache lo))
+        (set! (.samples cache) (+ (.samples cache) 1))
+        (for i (range (len (.models cache)))
+          (let [model (Vec::at (.models cache) i)
+                hi (scan/scan! (.steps model) (.input d) lo (mut (.values cache)) false)]
+            (when (> hi lo)
+              (set! (.pos p) hi)
+              (return-from :out (rebuild! (mut d) model (.values cache) lo hi)))))
+        (let [base (len (.cells d))
+              value (j/read! (mut d) (mut p) depth)]
+          (learn! (mut cache) d value base lo (.pos p))
+          value))))
+
+(defn array! [(d (mut Doc)) (p (mut Cursor))] (-> Value)
+  (block :out
+    (set! (.pos p) (+ (.pos p) 1))
+    (let [lo (j/begin d)
+          (mut repeated) (cache d (.pos p))]
+      (unless (= (j/peek d (mut p)) 93)
+        (loop (set! (.pos p) (t/skip (.input d) (.pos p)))
+          (let [item (next! (mut d) (mut p) (mut repeated) 1)]
+            (when (= (j/kind item) j/Missing) (return-from :out item))
+            (j/push! (mut d) item))
+          (let [c (j/peek d (mut p))]
+            (when (= c 93) (break))
+            (unless (= c 44) (return-from :out (j/missing)))
+            (set! (.pos p) (+ (.pos p) 1)))))
+      (set! (.pos p) (+ (.pos p) 1))
+      (j/finish! (mut d) j/Array lo))))
+
+(defn read! [(d (mut Doc)) (p (mut Cursor))] (-> Value)
+  (if (and (> (- (Str::len (.input d)) (.pos p)) 1024) (= (Str::byte (.input d) (.pos p)) 91))
+      (array! (mut d) (mut p))
+      (j/read! (mut d) (mut p) 0)))

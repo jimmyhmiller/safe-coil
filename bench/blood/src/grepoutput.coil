@@ -1,0 +1,655 @@
+;;; Presentation shared by stream, context and multiline scanning. Line offsets
+;;; are absolute in the decoded input, span indices address the current chunk.
+(module race.grepoutput)
+
+(export Line
+        Piece
+        Batch
+        Stats
+        add!
+        add-piece!
+        reset!
+        display
+        path!
+        path-line!
+        count!
+        binary!
+        begin!
+        render!
+        text!
+        multi-replace!
+        end!
+        summary!
+        sep!
+        prefix!
+        terminator!
+        json-line!)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [nth])
+(import "race.grepargs" :use [Options JSON NORMAL COUNT HITS WITH WITHOUT])
+(import "race.regex" :use [Match])
+(import "race.io" :as io)
+(import "race.regexchars" :as c)
+
+(defstruct Line [(start i64) (end i64) (next i64) (number i64) (offset i64)])
+
+(defstruct Piece
+  [(span Match)
+   (value Match :default (Match))
+   (origin i64 :default -1)
+   (column i64 :default 0)])
+
+(defstruct Batch
+  [(items (Vec Piece) :default (Vec::new [Piece]))
+   (count i64 :default 0)
+   (values Str :default (Str::new))])
+
+(defstruct Stats
+  [(searches i64 :default 0)
+   (files i64 :default 0)
+   (lines i64 :default 0)
+   (matches i64 :default 0)
+   (bytes i64 :default 0)
+   (printed i64 :default 0)
+   (nanos i64 :default 0)])
+
+(defn reset! [(batch (mut Batch))] (-> void)
+  (set! (.count batch) 0)
+  (io/clear! (mut (.values batch))))
+
+(defn add-piece! [(batch (mut Batch)) (piece Piece)] (-> void)
+  (let [i (.count batch)]
+    (if (= i (Vec::len (.items batch)))
+        (Vec::push! (mut (.items batch)) piece)
+        (set! (mut (.items batch)) i piece))
+    (set! (.count batch) (+ i 1))))
+
+(defn add! [(a (mut Stats)) (b (ref Stats))] (-> void)
+  (set! (.searches a) (+ (.searches a) (.searches b)))
+  (set! (.files a) (+ (.files a) (.files b)))
+  (set! (.lines a) (+ (.lines a) (.lines b)))
+  (set! (.matches a) (+ (.matches a) (.matches b)))
+  (set! (.bytes a) (+ (.bytes a) (.bytes b)))
+  (set! (.printed a) (+ (.printed a) (.printed b)))
+  (set! (.nanos a) (+ (.nanos a) (.nanos b))))
+
+(defn display [(o (ref Options)) (path (ref Str))] (-> Str)
+  (if (io/eq? path "-")
+      (Str::from "<stdin>")
+      (let [n (Str::len path)
+            (mut result) (Str::with-capacity n)]
+        (if (= (.path-sep o) #\/)
+            (io/append! (mut result) path 0 n)
+            (for i (range 0 n)
+              (let [ch (Str::byte path i)]
+                (Str::push! (mut result) (if (= ch #\/) (.path-sep o) ch)))))
+        result)))
+
+(defn append! :inline (Always) [(b (mut Str)) (s (ref Str))] (-> void)
+  (io/append! (mut b) s 0 (Str::len s)))
+
+(defn path! [(b (mut Str)) (o (ref Options)) (path (ref Str))] (-> void)
+  (when (and (.hyperlinks o) (.color o))
+    ; File links use the displayed path, including --path-separator.
+    ; Escape controls that could terminate or alter the OSC sequence.
+    (Str::push-text! (mut b) "\x1b;]8;;file://")
+    (for i (range 0 (Str::len path))
+      (let [v (c/byte path i)]
+        (if (or (< v 32) (= v 127))
+            (do
+              (Str::push! (mut b) #\%)
+              (Str::push! (mut b) (nth "0123456789ABCDEF" (>> v 4)))
+              (Str::push! (mut b) (nth "0123456789ABCDEF" (& 15 v))))
+            (Str::push! (mut b) (cast u8 v)))))
+    (Str::push-text! (mut b) "\x1b;\\"))
+  (when (.color o) (Str::push-text! (mut b) "\x1b;[0m\x1b;[35m"))
+  (append! (mut b) path)
+  (when (.color o) (Str::push-text! (mut b) "\x1b;[0m"))
+  (when (and (.hyperlinks o) (.color o)) (Str::push-text! (mut b) "\x1b;]8;;\x1b;\\")))
+
+(defn path-line! [(b (mut Str)) (o (ref Options)) (path (ref Str))] (-> void)
+  (path! (mut b) o path)
+  (when (and (.crlf o) (not (.null o))) (Str::push! (mut b) 13))
+  (Str::push! (mut b) (if (.null o) 0 (.term o))))
+
+(defn count! [(b (mut Str)) (o (ref Options)) (path (ref Str)) (n i64)] (-> void)
+  (when (or (> n 0) (.zero o))
+    (when (= (.names o) 1)
+      (path! (mut b) o path)
+      (Str::push! (mut b) (if (.null o) 0 #\:)))
+    (Str::push-int! (mut b) n)
+    (when (.crlf o) (Str::push! (mut b) 13))
+    (Str::push! (mut b) (.term o))))
+
+(defn binary! [(b (mut Str)) (o (ref Options)) (path (ref Str)) (at i64) (warning bool)] (-> void)
+  (when (= (.names o) 1)
+    (path! (mut b) o path)
+    (Str::push-text! (mut b) ": "))
+  (if warning
+      (Str::push-text! (mut b) "WARNING: stopped searching binary file after match")
+      (Str::push-text! (mut b) "binary file matches"))
+  (Str::push-text! (mut b) " (found \"\\0\" byte around offset ")
+  (Str::push-int! (mut b) at)
+  (Str::push-text! (mut b) ")\n"))
+
+(defn sep! [(b (mut Str)) (o (ref Options)) (selected bool)] (-> void)
+  (if selected (append! (mut b) (.match-sep o)) (append! (mut b) (.context-sep o))))
+
+(defn number! [(b (mut Str)) (o (ref Options)) (v i64) (selected bool) (green bool)] (-> void)
+  (when (.color o)
+    (Str::push-text! (mut b) "\x1b;[0m")
+    (when green (Str::push-text! (mut b) "\x1b;[32m")))
+  (Str::push-int! (mut b) v)
+  (when (.color o) (Str::push-text! (mut b) "\x1b;[0m"))
+  (sep! (mut b) o selected))
+
+(defn prefix! [(b (mut Str))
+               (o (ref Options))
+               (path (ref Str))
+               (line (ref Line))
+               (selected bool)
+               (col i64)
+               (offset i64)] (-> i64)
+  (let [(mut extra) 0]
+    (when (and (= (.names o) 1) (not (.heading o)))
+      (let [before (Str::len b)]
+        (path! (mut b) o path)
+        (set! extra (- (Str::len b) before (Str::len path))))
+      (if (.null o) (Str::push! (mut b) 0) (sep! (mut b) o selected)))
+    (when (.number o)
+      (number! (mut b) o (.number line) selected true)
+      (when (.color o) (set! extra (+ extra 13))))
+    (when (and (.column o) (> col 0))
+      (number! (mut b) o col selected false)
+      (when (.color o) (set! extra (+ extra 8))))
+    (when (.offset o)
+      (number! (mut b) o offset selected false)
+      (when (.color o) (set! extra (+ extra 8))))
+    extra))
+
+(defn terminator! [(b (mut Str)) (o (ref Options)) (line (ref Line)) (only bool)] (-> void)
+  (when (and (.crlf o)
+             (= (.term o) 10)
+             (or only (!= (- (.next line) (.end line)) 1)))
+    (Str::push! (mut b) 13))
+  (Str::push! (mut b) (.term o)))
+
+(defn mark! [(b (mut Str)) (color bool) (open bool)] (-> void)
+  (when color
+    (if open
+        (Str::push-text! (mut b) "\x1b;[0m\x1b;[1m\x1b;[31m")
+        (Str::push-text! (mut b) "\x1b;[0m"))))
+
+(defn trim-start [(data (ref Str)) (start i64) (end i64)] (-> i64)
+  (let [(mut i) start]
+    (while (and (< i end) (c/space? (c/byte data i))) (set! i (+ i 1)))
+    i))
+
+(defn omit! [(b (mut Str)) (selected bool) (count i64)] (-> void)
+  (cond
+    (not selected) (Str::push-text! (mut b) "[Omitted long context line]")
+    (> count 0)
+    (do
+      (Str::push-text! (mut b) "[Omitted long line with ")
+      (Str::push-int! (mut b) count)
+      (Str::push-text! (mut b) " matches]"))
+    :else (Str::push-text! (mut b) "[Omitted long matching line]")))
+
+(defn preview! [(b (mut Str)) (more i64)] (-> void)
+  (if (< more 0)
+      (Str::push-text! (mut b) " [... omitted end of long line]")
+      (do
+        (Str::push-text! (mut b) " [... ")
+        (Str::push-int! (mut b) more)
+        (if (= more 1)
+            (Str::push-text! (mut b) " more match]")
+            (Str::push-text! (mut b) " more matches]")))))
+
+;;; The threshold counts input bytes including a line's terminator. A
+;;; preview counts decoded characters, preserving complete UTF-8 scalars.
+(defn preview-end [(data (ref Str)) (start i64) (end i64) (columns i64)] (-> i64)
+  (let [(mut i) start]
+    (for j (range 0 columns)
+      (when (>= i end) (break))
+      (set! i (+ i (c/width (c/rune data i end 0) 0))))
+    i))
+
+(defn highlights! [(b (mut Str))
+                   (data (ref Str))
+                   (batch (ref Batch))
+                   (lo i64)
+                   (end i64)
+                   (focus i64)] (-> i64)
+  ; Return bytes of terminal decoration separately from payload bytes.
+  (let [(mut at) lo
+        (mut marked) false
+        (mut extra) 0]
+    (for i (range 0 (.count batch))
+      (when (or (< focus 0) (= focus i))
+        (let [item (Vec::at (.items batch) i)
+              start (.. item span start)
+              stop (.. item span end)]
+          (when (>= start end) (break))
+          (when (and (> stop start) (> stop at))
+            (when (> start at)
+              (when marked (mark! (mut b) true false) (set! marked false))
+              (io/append! (mut b) data at start)
+              (set! at start))
+            (unless marked
+              (mark! (mut b) true true)
+              (set! extra (+ extra 17))
+              (set! marked true))
+            (let [last (if (> stop end) end stop)]
+              (io/append! (mut b) data at last)
+              (set! at last))))))
+    (when marked (mark! (mut b) true false))
+    (io/append! (mut b) data at end)
+    extra))
+
+(defn one-hit! [(b (mut Str))
+                (o (ref Options))
+                (path (ref Str))
+                (data (ref Str))
+                (line (ref Line))
+                (piece (ref Piece))] (-> i64)
+  (let [lo (.. piece span start)
+        hi (.. piece span end)
+        delta (- lo (.start line))
+        extra
+          (prefix! (mut b)
+                   o
+                   path
+                   line
+                   true
+                   (if (> (.column piece) 0) (.column piece) (+ delta 1))
+                   (if (>= (.origin piece) 0) (.origin piece) (+ (.offset line) delta)))
+        long (and (> (.columns o) 0) (> (- hi lo) (.columns o)))
+        omitted (and long (not (.preview o)))
+        marked (and (.color o) (not omitted) (< lo hi))]
+    (if omitted
+        (omit! (mut b) true 0)
+        (let [cut (if long (preview-end data lo hi (.columns o)) hi)]
+          (mark! (mut b) marked true)
+          (io/append! (mut b) data lo cut)
+          (mark! (mut b) marked false)
+          (when long (preview! (mut b) 0))))
+    (terminator! (mut b) o line true)
+    (+ extra (if marked 17 0))))
+
+(defn whole! [(b (mut Str))
+              (o (ref Options))
+              (data (ref Str))
+              (line (ref Line))
+              (selected bool)
+              (batch (ref Batch))
+              (focus i64)
+              (terminate bool)] (-> i64)
+  (let [end (.end line)
+        lo (if (.trim o) (trim-start data (.start line) end) (.start line))
+        long (and (> (.columns o) 0) (> (- (.next line) lo) (.columns o)))
+        detailed (or (.column o) (.stats o) (.color o) (.replace o) (.vim o))
+        measured (and selected (> (.count batch) 0) (or (= (.term o) 0) detailed))
+        (mut extra) 0]
+    (if (and long (not (.preview o)))
+        (omit! (mut b) selected (if measured (.count batch) 0))
+        (let [cut (if long (preview-end data lo end (.columns o)) end)]
+          (if (and (.color o) (or selected (.invert o)))
+              (set! extra (highlights! (mut b) data batch lo cut focus))
+              (io/append! (mut b) data lo cut))
+          (when long
+            (let [(mut more) -1]
+              (when measured
+                (set! more 0)
+                (when detailed
+                  (for i (range 0 (.count batch))
+                    (when (>= (.. (Vec::at (.items batch) i) span start) cut)
+                      (set! more (+ more 1))))))
+              (preview! (mut b) more)))))
+    (when terminate (terminator! (mut b) o line false))
+    extra))
+
+(defn text! [(b (mut Str))
+             (o (ref Options))
+             (path (ref Str))
+             (data (ref Str))
+             (line (ref Line))
+             (selected bool)
+             (batch (ref Batch))] (-> i64)
+  (let [(mut extra) 0]
+    (if (and (or selected (.invert o)) (.only o) (> (.count batch) 0))
+        (for i (range 0 (.count batch))
+          (let [n (one-hit! (mut b) o path data line (Vec::at (.items batch) i))]
+            (set! extra (+ extra n))))
+        (let [each
+                (and (or selected (and (.invert o) (.passthru o)))
+                     (.vim o)
+                     (> (.count batch) 0))
+              count (if each (.count batch) 1)]
+          (for i (range 0 count)
+            (let [col
+                    (if (and (or selected (.invert o)) (> (.count batch) 0))
+                        (let [piece (Vec::at (.items batch) i)]
+                          (if (> (.column piece) 0)
+                              (.column piece)
+                              (+ 1 (- (.. piece span start) (.start line)))))
+                        0)
+                  n (prefix! (mut b) o path line selected col (.offset line))
+                  m (whole! (mut b) o data line selected batch (if each i -1) true)]
+              (set! extra (+ extra n m))))))
+    extra))
+
+;;; Replacements change the columns and byte offsets of later matches on
+;;; the same line. Keep a span per substitution in the projected text so
+;;; previews, per-match output and highlighting all use those offsets.
+(defn project! [(output (mut Str))
+                (projected (mut Batch))
+                (data (ref Str))
+                (start i64)
+                (end i64)
+                (batch (ref Batch))] (-> void)
+  (let [(mut at) start]
+    (for i (range 0 (.count batch))
+      (let [piece (Vec::at (.items batch) i)]
+        (io/append! (mut output) data at (.. piece span start))
+        (let [lo (Str::len output)]
+          (io/append! (mut output) (.values batch) (.. piece value start) (.. piece value end))
+          (add-piece! (mut projected)
+                      (Piece
+                        :span (Match :start lo :end (Str::len output)))))
+        (set! at (.. piece span end))))
+    (io/append! (mut output) data at end)))
+
+(defn replaced! [(b (mut Str))
+                 (o (ref Options))
+                 (path (ref Str))
+                 (data (ref Str))
+                 (line (ref Line))
+                 (selected bool)
+                 (batch (ref Batch))] (-> i64)
+  (let [(mut projected) (Batch)
+        (mut output) (Str::new)]
+    (project! (mut output) (mut projected) data (.start line) (.end line) batch)
+    (let [n (Str::len output)
+          row
+            (Line
+              :start 0
+              :end n
+              :next (+ n (- (.next line) (.end line)))
+              :number (.number line)
+              :offset (.offset line))]
+      (text! (mut b) o path output row selected projected))))
+
+(defn without-cr [(s (ref Str)) (o (ref Options)) (lo i64) (hi i64)] (-> i64)
+  (if (and (.crlf o) (> hi lo) (= (Str::byte s (- hi 1)) 13)) (- hi 1) hi))
+
+;;; For -Uor, offsets and columns refer to the original match, even if
+;;; the replacement has a different length or occupies several lines.
+(defn replacement-hits! [(b (mut Str))
+                         (o (ref Options))
+                         (path (ref Str))
+                         (data (ref Str))
+                         (line (ref Line))
+                         (batch (ref Batch))] (-> i64)
+  (let [(mut extra) 0
+        (mut source) (.start line)
+        (mut number) (.number line)]
+    (for i (range 0 (.count batch))
+      (let [piece (Vec::at (.items batch) i)
+            lo (.. piece span start)
+            delta (- lo (.start line))
+            start (.. piece value start)
+            stop (.. piece value end)]
+        (while (< source lo)
+          (set! source (io/find-byte data source lo (.term o)))
+          (when (< source lo)
+            (set! number (+ number 1))
+            (set! source (+ source 1))))
+        (let [(mut row) number
+              (mut at) start]
+          (loop (let [end (io/find-byte (.values batch) at stop (.term o))
+                      last (without-cr (.values batch) o at end)
+                      physical
+                        (Line
+                          :start at
+                          :end last
+                          :next end
+                          :number row
+                          :offset (.offset line))
+                      item
+                        (Piece
+                          :span (Match :start at :end last)
+                          :column (+ delta 1)
+                          :origin (+ (.offset line) delta))
+                      n (one-hit! (mut b) o path (.values batch) physical item)]
+                  (set! extra (+ extra n))
+                  (when (>= (+ end 1) stop) (break))
+                  (set! row (+ row 1))
+                  (set! at (+ end 1)))))))
+    extra))
+
+;;; A replacement may consume a line ending or insert one. Split the
+;;; projected text again, carrying a partial final line into any adjacent
+;;; group of matched input records. Walk the projected spans only once.
+(defn multi-replace! [(b (mut Str))
+                      (o (ref Options))
+                      (path (ref Str))
+                      (data (ref Str))
+                      (line (ref Line))
+                      (batch (ref Batch))
+                      (joined (mut bool))] (-> i64)
+  (if (.only o)
+      (replacement-hits! (mut b) o path data line batch)
+      (let [(mut projected) (Batch)
+            (mut output) (Str::new)
+            (mut visible) (Batch)
+            (mut at) 0
+            (mut index) 0
+            (mut extra) 0
+            (mut number) (.number line)
+            column (+ 1 (- (.. (Vec::at (.items batch) 0) span start) (.start line)))]
+        (project! (mut output) (mut projected) data (.start line) (.next line) batch)
+        (while (< at (Str::len output))
+          (let [end (io/find-byte output at (Str::len output) (.term o))
+                complete (< end (Str::len output))
+                hi (if complete (without-cr output o at end) end)
+                next (if complete (+ end 1) end)
+                row
+                  (Line
+                    :start at
+                    :end hi
+                    :next next
+                    :number number
+                    :offset (+ (.offset line) at))]
+            (reset! (mut visible))
+            (while (< index (.count projected))
+              (let [item (get (.items projected) index)]
+                (when (>= (.. item span start) next) (break))
+                (add-piece! (mut visible) item)
+                (when (> (.. item span end) next) (break))
+                (set! index (+ index 1))))
+            (unless joined
+              (set! extra (+ extra (prefix! (mut b) o path row true column (.offset row)))))
+            (set! extra (+ extra (whole! (mut b) o output row true visible -1 complete)))
+            (set! joined (not complete))
+            (set! number (+ number 1))
+            (set! at next)))
+        extra)))
+
+(defn render! [(b (mut Str))
+               (o (ref Options))
+               (path (ref Str))
+               (data (ref Str))
+               (line (ref Line))
+               (selected bool)
+               (batch (ref Batch))] (-> i64)
+  (cond
+    (= (.mode o) JSON) (do (json-line! (mut b) o path data line selected batch) 0)
+    (and (or selected (.invert o)) (.replace o) (> (.count batch) 0))
+    (replaced! (mut b) o path data line selected batch)
+    :else (text! (mut b) o path data line selected batch)))
+
+;;; JSON output --------------------------------------------------------------
+
+(defn valid? [(s (ref Str)) (lo i64) (hi i64)] (-> bool)
+  (block :valid
+    (let [(mut i) lo]
+      (while (< i hi)
+        (let [v (c/rune s i hi 0)]
+          (when (> v 0x10ffff) (return-from :valid false))
+          (set! i (+ i (c/width v 0))))))
+    true))
+
+(defn base64-digit [(n i64)] (-> u8)
+  (nth "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (& n 63)))
+
+(defn base64! [(b (mut Str)) (s (ref Str)) (lo i64) (hi i64)] (-> void)
+  (let [(mut i) lo]
+    (while (< i hi)
+      (let [v
+              (| (<< (c/byte s i) 16)
+                 (if (< (+ i 1) hi) (<< (c/byte s (+ i 1)) 8) 0)
+                 (if (< (+ i 2) hi) (c/byte s (+ i 2)) 0))]
+        (Str::push! (mut b) (base64-digit (>> v 18)))
+        (Str::push! (mut b) (base64-digit (>> v 12)))
+        (Str::push! (mut b) (if (< (+ i 1) hi) (base64-digit (>> v 6)) #\=))
+        (Str::push! (mut b) (if (< (+ i 2) hi) (base64-digit v) #\=))
+        (set! i (+ i 3))))))
+
+(defn json-value! [(b (mut Str)) (s (ref Str)) (lo i64) (hi i64)] (-> void)
+  (if (valid? s lo hi)
+      (do
+        (Str::push-text! (mut b) "{\"text\":\"")
+        (for i (range lo hi)
+          (let [ch (Str::byte s i)]
+            (case ch
+              #\" (Str::push-text! (mut b) "\\\"")
+              #\\ (Str::push-text! (mut b) "\\\\")
+              10 (Str::push-text! (mut b) "\\n")
+              13 (Str::push-text! (mut b) "\\r")
+              9 (Str::push-text! (mut b) "\\t")
+              8 (Str::push-text! (mut b) "\\b")
+              12 (Str::push-text! (mut b) "\\f")
+              (if (< ch 32)
+                  (do
+                    (Str::push-text! (mut b) "\\u00")
+                    (Str::push! (mut b) (nth "0123456789abcdef" (>> (cast i64 ch) 4)))
+                    (Str::push! (mut b) (nth "0123456789abcdef" (& (cast i64 ch) 15))))
+                  (Str::push! (mut b) ch))))))
+      (do (Str::push-text! (mut b) "{\"bytes\":\"") (base64! (mut b) s lo hi)))
+  (Str::push-text! (mut b) "\"}"))
+
+(defn json-path! [(b (mut Str)) (path (ref Str))] (-> void)
+  (Str::push-text! (mut b) "\",\"data\":{\"path\":")
+  (json-value! (mut b) path 0 (Str::len path)))
+
+(defn begin! [(b (mut Str)) (o (ref Options)) (path (ref Str))] (-> void)
+  (cond
+    (= (.mode o) JSON)
+    (do
+      (Str::push-text! (mut b) "{\"type\":\"begin")
+      (json-path! (mut b) path)
+      (Str::push-text! (mut b) "}}\n"))
+    (and (.heading o) (= (.names o) 1)) (path-line! (mut b) o path)))
+
+(defn json-line! [(b (mut Str))
+                  (o (ref Options))
+                  (path (ref Str))
+                  (data (ref Str))
+                  (line (ref Line))
+                  (selected bool)
+                  (batch (ref Batch))] (-> void)
+  (if selected
+      (Str::push-text! (mut b) "{\"type\":\"match")
+      (Str::push-text! (mut b) "{\"type\":\"context"))
+  (json-path! (mut b) path)
+  (Str::push-text! (mut b) ",\"lines\":")
+  (json-value! (mut b) data (.start line) (.next line))
+  (Str::push-text! (mut b) ",\"line_number\":")
+  (Str::push-int! (mut b) (.number line))
+  (Str::push-text! (mut b) ",\"absolute_offset\":")
+  (Str::push-int! (mut b) (.offset line))
+  (Str::push-text! (mut b) ",\"submatches\":[")
+  (when (or selected (.invert o))
+    (for i (range 0 (.count batch))
+      (let [item (Vec::at (.items batch) i)
+            lo (.. item span start)
+            hi (.. item span end)]
+        (when (> i 0) (Str::push! (mut b) #\,))
+        (Str::push-text! (mut b) "{\"match\":")
+        (json-value! (mut b) data lo hi)
+        (when (.replace o)
+          (Str::push-text! (mut b) ",\"replacement\":")
+          (json-value! (mut b) (.values batch) (.. item value start) (.. item value end)))
+        (Str::push-text! (mut b) ",\"start\":")
+        (Str::push-int! (mut b) (- lo (.start line)))
+        (Str::push-text! (mut b) ",\"end\":")
+        (Str::push-int! (mut b) (- hi (.start line)))
+        (Str::push! (mut b) #\}))))
+  (Str::push-text! (mut b) "]}}\n"))
+
+(defn seconds! [(b (mut Str)) (nanos i64)] (-> void)
+  (Str::push-int! (mut b) (/ nanos 1000000000))
+  (Str::push! (mut b) #\.)
+  (let [(mut div) 100000000]
+    (for i (range 0 6)
+      (Str::push! (mut b) (cast u8 (+ 48 (% (/ nanos div) 10))))
+      (set! div (/ div 10)))))
+
+(defn elapsed! [(b (mut Str)) (nanos i64)] (-> void)
+  (Str::push-text! (mut b) "{\"secs\":")
+  (Str::push-int! (mut b) (/ nanos 1000000000))
+  (Str::push-text! (mut b) ",\"nanos\":")
+  (Str::push-int! (mut b) (% nanos 1000000000))
+  (Str::push-text! (mut b) ",\"human\":\"")
+  (seconds! (mut b) nanos)
+  (Str::push-text! (mut b) "s\"}"))
+
+(defn json-stats! [(b (mut Str)) (s (ref Stats))] (-> void)
+  (Str::push-text! (mut b) ",\"stats\":{\"elapsed\":")
+  (elapsed! (mut b) (.nanos s))
+  (Str::push-text! (mut b) ",\"searches\":")
+  (Str::push-int! (mut b) (.searches s))
+  (Str::push-text! (mut b) ",\"searches_with_match\":")
+  (Str::push-int! (mut b) (.files s))
+  (Str::push-text! (mut b) ",\"bytes_searched\":")
+  (Str::push-int! (mut b) (.bytes s))
+  (Str::push-text! (mut b) ",\"bytes_printed\":")
+  (Str::push-int! (mut b) (.printed s))
+  (Str::push-text! (mut b) ",\"matched_lines\":")
+  (Str::push-int! (mut b) (.lines s))
+  (Str::push-text! (mut b) ",\"matches\":")
+  (Str::push-int! (mut b) (.matches s))
+  (Str::push! (mut b) #\}))
+
+(defn end! [(b (mut Str)) (path (ref Str)) (stats (ref Stats)) (binary i64)] (-> void)
+  (Str::push-text! (mut b) "{\"type\":\"end")
+  (json-path! (mut b) path)
+  (Str::push-text! (mut b) ",\"binary_offset\":")
+  (if (< binary 0) (Str::push-text! (mut b) "null") (Str::push-int! (mut b) binary))
+  (json-stats! (mut b) stats)
+  (Str::push-text! (mut b) "}}\n"))
+
+(defn summary! [(s (ref Stats)) (elapsed i64) (json bool)] (-> bool)
+  (let [(mut b) (Str::new)]
+    (if json
+        (do
+          (Str::push-text! (mut b) "{\"data\":{\"elapsed_total\":")
+          (elapsed! (mut b) elapsed)
+          (json-stats! (mut b) s)
+          (Str::push-text! (mut b) "},\"type\":\"summary\"}\n"))
+        (do
+          (append! (mut b)
+                   (str-of "\n{} matches\n{} matched lines\n{} files contained matches\n{} files searched\n{} bytes printed\n{} bytes searched\n"
+                           (.matches s)
+                           (.lines s)
+                           (.files s)
+                           (.searches s)
+                           (.printed s)
+                           (.bytes s)))
+          (seconds! (mut b) (.nanos s))
+          (Str::push-text! (mut b) " seconds spent searching\n")
+          (seconds! (mut b) elapsed)
+          (Str::push-text! (mut b) " seconds total\n")))
+    (io/write! 1 b)))

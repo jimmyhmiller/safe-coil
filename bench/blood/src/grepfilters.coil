@@ -1,0 +1,206 @@
+;;; Filename overrides and file-type filters. Explicit file arguments bypass
+;;; both, as with ripgrep. A matching glob has priority over type selection.
+(module race.grepfilters)
+
+(export Filters compile-filters list! accepts? empty?)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "race.glob" :as glob)
+(import "race.grepargs" :as args :use [Options GLOB IGLOB TYPE EXCLUDE TYPE-ADD TYPE-CLEAR part])
+(import "race.greptypes" :use [standard])
+
+(defstruct Definition [(name Str) (globs (Vec Str) :default (Vec::new [Str]))])
+
+(defstruct Rule [(pat Str) (positive bool) (fold bool) (path bool) (directory bool)])
+
+(defstruct Filters
+  [(globs (Vec Rule) :default (Vec::new [Rule]))
+   (types (Vec Rule) :default (Vec::new [Rule]))
+   (glob-positive bool :default false)
+   (type-positive bool :default false)])
+
+(defn empty? [(f (ref Filters))] (-> bool)
+  (and (= (Vec::len (.globs f)) 0) (= (Vec::len (.types f)) 0)))
+
+(defn less? [(a (ref Str)) (b (ref Str))] (-> bool)
+  (block :less
+    (for i (range 0 (Str::len a))
+      (when (>= i (Str::len b)) (return-from :less false))
+      (let [x (Str::byte a i)
+            y (Str::byte b i)]
+        (when (!= x y) (return-from :less (< x y)))))
+    (< (Str::len a) (Str::len b))))
+
+(defn find [(defs (ref (Vec Definition))) (name (ref Str))] (-> i64)
+  (block :id
+    (for i (range 0 (Vec::len defs))
+      (when (Str::eq? (.name (Vec::at defs i)) name) (return-from :id i)))
+    -1))
+
+(defn insert! [(defs (mut (Vec Definition))) (name (ref Str)) (pattern Str)] (-> void)
+  (let [(mut i) 0]
+    (while (and (< i (Vec::len defs)) (less? (.name (Vec::at defs i)) name))
+      (set! i (+ i 1)))
+    (when (or (= i (Vec::len defs)) (not (Str::eq? name (.name (Vec::at defs i)))))
+      (Vec::insert! (mut defs) i (Definition :name (Str::copy name))))
+    (let [(mut defn) (Vec::at-mut (mut defs) i)
+          (mut j) 0]
+      (while (and (< j (Vec::len (.globs defn))) (less? (Vec::at (.globs defn) j) pattern))
+        (set! j (+ j 1)))
+      (when (or (= j (Vec::len (.globs defn))) (not (Str::eq? pattern (Vec::at (.globs defn) j))))
+        (Vec::insert! (mut (.globs defn)) j pattern)))))
+
+(defn builtin! [(defs (mut (Vec Definition)))] (-> void)
+  (let [data (standard)
+        n (Str::len data)
+        (mut at) 0]
+    (while (< at n)
+      (let [end (io/find-byte data at n 10)
+            colon (io/find-byte data at end #\:)
+            (mut defn) (Definition :name (part data at colon))
+            (mut start) (+ colon 2)]
+        (while (< start end)
+          (let [stop (io/find-byte data start end #\,)]
+            (Vec::push! (mut (.globs defn)) (part data start stop))
+            (set! start (+ stop 2))))
+        (Vec::push! (mut defs) defn)
+        (set! at (+ end 1))))))
+
+(defn unknown! [(name (ref Str))] (-> bool)
+  (args/error! (str-of "unrecognized file type: {}" name)))
+
+(defn add-type! [(defs (mut (Vec Definition))) (spec (ref Str))] (-> bool)
+  (block :ok
+    (let [n (Str::len spec)
+          colon (io/find-byte spec 0 n #\:)]
+      (when (or (= colon 0) (>= (+ colon 1) n))
+        (return-from :ok (args/error! (str-of "invalid file type definition: {}" spec))))
+      (let [name (part spec 0 colon)
+            start (+ colon 1)
+            sep (io/find-byte spec start n #\:)]
+        (if (and (< sep n) (io/eq? (part spec start sep) "include"))
+            (let [(mut at) (+ sep 1)]
+              (while (<= at n)
+                (let [end (io/find-byte spec at n #\,)
+                      other (part spec at end)
+                      id (find defs other)]
+                  (when (< id 0) (return-from :ok (unknown! other)))
+                  (let [globs (clone (.globs (Vec::at defs id)))]
+                    (for i (range 0 (Vec::len globs))
+                      (insert! (mut defs) name (Str::copy (Vec::at globs i)))))
+                  (set! at (+ end 1)))))
+            (insert! (mut defs) name (part spec start n)))))
+    true))
+
+(defn definitions [(o (ref Options))] (-> (Option (Vec Definition)))
+  (block
+    :result
+      (let [(mut defs) (Vec::new [Definition])]
+        (builtin! (mut defs))
+        (for i (range 0 (Vec::len (.filters o)))
+          (let [f (Vec::at (.filters o) i)]
+            (case (.kind f)
+              TYPE-ADD
+                (unless (add-type! (mut defs) (.value f))
+                  (return-from :result (None [(Vec Definition)])))
+              TYPE-CLEAR
+                (let [id (find defs (.value f))]
+                  (when (>= id 0) (Vec::remove! (mut defs) id)))
+              0)))
+        (Some defs))))
+
+(defn list! [(o (ref Options))] (-> bool)
+  (match (definitions o)
+    (None [] false)
+    (Some [defs]
+          (let [(mut text) (Str::new)]
+            (for i (range 0 (Vec::len defs))
+              (let [d (Vec::at defs i)]
+                (Str::append! (mut text) (.name d))
+                (Str::push-text! (mut text) ": ")
+                (for j (range 0 (Vec::len (.globs d)))
+                  (when (> j 0) (Str::push-text! (mut text) ", "))
+                  (Str::append! (mut text) (Vec::at (.globs d) j)))
+                (Str::push! (mut text) 10)))
+            (io/write! 1 text)))))
+
+(defn rule [(spec (ref Str)) (positive bool) (fold bool) (start i64)] (-> Rule)
+  (let [n (Str::len spec)
+        anchored (and (< start n) (= (Str::byte spec start) #\/))
+        lo (if anchored (+ start 1) start)
+        dir (and (> n lo) (= (Str::byte spec (- n 1)) #\/))
+        hi (if dir (- n 1) n)]
+    (Rule
+      :pat (part spec lo hi)
+      :positive positive
+      :fold fold
+      :directory dir
+      :path (or anchored (< (io/find-byte spec lo hi #\/) hi)))))
+
+(defn type-rules! [(f (mut Filters)) (o (ref Options))] (-> bool)
+  (block
+    :ok
+      (match (definitions o)
+        (None [] false)
+        (Some [defs]
+              (for i (range 0 (Vec::len (.filters o)))
+                (let [arg (Vec::at (.filters o) i)
+                      positive (= (.kind arg) TYPE)]
+                  (when (or positive (= (.kind arg) EXCLUDE))
+                    (let [all (io/eq? (.value arg) "all")
+                          id (find defs (.value arg))]
+                      (when (and (not all) (< id 0)) (return-from :ok (unknown! (.value arg))))
+                      (when positive (set! (.type-positive f) true))
+                      (for j (range 0 (Vec::len defs))
+                        (when (or all (= j id))
+                          (let [d (Vec::at defs j)]
+                            (for k (range 0 (Vec::len (.globs d)))
+                              (Vec::push! (mut (.types f))
+                                          (rule (Vec::at (.globs d) k) positive false 0))))))))))
+              true))))
+
+(defn compile-filters [(o (ref Options))] (-> (Option Filters))
+  (let [(mut f) (Filters)
+        (mut has-types) false]
+    (for i (range 0 (Vec::len (.filters o)))
+      (let [filter (Vec::at (.filters o) i)
+            kind (.kind filter)]
+        (if (or (= kind GLOB) (= kind IGLOB))
+            (let [neg (and (> (Str::len (.value filter)) 0) (= (Str::byte (.value filter) 0) #\!))
+                  fold (or (= kind IGLOB) (.fold-globs o))]
+              (unless neg (set! (.glob-positive f) true))
+              (Vec::push! (mut (.globs f)) (rule (.value filter) (not neg) fold (if neg 1 0))))
+            (set! has-types true))))
+    (if (and has-types (not (type-rules! (mut f) o))) (None [Filters]) (Some f))))
+
+(defn matches? [(r (ref Rule)) (s (ref Str)) (from i64) (leaf i64)] (-> bool)
+  (block :matched
+    (when (and (not (.directory r))
+               (glob/test? (.pat r) s (if (.path r) from leaf) (Str::len s) (.fold r)))
+      (return-from :matched true))
+    ; A directory exclusion applies to every descendant of that directory.
+    (unless (.positive r)
+      (let [(mut pos) from]
+        (while (< pos leaf)
+          (let [slash (io/find-byte s pos leaf #\/)]
+            (when (glob/test? (.pat r) s (if (.path r) from pos) slash (.fold r))
+              (return-from :matched true))
+            (set! pos (+ slash 1))))))
+    false))
+
+(defn accepts? [(f (ref Filters)) (path (ref Str)) (from i64) (hidden bool)] (-> bool)
+  (block
+    :allowed
+      (let [n (Str::len path)
+            slash (io/find-last path from n #\/)
+            leaf (if (= slash n) from (+ 1 slash))]
+        (for i (range 0 (Vec::len (.globs f)))
+          (let [rule (Vec::at (.globs f) (- (Vec::len (.globs f)) i 1))]
+            (when (matches? rule path from leaf) (return-from :allowed (.positive rule)))))
+        (when (.glob-positive f) (return-from :allowed false))
+        (for i (range 0 (Vec::len (.types f)))
+          (let [rule (Vec::at (.types f) (- (Vec::len (.types f)) i 1))]
+            (when (matches? rule path from leaf) (return-from :allowed (.positive rule)))))
+        (and (not (.type-positive f)) (or hidden (>= leaf n) (!= (Str::byte path leaf) #\.))))))

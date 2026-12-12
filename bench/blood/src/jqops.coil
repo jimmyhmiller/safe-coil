@@ -1,0 +1,756 @@
+;;; Operations that take already evaluated values. Failures are ordinary jq
+;;; exceptions that the evaluator can feed to a catch expression.
+(module race.jqops)
+(import "race.jqsyntax" :as q)
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Value Doc])
+(import "race.jqformat" :as format)
+(import "race.io" :as io)
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "coil.math" :as math)
+
+(defn nan? [(d (ref Doc)) (v Value)] (-> bool)
+  (and (= (j/kind v) j/Float) (let [x (j/magnitude d v)] (!= x x))))
+
+(defn index [(d (ref Doc)) (v Value) (key Value)] (-> (Result Value Str))
+  (cond
+    (and (= (j/kind v) j/Object) (= (j/kind key) j/StringValue)) (Ok (j/field-of d v key))
+    (and (= (j/kind v) j/Array) (j/numeric? key))
+    (Ok (if (nan? d key) (j/nil) (j/at d v (j/index-of-number d key))))
+    (and (= (j/kind v) j/Null) (or (j/numeric? key) (= (j/kind key) j/StringValue))) (Ok (j/nil))
+    :else (Err (str-of "Cannot index {} with {}" (j/article v) (j/article key)))))
+
+(defn bound [(d (ref Doc)) (v Value) (n i64) (upper bool)] (-> i64)
+  (let [x (j/magnitude d v)
+        end (cast f64 n)
+        at (if (< x 0.0) (+ end x) x)]
+    (cond
+      (!= at at) (if upper n 0)
+      (<= at 0.0) 0
+      (>= at end) n
+      :else (cast i64 (if upper (math/ceil at) (math/floor at))))))
+
+(defn slice [(d (ref Doc)) (v Value) (a Value) (b Value) (editing bool)] (-> (Result Value Str))
+  (block :out
+    ; A read from null always gives null. An edit can create an array
+    ; there, so it still needs valid endpoints.
+    (when (and (not editing) (= (j/kind v) j/Null)) (return-from :out (Ok (j/nil))))
+    (unless (and (or (= (j/kind a) j/Null) (j/numeric? a))
+                 (or (= (j/kind b) j/Null) (j/numeric? b)))
+      (return-from :out (Err (Str::from "Start and end indices of a slice must be numbers"))))
+    (when (= (j/kind v) j/Null) (return-from :out (Ok (j/nil))))
+    (when (and editing (!= (j/kind v) j/Array))
+      (return-from :out (Err (Str::from "Cannot slice this value"))))
+    (let [string (= (j/kind v) j/StringValue)]
+      (unless (or string (= (j/kind v) j/Array))
+        (return-from :out (Err (str-of "Cannot slice {}" (j/article v)))))
+      (let [n (if string (t/chars (j/text d v) (j/start v) (j/end v)) (j/n v))
+            lo (if (j/numeric? a) (bound d a n false) 0)
+            end (if (j/numeric? b) (bound d b n true) n)
+            hi (if (< end lo) lo end)]
+        (if string
+            (let [start (t/advance (j/text d v) (j/start v) (j/end v) lo)
+                  finish (t/advance (j/text d v) start (j/end v) (- hi lo))]
+              (Ok (j/chunk v (- start (j/start v)) (- finish (j/start v)))))
+            (Ok (j/subarray d v lo hi)))))))
+
+(defn same-at? [(d (ref Doc)) (a Value) (pos i64) (b Value)] (-> bool)
+  (and (>= pos 0)
+       (<= (+ pos (j/n b)) (j/n a))
+       (t/same? (j/text d a) (+ (j/start a) pos) (j/text d b) (j/start b) (j/n b))))
+
+(defn contains? [(d (ref Doc)) (a Value) (b Value)] (-> bool)
+  (block :out
+    (when (and (j/numeric? a) (j/numeric? b)) (return-from :out (= (j/compare d a b) 0)))
+    (unless (= (j/kind a) (j/kind b)) (return-from :out false))
+    (case (j/kind a)
+      j/StringValue
+        (do
+          (for i (range (+ 1 (- (j/n a) (j/n b))))
+            (when (same-at? d a i b) (return-from :out true)))
+          false)
+      j/Object
+        (do
+          (for i (range (j/n b))
+            (let [at (j/lookup d a (j/key d b i))]
+              (when (or (< at 0) (not (contains? d (j/child d a at) (j/child d b i))))
+                (return-from :out false))))
+          true)
+      j/Array
+        (do
+          (for i (range (j/n b))
+            (let [(mut found) false]
+              (for k (range (j/n a))
+                (when (contains? d (j/item d a k) (j/item d b i))
+                  (set! found true)
+                  (break)))
+              (unless found (return-from :out false))))
+          true)
+      true)))
+
+(defn has [(d (ref Doc)) (v Value) (key Value)] (-> (Result Value Str))
+  (case (j/kind v)
+    j/Null (Ok (j/yes false))
+    j/Object
+      (if (= (j/kind key) j/StringValue)
+          (Ok (j/yes (>= (j/lookup d v key) 0)))
+          (Err (Str::from "an object's has takes a string")))
+    j/Array
+      (if (j/numeric? key)
+          (let [i (j/index-of-number d key)]
+            (Ok (j/yes (and (not (nan? d key)) (>= i 0) (< i (j/n v))))))
+          (Err (Str::from "an array's has takes a number")))
+    (Err (str-of "Cannot check whether {} has a key" (j/article v)))))
+
+(defn split! [(d (mut Doc)) (v Value) (sep Value)] (-> Value)
+  (let [base (j/begin d)
+        (mut i) 0
+        (mut start) 0]
+    (if (= (j/n sep) 0)
+        (while (< i (j/n v))
+          (let [end (- (t/advance (j/text d v) (+ (j/start v) i) (j/end v) 1) (j/start v))]
+            (j/push! (mut d) (j/chunk v i end))
+            (set! i end)))
+        (when (> (j/n v) 0)
+          (while (<= (+ i (j/n sep)) (j/n v))
+            (if (same-at? d v i sep)
+                (do
+                  (j/push! (mut d) (j/chunk v start i))
+                  (set! i (+ i (j/n sep)))
+                  (set! start i))
+                (set! i (+ i 1))))
+          (j/push! (mut d) (j/chunk v start (j/n v)))))
+    (j/finish! (mut d) j/Array base)))
+
+(defn join! [(d (mut Doc)) (v Value) (sep Value)] (-> (Result Value Str))
+  (block :out
+    (unless (= (j/kind sep) j/StringValue)
+      (return-from :out (Err (Str::from "join separator must be a string"))))
+    (unless (j/container? v) (return-from :out (Err (str-of "{} cannot be joined" (j/article v)))))
+    (let [(mut out) (Str::new)]
+      (for i (range (j/n v))
+        (when (> i 0) (j/append! d (mut out) sep))
+        (let [x (j/child d v i)]
+          (cond
+            (= (j/kind x) j/StringValue) (j/append! d (mut out) x)
+            (j/container? x) (return-from :out (Err (str-of "{} cannot be joined" (j/article x))))
+            (!= (j/kind x) j/Null) (j/render! d x (mut out) true false 0)
+            :else 0)))
+      (Ok (j/string! (mut d) out)))))
+
+(defn array-at? [(d (ref Doc)) (v Value) (i i64) (needle Value)] (-> bool)
+  (block :out
+    (unless (= (j/kind needle) j/Array)
+      (return-from :out (= (j/compare d (j/item d v i) needle) 0)))
+    (when (or (= (j/n needle) 0) (> (+ i (j/n needle)) (j/n v))) (return-from :out false))
+    (for k (range (j/n needle))
+      (unless (= (j/compare d (j/item d v (+ i k)) (j/item d needle k)) 0)
+        (return-from :out false)))
+    true))
+
+(defn search! [(d (mut Doc)) (op i64) (v Value) (needle Value)] (-> (Result Value Str))
+  (block
+    :out
+      (let [base (j/begin d)
+            string (= (j/kind v) j/StringValue)
+            (mut i) 0
+            (mut pos) 0
+            (mut answer) (j/nil)]
+        (when (and string (!= (j/kind needle) j/StringValue))
+          (return-from :out (Err (str-of "Cannot search a string for {}" (j/article needle)))))
+        (unless (or (= (j/kind v) j/Array) string)
+          (return-from :out (Err (str-of "Cannot search {}" (j/article v)))))
+        (while (< i (j/n v))
+          (let [hit
+                  (if string (and (> (j/n needle) 0) (same-at? d v i needle)) (array-at? d v i needle))]
+            (when hit
+              (set! answer (j/integer pos))
+              (when (= op q/IndexOf) (return-from :out (Ok answer)))
+              (when (= op q/Indices) (j/push! (mut d) answer)))
+            ; indices includes overlapping matches and counts Unicode scalars.
+            (set! pos (+ pos 1))
+            (if string
+                (set! i (- (t/advance (j/text d v) (+ (j/start v) i) (j/end v) 1) (j/start v)))
+                (set! i (+ i 1)))))
+        (if (= op q/Indices) (Ok (j/finish! (mut d) j/Array base)) (Ok answer)))))
+
+(defn bsearch [(d (ref Doc)) (v Value) (key Value)] (-> (Result Value Str))
+  (block :out
+    (unless (= (j/kind v) j/Array)
+      (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
+    (let [(mut lo) 0
+          (mut hi) (j/n v)]
+      (while (< lo hi)
+        (let [mid (/ (+ lo hi) 2)
+              cmp (j/compare d (j/item d v mid) key)]
+          (cond
+            (< cmp 0) (set! lo (+ mid 1))
+            (> cmp 0) (set! hi mid)
+            :else (return-from :out (Ok (j/integer mid))))))
+      (Ok (j/integer (- -1 lo))))))
+
+(defn strings [(d (ref Doc)) (op i64) (a Value) (b Value)] (-> (Result Value Str))
+  (if (and (= (j/kind a) j/StringValue) (= (j/kind b) j/StringValue))
+      (let [pos (if (or (= op q/Starts) (= op q/LTrimStr)) 0 (- (j/n a) (j/n b)))
+            hit (same-at? d a pos b)]
+        (cond
+          (or (= op q/Starts) (= op q/Ends)) (Ok (j/yes hit))
+          (not hit) (Ok a)
+          (= op q/LTrimStr) (Ok (j/chunk a (j/n b) (j/n a)))
+          :else (Ok (j/chunk a 0 pos))))
+      (cond
+        (or (= op q/LTrimStr) (= op q/RTrimStr))
+        (if (= (j/kind b) j/StringValue)
+            (Ok a)
+            (Err (Str::from "ltrimstr/rtrimstr needs a string")))
+        (!= (j/kind b) j/StringValue) (Err (Str::from "startswith/endswith requires string inputs"))
+        :else (Err (str-of "{} has no prefix" (j/article a))))))
+
+(defn concat! [(d (mut Doc)) (a Value) (b Value)] (-> Value)
+  (cond
+    (= (j/n a) 0) b
+    (= (j/n b) 0) a
+    (= (j/kind a) j/Array)
+    (if (= (+ (.at a) (j/n a)) (.at b))
+        (j/joined a b (.at a))
+        (let [base (len (.cells d))]
+          (Vec::reserve! (mut (.cells d)) (+ (j/n a) (j/n b)))
+          (for i (range (j/n a))
+            (let [v (j/item d a i)] (Vec::push! (mut (.cells d)) v)))
+          (for i (range (j/n b))
+            (let [v (j/item d b i)] (Vec::push! (mut (.cells d)) v)))
+          (j/joined a b base)))
+    (and (= (< (.at a) 0) (< (.at b) 0)) (= (j/end a) (j/start b)))
+    (j/value j/StringValue (.at a) (+ (j/n a) (j/n b)))
+    :else
+    (let [(mut out) (Str::with-capacity (+ (j/n a) (j/n b)))]
+      (j/append! d (mut out) a)
+      (j/append! d (mut out) b)
+      (j/string! (mut d) out))))
+
+(defn merge! [(d (mut Doc)) (a Value) (b Value) (deep bool)] (-> Value)
+  (let [(mut pairs) (j/object d)]
+    (for i (range (j/n a))
+      (let [k (j/key d a i)
+            v (j/child d a i)]
+        (j/put! (mut d) (mut pairs) k v)))
+    (for i (range (j/n b))
+      (let [k (j/key d b i)
+            v (j/child d b i)
+            old (if (and deep (= (j/kind v) j/Object)) (j/field-of d a k) (j/nil))
+            result (if (= (j/kind old) j/Object) (merge! (mut d) old v true) v)]
+        (j/put! (mut d) (mut pairs) k result)))
+    (j/finish! (mut d) j/Object (.lo pairs))))
+
+(defn remove-values! [(d (mut Doc)) (a Value) (b Value)] (-> Value)
+  (let [base (j/begin d)]
+    (for i (range (j/n a))
+      (let [v (j/item d a i)
+            (mut found) false]
+        (for k (range (j/n b))
+          (when (= (j/compare d v (j/item d b k)) 0) (set! found true) (break)))
+        (unless found (j/push! (mut d) v))))
+    (j/finish! (mut d) j/Array base)))
+
+(defn repeat-string! [(d (mut Doc)) (a Value) (b Value)] (-> (Result Value Str))
+  (let [x (j/magnitude d b)
+        n (j/index-of-number d b)]
+    (cond
+      (or (< x 0.0) (!= x x)) (Ok (j/nil))
+      (= (j/n a) 0) (Ok a)
+      (> n (/ 2147483647 (j/n a))) (Err (Str::from "Repeat string result too long"))
+      :else
+      (let [(mut result) (Str::with-capacity (* n (j/n a)))]
+        (for i (range n) (j/append! d (mut result) a))
+        (Ok (j/string! (mut d) result))))))
+
+(defn arithmetic! [(d (mut Doc)) (op i64) (a Value) (b Value)] (-> (Result Value Str))
+  (let [x (j/magnitude d a)
+        y (j/magnitude d b)]
+    (case op
+      q/Plus (Ok (j/number! (mut d) (+ x y)))
+      q/Minus (Ok (j/number! (mut d) (- x y)))
+      q/Times (Ok (j/number! (mut d) (* x y)))
+      q/Divide
+        (if (= y 0.0)
+            (Err (Str::from "the divisor is zero"))
+            (Ok (j/number! (mut d) (/ x y))))
+      (let [left (j/index-of-number d a)
+            divisor (j/index-of-number d b)]
+        (cond
+          (or (!= x x) (!= y y)) (Ok (j/number! (mut d) (/ 0.0 0.0)))
+          (= divisor 0) (Err (Str::from "the remainder's divisor is zero"))
+          (= divisor -1) (Ok (j/number! (mut d) 0.0))
+          :else (Ok (j/number! (mut d) (cast f64 (% left divisor)))))))))
+
+(defn relation [(op i64) (order i64)] (-> bool)
+  (case op
+    q/Equal (= order 0)
+    q/Unequal (!= order 0)
+    q/Less (< order 0)
+    q/Greater (> order 0)
+    q/LessEq (<= order 0)
+    (>= order 0)))
+
+(defn math-binary! [(d (mut Doc)) (op i64) (a Value) (b Value)] (-> (Result Value Str))
+  (if (and (j/numeric? a) (j/numeric? b))
+      (let [x (j/magnitude d a)
+            y (j/magnitude d b)
+            result
+              (case op
+                q/Pow (math/pow x y)
+                q/Atan2 (math/atan2 x y)
+                q/Copysign (math/copysign x y)
+                q/Fmin (math/min x y)
+                q/Fmax (math/max x y)
+                ; Scale both components by the larger magnitude so squaring
+                ; finite coordinates never overflows or collapses to zero.
+                (let [high (math/max (math/abs x) (math/abs y))
+                      low (math/min (math/abs x) (math/abs y))]
+                  (cond
+                    (> high 1.7976931348623157e308) high
+                    (or (!= x x) (!= y y)) (/ 0.0 0.0)
+                    (= high 0.0) 0.0
+                    :else (let [ratio (/ low high)] (* high (math/sqrt (+ 1.0 (* ratio ratio))))))))]
+        (Ok (j/number! (mut d) result)))
+      (Err (Str::from "expected two numbers"))))
+
+(defn binary! [(d (mut Doc)) (op i64) (a Value) (b Value)] (-> (Result Value Str))
+  (let [x (j/kind a)
+        y (j/kind b)]
+    (cond
+      (and (>= op q/Equal) (<= op q/GreaterEq))
+      (Ok (j/yes (if (or (nan? d a) (nan? d b)) (= op q/Unequal) (relation op (j/compare d a b)))))
+      (and (>= op q/Pow) (<= op q/Hypot)) (math-binary! (mut d) op a b)
+      (and (>= op q/Plus) (<= op q/Modulo) (j/numeric? a) (j/numeric? b)) (arithmetic! (mut d) op a b)
+      (= op q/Plus)
+      (cond
+        (= x j/Null) (Ok b)
+        (= y j/Null) (Ok a)
+        (and (= x y) (or (= x j/Array) (= x j/StringValue))) (Ok (concat! (mut d) a b))
+        (and (= x j/Object) (= y j/Object)) (Ok (merge! (mut d) a b false))
+        :else (Err (Str::from "these two values cannot be added")))
+      (= op q/Minus)
+      (if (and (= x j/Array) (= y j/Array))
+          (Ok (remove-values! (mut d) a b))
+          (Err (Str::from "these two values cannot be subtracted")))
+      (= op q/Times)
+      (cond
+        (and (= x j/StringValue) (j/numeric? b)) (repeat-string! (mut d) a b)
+        (and (= y j/StringValue) (j/numeric? a)) (repeat-string! (mut d) b a)
+        (and (= x j/Object) (= y j/Object)) (Ok (merge! (mut d) a b true))
+        :else (Err (Str::from "these two values cannot be multiplied")))
+      (or (= op q/Divide) (= op q/Split))
+      (if (and (= x j/StringValue) (= y j/StringValue))
+          (Ok (split! (mut d) a b))
+          (cond
+            (= op q/Divide) (Err (Str::from "these two values cannot be divided"))
+            (!= y j/StringValue) (Err (Str::from "split input and separator must be strings"))
+            :else (Err (str-of "{} cannot be split" (j/article a)))))
+      (= op q/Modulo) (Err (Str::from "these two values cannot take a remainder"))
+      (= op q/Has) (has d a b)
+      (= op q/In) (has d b a)
+      (or (= op q/Contains) (= op q/Inside))
+      (if (or (= x y) (and (j/numeric? a) (j/numeric? b)))
+          (Ok (j/yes (if (= op q/Contains) (contains? d a b) (contains? d b a))))
+          (Err (Str::from "these two values cannot have their containment checked")))
+      (= op q/Join) (join! (mut d) a b)
+      (or (= op q/Indices) (= op q/IndexOf) (= op q/RIndex)) (search! (mut d) op a b)
+      (= op q/BSearch) (bsearch d a b)
+      (= op q/TrimStr)
+      (match (strings d q/LTrimStr a b)
+        (Err [reason] (Err reason))
+        (Ok [part] (strings d q/RTrimStr part b)))
+      (= op q/StringIndices)
+      (cond
+        (!= x j/StringValue)
+        (Err (str-of "{} ({}) cannot be searched, as it is not a string"
+                     (j/type-name a)
+                     (j/stringify d a)))
+        (!= y j/StringValue) (Err (str-of "{} ({}) is not a string" (j/type-name b) (j/stringify d b)))
+        :else (search! (mut d) q/Indices a b))
+      (or (= op q/Starts) (= op q/Ends) (= op q/LTrimStr) (= op q/RTrimStr)) (strings d op a b)
+      :else (Err (Str::from "invalid binary operator")))))
+
+(defn entry-key [(d (ref Doc)) (v Value)] (-> Value)
+  (let [k (j/named d v "key")]
+    (if (and (!= (j/kind k) j/Missing) (j/truthy? k))
+        k
+        (let [k (j/named d v "Key")]
+          (if (and (!= (j/kind k) j/Missing) (j/truthy? k))
+              k
+              (let [k (j/named d v "name")]
+                (if (and (!= (j/kind k) j/Missing) (j/truthy? k)) k (j/named d v "Name"))))))))
+
+(defn from-entries! [(d (mut Doc)) (v Value)] (-> (Result Value Str))
+  (block :out
+    (unless (j/container? v)
+      (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
+    (let [(mut object) (j/object-room! (mut d) (j/n v))]
+      (for i (range (j/n v))
+        (let [entry (j/child d v i)]
+          (unless (= (j/kind entry) j/Object)
+            (j/trim! (mut (.scratch d)) (.lo object))
+            (return-from :out (Err (Str::from "from_entries needs an array of objects"))))
+          (let [key (entry-key d entry)
+                lower (j/named d entry "value")
+                result (if (= (j/kind lower) j/Missing) (j/named d entry "Value") lower)
+                value (if (= (j/kind result) j/Missing) (j/nil) result)]
+            (unless (= (j/kind key) j/StringValue)
+              (j/trim! (mut (.scratch d)) (.lo object))
+              (return-from :out (Err (Str::from "Cannot use a non-string as an object key"))))
+            (j/put! (mut d) (mut object) key value))))
+      (Ok (j/finish! (mut d) j/Object (.lo object))))))
+
+(defn keys! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (block :out
+    (unless (j/container? v)
+      (when (= op q/Entries)
+        (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
+      (return-from :out (Err (str-of "{} has no keys" (j/article v)))))
+    (let [base (j/begin d)
+          array (= (j/kind v) j/Array)
+          sorted (and (not array) (= op q/Keys))
+          order (if sorted (j/key-order d v) (Vec::new [i64]))
+          key-name (if (= op q/Entries) (j/literal! (mut d) "key") (j/nil))
+          val-name (if (= op q/Entries) (j/literal! (mut d) "value") (j/nil))]
+      (for i (range (j/n v))
+        (let [k (if sorted (get order i) i)
+              name (if array (j/integer i) (j/key d v k))]
+          (if (= op q/Entries)
+              (let [start (j/begin d)
+                    val (j/child d v k)]
+                (j/push! (mut d) key-name)
+                (j/push! (mut d) name)
+                (j/push! (mut d) val-name)
+                (j/push! (mut d) val)
+                (let [row (j/finish! (mut d) j/Object start)] (j/push! (mut d) row)))
+              (j/push! (mut d) name))))
+      (Ok (j/finish! (mut d) j/Array base)))))
+
+(defn transpose! [(d (mut Doc)) (v Value)] (-> (Result Value Str))
+  (block :out
+    (unless (= (j/kind v) j/Array)
+      (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
+    (let [(mut columns) 0
+          base (j/begin d)]
+      (for i (range (j/n v))
+        (let [row (j/item d v i)]
+          (unless (= (j/kind row) j/Array)
+            (return-from :out (Err (str-of "Cannot iterate over {}" (j/article row)))))
+          (when (> (j/n row) columns) (set! columns (j/n row)))))
+      (for col (range columns)
+        (let [start (j/begin d)]
+          (for i (range (j/n v))
+            (let [cell (j/at d (j/item d v i) col)] (j/push! (mut d) cell)))
+          (let [items (j/finish! (mut d) j/Array start)] (j/push! (mut d) items))))
+      (Ok (j/finish! (mut d) j/Array base)))))
+
+(defn sorted! [(d (mut Doc)) (v Value) (keys (ref (Vec Value))) (op i64)] (-> Value)
+  (block :out
+    (when (or (= op q/Min) (= op q/Max) (= op q/MinBy) (= op q/MaxBy))
+      (when (= (j/n v) 0) (return-from :out (j/nil)))
+      (let [maximum (or (= op q/Max) (= op q/MaxBy))
+            (mut best) 0]
+        (for i (range 1 (len keys))
+          (let [diff (j/key-ordering d (get keys i) (get keys best))]
+            (when (if maximum (>= diff 0) (< diff 0)) (set! best i))))
+        (return-from :out (j/item d v best))))
+    (let [indices (j/order d keys)
+          base (j/begin d)
+          (mut i) 0]
+      (while (< i (len keys))
+        (let [first (get indices i)
+              x (j/item d v first)]
+          (if (or (= op q/Sort) (= op q/SortBy))
+              (do (j/push! (mut d) x) (set! i (+ i 1)))
+              (let [start i
+                    pivot (get keys first)]
+                (set! i (+ i 1))
+                (while (and (< i (len keys)) (= (j/key-ordering d pivot (get keys (get indices i))) 0))
+                  (set! i (+ i 1)))
+                (if (= op q/GroupBy)
+                    (let [lo (j/begin d)]
+                      (for k (range start i)
+                        (let [item (j/item d v (get indices k))] (j/push! (mut d) item)))
+                      (let [group (j/finish! (mut d) j/Array lo)] (j/push! (mut d) group)))
+                    (j/push! (mut d) x))))))
+      (j/finish! (mut d) j/Array base))))
+
+(defn array-op! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (block :out
+    (when (= op q/Add)
+      (unless (j/container? v)
+        (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
+      (let [(mut acc) (j/nil)]
+        (for i (range (j/n v))
+          (let [item (j/child d v i)]
+            (match (binary! (mut d) q/Plus acc item)
+              (Ok [sum] (set! acc sum))
+              (Err [message] (return-from :out (Err message))))))
+        (return-from :out (Ok acc))))
+    (when (or (= op q/First) (= op q/Last) (= op q/Nth))
+      (return-from :out (index d v (j/integer (if (= op q/Last) -1 0)))))
+    (when (= op q/Reverse)
+      (unless (= (j/kind v) j/Array)
+        (return-from :out (Err (str-of "Cannot index {} with a number" (j/article v)))))
+      (let [base (j/begin d)]
+        (for i (range (j/n v))
+          (let [x (j/item d v (- (j/n v) i 1))] (j/push! (mut d) x)))
+        (return-from :out (Ok (j/finish! (mut d) j/Array base)))))
+    (unless (= (j/kind v) j/Array)
+      (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
+    (let [(mut keys) (Vec::new [Value])]
+      (Vec::reserve! (mut keys) (j/n v))
+      (for i (range (j/n v)) (Vec::push! (mut keys) (j/sort-key d (j/item d v i))))
+      (Ok (sorted! (mut d) v keys op)))))
+
+(defn flatten-inner! [(d (mut Doc)) (v Value) (depth i64)] (-> void)
+  (for i (range (j/n v))
+    (let [item (j/child d v i)]
+      (if (and (> depth 0) (= (j/kind item) j/Array))
+          (flatten-inner! (mut d) item (- depth 1))
+          (j/push! (mut d) item)))))
+
+(defn flatten! [(d (mut Doc)) (v Value) (depth i64)] (-> (Result Value Str))
+  (cond
+    (not (j/container? v)) (Err (str-of "Cannot iterate over {}" (j/article v)))
+    (< depth 0) (Err (Str::from "flatten depth must not be negative"))
+    :else
+    (let [start (j/begin d)]
+      (flatten-inner! (mut d) v depth)
+      (Ok (j/finish! (mut d) j/Array start)))))
+
+;;; Unicode White_Space is wider than the four JSON separator bytes.
+(defn whitespace? [(x i64)] (-> bool)
+  (or (and (>= x 9) (<= x 13))
+      (= x 32)
+      (= x 0x85)
+      (= x 0xa0)
+      (= x 0x1680)
+      (and (>= x 0x2000) (<= x 0x200a))
+      (= x 0x2028)
+      (= x 0x2029)
+      (= x 0x202f)
+      (= x 0x205f)
+      (= x 0x3000)))
+
+(defn trimmed [(d (ref Doc)) (op i64) (v Value)] (-> Value)
+  (let [s (j/text d v)
+        start (j/start v)
+        (mut lo) start
+        (mut hi) (j/end v)]
+    (unless (= op q/RTrim)
+      (while (< lo hi)
+        (let [c (t/scalar s lo hi)]
+          (unless (whitespace? c) (break))
+          (set! lo (+ lo (t/width c))))))
+    (unless (= op q/LTrim)
+      (while (> hi lo)
+        (let [(mut pos) (- hi 1)]
+          (while (and (> pos lo) (>= (Str::byte s pos) 128) (< (Str::byte s pos) 192))
+            (set! pos (- pos 1)))
+          (unless (whitespace? (t/scalar s pos hi)) (break))
+          (set! hi pos))))
+    (j/chunk v (- lo start) (- hi start))))
+
+(defn char-op! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (block :out
+    (when (= op q/Implode)
+      (unless (= (j/kind v) j/Array)
+        (return-from :out (Err (str-of "{} cannot be imploded" (j/article v)))))
+      (let [(mut out) (Str::new)]
+        (for i (range (j/n v))
+          (let [x (j/item d v i)]
+            (unless (j/numeric? x)
+              (return-from :out (Err (str-of "implode needs numbers, not {}" (j/article x)))))
+            (t/put-scalar! (mut out) (j/index-of-number d x))))
+        (return-from :out (Ok (j/string! (mut d) out)))))
+    (unless (= (j/kind v) j/StringValue)
+      (let [a (j/article v)]
+        (return-from
+          :out
+            (Err (cond
+                   (= op q/Bytes) (str-of "{} has no UTF-8 byte length" a)
+                   (= op q/Explode) (str-of "{} cannot be exploded" a)
+                   (or (= op q/Downcase) (= op q/Upcase)) (str-of "{} has no ASCII case" a)
+                   :else (str-of "{} cannot be trimmed" a))))))
+    (let [start (j/start v)
+          end (j/end v)]
+      (cond
+        (= op q/Bytes) (Ok (j/integer (j/n v)))
+        (= op q/Explode)
+        (let [base (j/begin d)
+              (mut i) start]
+          (while (< i end)
+            (let [x (t/scalar (j/text d v) i end)]
+              (j/push! (mut d) (j/integer x))
+              (set! i (+ i (t/width x)))))
+          (Ok (j/finish! (mut d) j/Array base)))
+        (or (= op q/Trim) (= op q/LTrim) (= op q/RTrim)) (Ok (trimmed d op v))
+        :else
+        (let [lower (= op q/Downcase)
+              (mut out) (Str::with-capacity (j/n v))]
+          (for i (range start end)
+            (let [b (Str::byte (j/text d v) i)]
+              (Str::push! (mut out)
+                          (cond
+                            (and lower (>= b 65) (<= b 90)) (+ b 32)
+                            (and (not lower) (>= b 97) (<= b 122)) (- b 32)
+                            :else b))))
+          (Ok (j/string! (mut d) out)))))))
+
+;;; tonumber admits decimal spellings forbidden as JSON literals, such as
+;;; leading zeroes and an omitted integral part. Preserve their precision.
+(defn decimal? [(s (ref Str)) (lo i64) (hi i64)] (-> bool)
+  (let [(mut i) lo
+        (mut digits) 0
+        (mut dot) false]
+    (when (and (< i hi) (or (= (Str::byte s i) 43) (= (Str::byte s i) 45))) (set! i (+ i 1)))
+    (while (< i hi)
+      (let [c (Str::byte s i)]
+        (cond
+          (t/digit? c) (set! digits (+ digits 1))
+          (and (= c 46) (not dot)) (set! dot true)
+          :else (break)))
+      (set! i (+ i 1)))
+    (when (and (< i hi) (or (= (Str::byte s i) 69) (= (Str::byte s i) 101)) (> digits 0))
+      (set! i (+ i 1))
+      (when (and (< i hi) (or (= (Str::byte s i) 43) (= (Str::byte s i) 45))) (set! i (+ i 1)))
+      (set! digits 0)
+      (while (and (< i hi) (t/digit? (Str::byte s i)))
+        (set! digits (+ digits 1))
+        (set! i (+ i 1))))
+    (and (= i hi) (> digits 0))))
+
+(defn to-number! [(d (mut Doc)) (v Value)] (-> (Result Value Str))
+  (block :out
+    (when (j/numeric? v) (return-from :out (Ok v)))
+    (unless (= (j/kind v) j/StringValue)
+      (return-from :out (Err (str-of "{} is not a number" (j/article v)))))
+    (let [s (j/extract d v)
+          lo (t/skip s 0)
+          (mut hi) (Str::len s)]
+      (while (and (> hi lo) (t/space? (Str::byte s (- hi 1)))) (set! hi (- hi 1)))
+      (unless (decimal? s lo hi)
+        (when (or (io/eq? s "NaN") (io/eq? s "nan"))
+          (return-from :out (Ok (j/number! (mut d) (/ 0.0 0.0)))))
+        (when (or (io/eq? s "inf") (io/eq? s "Infinity") (io/eq? s "-inf") (io/eq? s "-Infinity"))
+          (return-from :out (Ok (j/number! (mut d) (/ (if (= (Str::byte s 0) 45) -1.0 1.0) 0.0)))))
+        (return-from :out (Err (Str::from "a string that is not a number"))))
+      (let [(mut normalized) (Str::new)]
+        (t/decimal! (mut normalized) s (if (= (Str::byte s lo) 43) (+ lo 1) lo) hi false)
+        (Ok (j/save-number! (mut d) normalized 0 (Str::len normalized)))))))
+
+(defn numeric! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (if (j/numeric? v)
+      (let [x (j/magnitude d v)
+            y
+              (case op
+                q/Floor (math/floor x)
+                q/Ceil (math/ceil x)
+                q/Round (math/round x)
+                q/Negate (- x)
+                (math/abs x))]
+        (Ok (if (and (= op q/Abs) (>= x 0.0)) v (j/number! (mut d) y))))
+      (let [a (j/article v)]
+        (case op
+          q/Floor (Err (str-of "{} has no floor" a))
+          q/Ceil (Err (str-of "{} has no floor" a))
+          q/Round (Err (str-of "{} has no rounding" a))
+          q/Negate (Err (Str::from "Cannot negate a non-number"))
+          (Err (str-of "{} has no absolute value" a))))))
+
+(defn length! [(d (mut Doc)) (v Value)] (-> (Result Value Str))
+  (cond
+    (j/container? v) (Ok (j/integer (j/n v)))
+    (= (j/kind v) j/Null) (Ok (j/integer 0))
+    (= (j/kind v) j/StringValue) (Ok (j/integer (t/chars (j/text d v) (j/start v) (j/end v))))
+    (j/numeric? v) (numeric! (mut d) q/Length v)
+    :else (Err (Str::from "a boolean has no length"))))
+
+(defn from-json! [(d (mut Doc)) (v Value)] (-> (Result Value Str))
+  (if (= (j/kind v) j/StringValue)
+      (let [text (j/extract d v)
+            result (j/external! (mut d) text false)]
+        (if (= (j/kind result) j/Missing) (Err (Str::from "invalid JSON in fromjson")) (Ok result)))
+      (Err (str-of "{} cannot be parsed as JSON" (j/article v)))))
+
+(defn boolean-value [(d (ref Doc)) (v Value)] (-> (Result Value Str))
+  (cond
+    (or (= (j/kind v) j/True) (= (j/kind v) j/False)) (Ok v)
+    (and (= (j/kind v) j/StringValue) (j/equals? d v "true")) (Ok (j/yes true))
+    (and (= (j/kind v) j/StringValue) (j/equals? d v "false")) (Ok (j/yes false))
+    :else (Err (str-of "{} ({}) cannot be parsed as a boolean" (j/type-name v) (j/stringify d v)))))
+
+(defn numeric-predicate [(d (ref Doc)) (op i64) (v Value)] (-> bool)
+  (and (j/numeric? v)
+       (let [x (j/magnitude d v)
+             magnitude (math/abs x)]
+         (case op
+           q/IsNan (!= x x)
+           q/IsInfinite (> magnitude 1.7976931348623157e308)
+           q/IsFinite (<= magnitude 1.7976931348623157e308)
+           (and (>= magnitude 2.2250738585072014e-308) (<= magnitude 1.7976931348623157e308))))))
+
+(defn math-unary! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (if (j/numeric? v)
+      (let [x (j/magnitude d v)
+            y
+              (case op
+                q/Fabs (math/abs x)
+                q/Sqrt (math/sqrt x)
+                q/Trunc (math/trunc x)
+                q/Rint (math/round-even x)
+                q/Sin (math/sin x)
+                q/Cos (math/cos x)
+                q/Tan (math/tan x)
+                q/Asin (math/asin x)
+                q/Acos (math/acos x)
+                q/Atan (math/atan x)
+                q/Sinh (math/sinh x)
+                q/Cosh (math/cosh x)
+                q/Tanh (math/tanh x)
+                q/Exp (math/exp x)
+                q/Exp2 (math/exp2 x)
+                q/Log (math/log x)
+                q/Log2 (math/log2 x)
+                (math/log10 x))]
+        (Ok (j/number! (mut d) y)))
+      (Err (str-of "{} is not a number" (j/type-name v)))))
+
+(defn unary! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (cond
+    (= op q/Length) (length! (mut d) v)
+    (= op q/Type) (Ok (j/string! (mut d) (j/type-name v)))
+    (= op q/Not) (Ok (j/yes (not (j/truthy? v))))
+    (= op q/FromEntries) (from-entries! (mut d) v)
+    (or (= op q/Keys) (= op q/Unsorted) (= op q/Entries)) (keys! (mut d) op v)
+    (and (>= op q/Sort) (<= op q/Add)) (array-op! (mut d) op v)
+    (= op q/Transpose) (transpose! (mut d) v)
+    (= op q/ToNumber) (to-number! (mut d) v)
+    (= op q/ToBoolean) (boolean-value d v)
+    (= op q/HaveDecimal) (Ok (j/yes true))
+    (= op q/Nan) (Ok (j/number! (mut d) (/ 0.0 0.0)))
+    (= op q/Infinite) (Ok (j/number! (mut d) (/ 1.0 0.0)))
+    (and (>= op q/IsNan) (<= op q/IsNormal)) (Ok (j/yes (numeric-predicate d op v)))
+    (and (>= op q/Fabs) (<= op q/Log10)) (math-unary! (mut d) op v)
+    (= op q/ToString) (format/format! (mut d) q/Text v)
+    (= op q/ToJSON) (format/format! (mut d) q/JSON v)
+    (= op q/FromJSON) (from-json! (mut d) v)
+    (= op q/FromDate) (format/from-date d v)
+    (= op q/ToDate) (format/to-date! (mut d) v)
+    ; jq defines abs in terms of the value order. Strings, arrays and
+    ; objects sort above zero, so abs leaves them unchanged.
+    (and (= op q/Abs) (or (= (j/kind v) j/StringValue) (j/container? v))) (Ok v)
+    (or (= op q/Negate) (and (>= op q/Floor) (<= op q/Abs))) (numeric! (mut d) op v)
+    (or (= op q/Bytes)
+        (= op q/Upcase)
+        (= op q/Downcase)
+        (= op q/Explode)
+        (= op q/Implode)
+        (and (>= op q/Trim) (<= op q/RTrim)))
+    (char-op! (mut d) op v)
+    (and (>= op q/CSV) (<= op q/Shell)) (format/format! (mut d) op v)
+    :else (Err (Str::from "invalid unary operator"))))

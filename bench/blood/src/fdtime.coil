@@ -1,0 +1,82 @@
+;;; fd time filters, normalized to Unix seconds (UTC).
+(module race.fdtime)
+
+(export parse)
+
+(import "safe.str" :use [Str])
+(import "race.entry" :as ent)
+(import "race.io" :as io)
+(import "race.options" :as opt)
+
+(defn part [(s (ref Str)) (i i64) (end i64)] (-> i64)
+  (opt/number (ent/copy-range s i end)))
+
+(defn leap? [(y i64)] (-> bool)
+  (and (= (% y 4) 0) (or (!= (% y 100) 0) (= (% y 400) 0))))
+
+(defn month-days [(y i64) (m i64)] (-> i64)
+  (cond
+    (= m 2) (if (leap? y) 29 28)
+    (or (= m 4) (= m 6) (= m 9) (= m 11)) 30
+    :else 31))
+
+(defn year-start [(year i64)] (-> i64)
+  (let [y (- year 1)]
+    (+ (* y 365) (/ y 4) (- 0 (/ y 100)) (/ y 400))))
+
+(defn stamp [(s (ref Str))] (-> (Option i64))
+  (block
+    :done
+      (let [n (Str::len s)
+            y (part s 0 4)
+            m (part s 5 7)
+            d (part s 8 10)
+            (mut seconds) 0]
+        (when (or (< y 1) (< m 1) (> m 12) (< d 1) (> d (month-days y m)))
+          (return-from :done (None [i64])))
+        (when (> n 10)
+          (when (or (and (!= n 19) (!= n 20))
+                    (and (= n 20) (!= (Str::byte s 19) 90))
+                    (and (!= (Str::byte s 10) 84) (!= (Str::byte s 10) 32))
+                    (!= (Str::byte s 13) 58)
+                    (!= (Str::byte s 16) 58))
+            (return-from :done (None [i64])))
+          (let [h (part s 11 13)
+                minute (part s 14 16)
+                sec (part s 17 19)]
+            (when (or (< h 0) (> h 23) (< minute 0) (> minute 59) (< sec 0) (> sec 59))
+              (return-from :done (None [i64])))
+            (set! seconds (+ (* h 3600) (* minute 60) sec))))
+        (let [(mut days) (+ (- (year-start y) (year-start 1970)) (- d 1))]
+          (for j (range 1 m) (set! days (+ days (month-days y j))))
+          (Some (+ (* days 86400) seconds))))))
+
+(defn unit [(name (ref Str))] (-> i64)
+  (cond
+    (or (io/eq? name "s") (io/eq? name "sec") (io/eq? name "second")) 1
+    (or (io/eq? name "m") (io/eq? name "min") (io/eq? name "minute")) 60
+    (or (io/eq? name "h") (io/eq? name "hr") (io/eq? name "hour")) 3600
+    (or (io/eq? name "d") (io/eq? name "day")) 86400
+    (or (io/eq? name "w") (io/eq? name "week")) 604800
+    (or (io/eq? name "mo") (io/eq? name "month")) 2592000
+    (or (io/eq? name "y") (io/eq? name "year")) 31536000
+    :else 0))
+
+(defn parse [(s (ref Str)) (now i64)] (-> (Option i64))
+  (block
+    :done
+      (let [n (Str::len s)
+            (mut at) 0
+            (mut end) (Str::len s)]
+        (when (and (>= n 10) (= (Str::byte s 4) 45) (= (Str::byte s 7) 45))
+          (return-from :done (stamp s)))
+        (while (and (< at n) (>= (Str::byte s at) 48) (<= (Str::byte s at) 57))
+          (set! at (+ at 1)))
+        (let [count (part s 0 at)]
+          (while (and (< at n) (= (Str::byte s at) 32)) (set! at (+ at 1)))
+          (when (and (> (- end at) 1) (= (Str::byte s (- end 1)) 115))
+            (set! end (- end 1)))
+          (let [scale (unit (opt/lower (ent/copy-range s at end)))]
+            (if (or (< count 0) (= scale 0) (> count (/ 9223372036854775807 scale)))
+                (None [i64])
+                (Some (- now (* count scale)))))))))

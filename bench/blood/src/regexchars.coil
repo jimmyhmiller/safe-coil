@@ -1,0 +1,733 @@
+;;; UTF-8 and character classes shared by the runtime regexp parser and matcher.
+;;; Byte indices remain byte indices even in Unicode mode. Each malformed byte
+;;; decodes to its own out-of-alphabet value so the scanner always advances.
+(module race.regexchars)
+
+(export FOLD
+        DOTALL
+        MULTI
+        EXTENDED
+        BYTES
+        UNGREEDY
+        POSIX
+        CRLF
+        PERL
+        ASCII-CLASS
+        byte
+        digit?
+        hex-digit
+        upper?
+        upper-class?
+        alpha?
+        space?
+        word?
+        fold-char
+        lower-ascii
+        between?
+        vertical?
+        rune
+        width
+        previous
+        append-rune!
+        Charset
+        Member
+        Classes
+        add-class!
+        accepts?
+        property!
+        K-LITERAL
+        K-DIGIT-CHAR
+        K-SPACE-CHAR
+        K-WORD-CHAR
+        K-INVALID
+        K-NESTED
+        K-AND
+        K-SUBTRACT
+        K-XOR
+        K-HORIZONTAL
+        K-VERTICAL)
+
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [size nth])
+(import "coil.string" :use [Rune])
+(import "coil.unicode" :as u)
+(import "race.io" :as io)
+(import "race.regexranges" :as ranges)
+(import "race.regexdata" :as data)
+
+(const FOLD 1)
+
+(const DOTALL 2)
+
+(const MULTI 4)
+
+(const EXTENDED 8)
+
+(const BYTES 16)
+
+(const UNGREEDY 32)
+
+(const POSIX 64)
+
+(const CRLF 128)
+
+(const PERL 256)
+
+(const ASCII-CLASS 512)
+
+(defn byte :inline (Always) [(s (ref Str)) (at i64)] (-> i64)
+  (cast i64 (Str::byte s at)))
+
+(defn between? :inline (Always) [(c i64) (lo i64) (hi i64)] (-> bool)
+  (and (>= c lo) (<= c hi)))
+
+(defn tail [(s (ref Str)) (at i64)] (-> i64)
+  (& (byte s at) 63))
+
+(defn decode [(s (ref Str)) (at i64) (to i64) (c i64)] (-> i64)
+  (block
+    :decoded
+      (let [bad (+ 0x110000 c)]
+        (when (or (< c 194)
+                  (> c 244)
+                  (>= (+ at 1) to)
+                  (!= (& (byte s (+ at 1)) 192) 128))
+          (return-from :decoded bad))
+        (let [pair (+ (<< (& c 31) 6) (tail s (+ at 1)))]
+          (when (< c 224) (return-from :decoded pair))
+          (when (or (>= (+ at 2) to) (!= (& (byte s (+ at 2)) 192) 128))
+            (return-from :decoded bad))
+          (let [triple (+ (<< (& pair 1023) 6) (tail s (+ at 2)))]
+            (when (< c 240)
+              (return-from
+                :decoded (if (or (< triple 2048) (between? triple 0xd800 0xdfff)) bad triple)))
+            (when (or (>= (+ at 3) to) (!= (& (byte s (+ at 3)) 192) 128))
+              (return-from :decoded bad))
+            (let [quad (+ (<< (& triple 32767) 6) (tail s (+ at 3)))]
+              (if (between? quad 0x10000 0x10ffff) quad bad)))))))
+
+(defn rune :inline (Always) [(s (ref Str)) (at i64) (to i64) (flags i64)] (-> i64)
+  (if (>= at to)
+      -1
+      (let [c (byte s at)]
+        (if (or (< c 128) (!= (& flags BYTES) 0)) c (decode s at to c)))))
+
+(defn width :inline (Always) [(c i64) (flags i64)] (-> i64)
+  (cond
+    (or (< c 128) (!= (& flags BYTES) 0) (> c 0x10ffff)) 1
+    (< c 2048) 2
+    (< c 65536) 3
+    :else 4))
+
+(defn previous [(s (ref Str)) (from i64) (at i64) (flags i64)] (-> i64)
+  (let [(mut i) (- at 1)]
+    (when (= (& flags BYTES) 0)
+      (while (and (> i from) (> i (- at 4)) (= (& (byte s i) 192) 128))
+        (set! i (- i 1)))
+      ; A malformed sequence ends in independent one-byte units.
+      (when (and (< i (- at 1)) (!= (+ i (width (rune s i at flags) flags)) at))
+        (set! i (- at 1))))
+    i))
+
+(defn continuation! [(s (mut Str)) (c i64)] (-> void)
+  (Str::push! (mut s) (cast u8 (| 128 (& c 63)))))
+
+(defn append-rune! [(s (mut Str)) (c i64)] (-> void)
+  (cond
+    (< c 128) (Str::push! (mut s) (cast u8 c))
+    (> c 0x10ffff) (Str::push! (mut s) (cast u8 (- c 0x110000)))
+    :else
+    (do
+      (cond
+        (< c 2048) (Str::push! (mut s) (cast u8 (| 192 (>> c 6))))
+        :else
+        (do
+          (if (< c 65536)
+              (Str::push! (mut s) (cast u8 (| 224 (>> c 12))))
+              (do
+                (Str::push! (mut s) (cast u8 (| 240 (>> c 18))))
+                (continuation! (mut s) (>> c 12))))
+          (continuation! (mut s) (>> c 6))))
+      (continuation! (mut s) c))))
+
+(defn digit? :inline (Always) [(c i64)] (-> bool)
+  (between? c 48 57))
+
+(defn alpha? :inline (Always) [(c i64)] (-> bool)
+  (between? (| c 32) 97 122))
+
+(defn space? :inline (Always) [(c i64)] (-> bool)
+  (or (= c 32) (between? c 9 13)))
+
+(defn lower-ascii :inline (Always) [(c i64)] (-> i64)
+  (if (between? c 65 90) (+ c 32) c))
+
+(defn hex-digit [(ch i64)] (-> i64)
+  (cond
+    (digit? ch) (- ch 48)
+    (between? (lower-ascii ch) 97 102) (- (lower-ascii ch) 87)
+    :else -1))
+
+(defn upper? [(ch i64)] (-> bool)
+  (cond
+    (< ch 128) (between? ch 65 90)
+    (> ch 0x10ffff) false
+    :else
+    ; Some titlecase letters serve as their own simple uppercase
+    ; form. Distinguish these from letters with three distinct forms.
+    (let [r (Rune :value (cast u32 ch))]
+      (or (u/uppercase? r)
+          (and (= (.value r) (.value (u/to-upper r)))
+               (!= (.value r) (.value (u/to-lower r))))))))
+
+(defn fold-char [(c i64) (flags i64)] (-> i64)
+  (cond
+    (= (& flags FOLD) 0) c
+    (< c 128) (lower-ascii c)
+    (or (!= (& flags (| BYTES ASCII-CLASS)) 0) (> c 0x10ffff)) c
+    :else (cast i64 (.value (u/case-fold (Rune :value (cast u32 c)))))))
+
+(defn word? [(c i64) (flags i64)] (-> bool)
+  (cond
+    (< c 128) (or (= c 95) (alpha? c) (digit? c))
+    (or (!= (& flags (| BYTES ASCII-CLASS)) 0) (> c 0x10ffff)) false
+    (!= (& flags PERL) 0)
+    (let [r (Rune :value (cast u32 c))
+          kind (u/general-category r)]
+      (or (u/letter? r)
+          (u/number? r)
+          (= kind (u/NonspacingMark))
+          (= kind (u/ConnectorPunctuation))))
+    :else
+    (let [r (Rune :value (cast u32 c))]
+      (or (u/alphabetic? r)
+          (u/decimal-digit? r)
+          (u/mark? r)
+          (= (u/general-category r) (u/ConnectorPunctuation))
+          (= c 0x200c)
+          (= c 0x200d)))))
+
+;;; A bracket expression's members are contiguous in a shared pool. Compile
+;;; ASCII membership to two words. Only non-ASCII scalars visit the pool.
+(const K-INVALID 0)
+
+(const K-LITERAL 1)
+
+(const K-DIGIT-CHAR 2)
+
+(const K-WORD-CHAR 3)
+
+(const K-SPACE-CHAR 4)
+
+(const K-ALPHA 5)
+
+(const K-ALNUM 6)
+
+(const K-ASCII 7)
+
+(const K-BLANK 8)
+
+(const K-CNTRL 9)
+
+(const K-DIGIT 10)
+
+(const K-GRAPH 11)
+
+(const K-LOWER 12)
+
+(const K-PRINT 13)
+
+(const K-PUNCT 14)
+
+(const K-SPACE 15)
+
+(const K-UPPER 16)
+
+(const K-WORD 17)
+
+(const K-XDIGIT 18)
+
+(const K-LETTER 19)
+
+(const K-MARK 20)
+
+(const K-NUMBER 21)
+
+(const K-PUNCTUATION 22)
+
+(const K-SYMBOL 23)
+
+(const K-SEPARATOR 24)
+
+(const K-OTHER 25)
+
+(const K-LETTER-UPPER 26)
+
+(const K-LETTER-LOWER 27)
+
+(const K-LETTER-TITLE 28)
+
+(const K-LETTER-MODIFIER 29)
+
+(const K-LETTER-OTHER 30)
+
+(const K-MARK-NONSPACING 31)
+
+(const K-MARK-SPACING 32)
+
+(const K-MARK-ENCLOSING 33)
+
+(const K-DECIMAL 34)
+
+(const K-NUMBER-LETTER 35)
+
+(const K-NUMBER-OTHER 36)
+
+(const K-PUNCTUATION-CONNECTOR 37)
+
+(const K-PUNCTUATION-DASH 38)
+
+(const K-PUNCTUATION-OPEN 39)
+
+(const K-PUNCTUATION-CLOSE 40)
+
+(const K-PUNCTUATION-INITIAL 41)
+
+(const K-PUNCTUATION-FINAL 42)
+
+(const K-PUNCTUATION-OTHER 43)
+
+(const K-SYMBOL-MATH 44)
+
+(const K-SYMBOL-CURRENCY 45)
+
+(const K-SYMBOL-MODIFIER 46)
+
+(const K-SYMBOL-OTHER 47)
+
+(const K-SPACE-SEPARATOR 48)
+
+(const K-LINE-SEPARATOR 49)
+
+(const K-PARAGRAPH-SEPARATOR 50)
+
+(const K-CONTROL 51)
+
+(const K-FORMAT 52)
+
+(const K-SURROGATE 53)
+
+(const K-PRIVATE-USE 54)
+
+(const K-UNASSIGNED 55)
+
+(const K-ANY 56)
+
+(const K-ASSIGNED 57)
+
+(const K-CASED-LETTER 58)
+
+(const K-ALPHABETIC 59)
+
+(const K-LOWERCASE 60)
+
+(const K-UPPERCASE 61)
+
+(const K-WHITESPACE 62)
+
+(const K-HORIZONTAL 63)
+
+(const K-VERTICAL 64)
+
+(const K-NESTED 100)
+
+(const K-AND 101)
+
+(const K-SUBTRACT 102)
+
+(const K-XOR 103)
+
+(const K-RANGE 128)
+
+(defstruct Member
+  [(kind i64 :default K-LITERAL)
+   (lo i64 :default 0)
+   (hi i64 :default 0)
+   (neg bool :default false)
+   (scalar bool :default false)])
+
+(defstruct Charset [(first i64) (limit i64) (neg bool) (low i64) (high i64)])
+
+(defstruct Classes
+  [(properties ranges/Table :default (ranges/Table))
+   (sets (Vec Charset) :default (Vec::new [Charset]))
+   (members (Vec Member) :default (Vec::new [Member]))])
+
+(defn name? [(s (ref Str)) (target (slice u8))] (-> bool)
+  (block :compare
+    (when (!= (Str::len s) (size target)) (return-from :compare false))
+    (for i (range 0 (size target))
+      (when (!= (Str::byte s i) (nth target i)) (return-from :compare false)))
+    true))
+
+(defn posix-name [(s (ref Str))] (-> i64)
+  (cond
+    (name? s "alpha") K-ALPHA
+    (name? s "alnum") K-ALNUM
+    (name? s "ascii") K-ASCII
+    (name? s "blank") K-BLANK
+    (name? s "cntrl") K-CNTRL
+    (name? s "digit") K-DIGIT
+    (name? s "graph") K-GRAPH
+    (name? s "lower") K-LOWER
+    (name? s "print") K-PRINT
+    (name? s "punct") K-PUNCT
+    (name? s "space") K-SPACE
+    (name? s "upper") K-UPPER
+    (name? s "word") K-WORD
+    (name? s "xdigit") K-XDIGIT
+    :else K-INVALID))
+
+;;; Unicode property aliases are case-insensitive and ignore whitespace,
+;;; hyphens and underscores. Script and Script_Extensions have distinct sets.
+(defn normalize [(name (ref Str))] (-> Str)
+  (let [(mut s) (Str::new)]
+    (for i (range 0 (Str::len name))
+      (let [ch (byte name i)]
+        (unless (or (= ch 45) (= ch 95) (space? ch))
+          (Str::push! (mut s) (cast u8 (if (= ch 58) 61 (lower-ascii ch)))))))
+    s))
+
+(defn category [(s (ref Str))] (-> i64)
+  (cond
+    (or (name? s "c") (name? s "other")) K-OTHER
+    (or (name? s "cc") (name? s "control") (name? s "cntrl")) K-CONTROL
+    (or (name? s "cf") (name? s "format")) K-FORMAT
+    (or (name? s "cn") (name? s "unassigned")) K-UNASSIGNED
+    (or (name? s "co") (name? s "privateuse")) K-PRIVATE-USE
+    (or (name? s "cs") (name? s "surrogate")) K-SURROGATE
+    (or (name? s "l") (name? s "letter")) K-LETTER
+    (or (name? s "lc") (name? s "casedletter") (name? s "l&")) K-CASED-LETTER
+    (or (name? s "ll") (name? s "lowercaseletter")) K-LETTER-LOWER
+    (or (name? s "lm") (name? s "modifierletter")) K-LETTER-MODIFIER
+    (or (name? s "lo") (name? s "otherletter")) K-LETTER-OTHER
+    (or (name? s "lt") (name? s "titlecaseletter")) K-LETTER-TITLE
+    (or (name? s "lu") (name? s "uppercaseletter")) K-LETTER-UPPER
+    (or (name? s "m") (name? s "mark") (name? s "combiningmark")) K-MARK
+    (or (name? s "mc") (name? s "spacingmark")) K-MARK-SPACING
+    (or (name? s "me") (name? s "enclosingmark")) K-MARK-ENCLOSING
+    (or (name? s "mn") (name? s "nonspacingmark")) K-MARK-NONSPACING
+    (or (name? s "n") (name? s "number")) K-NUMBER
+    (or (name? s "nd") (name? s "decimalnumber") (name? s "digit")) K-DECIMAL
+    (or (name? s "nl") (name? s "letternumber")) K-NUMBER-LETTER
+    (or (name? s "no") (name? s "othernumber")) K-NUMBER-OTHER
+    (or (name? s "p") (name? s "punctuation") (name? s "punct")) K-PUNCTUATION
+    (or (name? s "pc") (name? s "connectorpunctuation")) K-PUNCTUATION-CONNECTOR
+    (or (name? s "pd") (name? s "dashpunctuation")) K-PUNCTUATION-DASH
+    (or (name? s "pe") (name? s "closepunctuation")) K-PUNCTUATION-CLOSE
+    (or (name? s "pf") (name? s "finalpunctuation")) K-PUNCTUATION-FINAL
+    (or (name? s "pi") (name? s "initialpunctuation")) K-PUNCTUATION-INITIAL
+    (or (name? s "po") (name? s "otherpunctuation")) K-PUNCTUATION-OTHER
+    (or (name? s "ps") (name? s "openpunctuation")) K-PUNCTUATION-OPEN
+    (or (name? s "s") (name? s "symbol")) K-SYMBOL
+    (or (name? s "sc") (name? s "currencysymbol")) K-SYMBOL-CURRENCY
+    (or (name? s "sk") (name? s "modifiersymbol")) K-SYMBOL-MODIFIER
+    (or (name? s "sm") (name? s "mathsymbol")) K-SYMBOL-MATH
+    (or (name? s "so") (name? s "othersymbol")) K-SYMBOL-OTHER
+    (or (name? s "z") (name? s "separator")) K-SEPARATOR
+    (or (name? s "zl") (name? s "lineseparator")) K-LINE-SEPARATOR
+    (or (name? s "zp") (name? s "paragraphseparator")) K-PARAGRAPH-SEPARATOR
+    (or (name? s "zs") (name? s "spaceseparator")) K-SPACE-SEPARATOR
+    :else K-INVALID))
+
+(defn upper-class? [(name (ref Str)) (kind i64)] (-> bool)
+  (or (= kind K-UPPER) (= kind K-UPPERCASE) (name? name "Lu") (name? name "Lt")))
+
+;;; PCRE category abbreviations use their canonical capitalization, with
+;;; LC and L& as the names for cased letters. Script names are looser.
+(defn perl-category? [(name (ref Str)) (kind i64)] (-> bool)
+  (if (= kind K-CASED-LETTER)
+      (or (name? name "LC") (name? name "L&"))
+      (and (between? (Str::len name) 1 2)
+           (between? (byte name 0) 65 90)
+           (or (= (Str::len name) 1) (between? (byte name 1) 97 122)))))
+
+(defn property! [(classes (mut Classes)) (name (ref Str)) (posix bool) (perl bool)] (-> i64)
+  (block :property
+    (when posix (return-from :property (posix-name name)))
+    (let [(mut s) (normalize name)]
+      (let [n (Str::len s)
+            at (io/find-byte s 0 n 61)]
+        (when (< at n)
+          (let [key (Str::from-slice (Str::slice s 0 at))
+                value (Str::from-slice (Str::slice s (+ at 1) n))]
+            (cond
+              (or (name? key "gc") (name? key "generalcategory"))
+              (return-from :property (if perl K-INVALID (category value)))
+              (name? key "script") (do (set! s (Str::from "sc=")) (Str::append! (mut s) value))
+              (name? key "scriptextensions")
+              (do (set! s (Str::from "scx=")) (Str::append! (mut s) value))
+              :else 0))))
+      (let [kind (category s)]
+        (cond
+          (!= kind K-INVALID) (if (and perl (not (perl-category? name kind))) K-INVALID kind)
+          (or (name? s "alpha") (name? s "alphabetic")) K-ALPHABETIC
+          (or (name? s "lower") (name? s "lowercase")) K-LOWERCASE
+          (or (name? s "upper") (name? s "uppercase")) K-UPPERCASE
+          (or (name? s "space") (name? s "wspace") (name? s "whitespace")) K-WHITESPACE
+          (name? s "ascii") K-ASCII
+          (name? s "any") K-ANY
+          (name? s "assigned") K-ASSIGNED
+          :else
+          ; Bare script names in the Perl dialect use Script_Extensions.
+          (let [(mut id) -1]
+            (when perl
+              (let [(mut key) (Str::from "scx=")]
+                (Str::append! (mut key) s)
+                (set! id (data/lookup! (mut (.properties classes)) key))))
+            (when (< id 0) (set! id (data/lookup! (mut (.properties classes)) s)))
+            (if (< id 0) K-INVALID (+ id K-RANGE))))))))
+
+(defn general? [(kind i64) (r Rune)] (-> bool)
+  (let [category (u/general-category r)]
+    (case kind
+      K-LETTER-TITLE (= category (u/TitlecaseLetter))
+      K-LETTER-MODIFIER (= category (u/ModifierLetter))
+      K-LETTER-OTHER (= category (u/OtherLetter))
+      K-MARK-NONSPACING (= category (u/NonspacingMark))
+      K-MARK-SPACING (= category (u/SpacingMark))
+      K-MARK-ENCLOSING (= category (u/EnclosingMark))
+      K-NUMBER-LETTER (= category (u/LetterNumber))
+      K-NUMBER-OTHER (= category (u/OtherNumber))
+      K-PUNCTUATION-CONNECTOR (= category (u/ConnectorPunctuation))
+      K-PUNCTUATION-DASH (= category (u/DashPunctuation))
+      K-PUNCTUATION-OPEN (= category (u/OpenPunctuation))
+      K-PUNCTUATION-CLOSE (= category (u/ClosePunctuation))
+      K-PUNCTUATION-INITIAL (= category (u/InitialPunctuation))
+      K-PUNCTUATION-FINAL (= category (u/FinalPunctuation))
+      K-PUNCTUATION-OTHER (= category (u/OtherPunctuation))
+      K-SYMBOL-MATH (= category (u/MathSymbol))
+      K-SYMBOL-CURRENCY (= category (u/CurrencySymbol))
+      K-SYMBOL-MODIFIER (= category (u/ModifierSymbol))
+      K-SYMBOL-OTHER (= category (u/OtherSymbol))
+      K-LINE-SEPARATOR (= category (u/LineSeparator))
+      K-PARAGRAPH-SEPARATOR (= category (u/ParagraphSeparator))
+      K-CONTROL (= category (u/Control))
+      K-FORMAT (= category (u/Format))
+      K-SURROGATE (= category (u/Surrogate))
+      K-PRIVATE-USE (= category (u/PrivateUse))
+      K-UNASSIGNED (= category (u/Unassigned))
+      K-ASSIGNED (!= category (u/Unassigned))
+      K-OTHER
+        (or (= category (u/Control))
+            (= category (u/Format))
+            (= category (u/Surrogate))
+            (= category (u/PrivateUse))
+            (= category (u/Unassigned)))
+      K-CASED-LETTER
+        (or (= category (u/UppercaseLetter))
+            (= category (u/LowercaseLetter))
+            (= category (u/TitlecaseLetter)))
+      false)))
+
+(defn unicode-class? [(kind i64) (c i64) (flags i64)] (-> bool)
+  (let [r (Rune :value (cast u32 c))
+        folding (!= (& flags FOLD) 0)]
+    (case kind
+      K-DECIMAL (u/decimal-digit? r)
+      K-WHITESPACE (u/whitespace? r)
+      K-LETTER (u/letter? r)
+      K-NUMBER (u/number? r)
+      K-MARK (u/mark? r)
+      K-PUNCTUATION (u/punctuation? r)
+      K-SYMBOL (u/symbol? r)
+      K-ALPHABETIC (u/alphabetic? r)
+      K-LOWERCASE (or (u/lowercase? r) (and folding (u/uppercase? r)))
+      K-UPPERCASE (or (u/uppercase? r) (and folding (u/lowercase? r)))
+      K-LETTER-LOWER
+        (or (= (u/general-category r) (u/LowercaseLetter))
+            (and folding (= (u/general-category r) (u/UppercaseLetter))))
+      K-LETTER-UPPER
+        (or (= (u/general-category r) (u/UppercaseLetter))
+            (and folding (= (u/general-category r) (u/LowercaseLetter))))
+      K-SPACE-SEPARATOR (= (u/general-category r) (u/SpaceSeparator))
+      K-SEPARATOR (or (= (u/general-category r) (u/SpaceSeparator)) (= c 0x2028) (= c 0x2029))
+      K-ANY true
+      (general? kind r))))
+
+(defn locale-class? [(kind i64) (c i64) (flags i64)] (-> bool)
+  ; In the UTF-8 AWK dialect, POSIX digit and xdigit remain ASCII. Other
+  ; decimal digits count as letters for alpha and alnum. NBSP is printable
+  ; and graphic. Line separators are whitespace but are not horizontal.
+  (let [r (Rune :value (cast u32 c))
+        category (u/general-category r)
+        space (and (!= c 0xa0) (!= c 0x85) (u/whitespace? r))
+        printable
+          (and (!= category (u/Control))
+               (!= category (u/Surrogate))
+               (!= category (u/Unassigned)))]
+    (case kind
+      K-ALPHA (or (u/alphabetic? r) (u/decimal-digit? r))
+      K-ALNUM (or (u/alphabetic? r) (u/decimal-digit? r))
+      K-BLANK (and space (= category (u/SpaceSeparator)))
+      K-CNTRL (= category (u/Control))
+      K-GRAPH (and printable (not space))
+      K-LOWER (unicode-class? K-LOWERCASE c flags)
+      K-PRINT printable
+      K-PUNCT (or (u/punctuation? r) (u/symbol? r))
+      K-SPACE space
+      K-UPPER (unicode-class? K-UPPERCASE c flags)
+      K-WORD (word? c flags)
+      false)))
+
+(defn vertical? [(c i64)] (-> bool)
+  (or (between? c 10 13) (= c 0x85) (= c 0x2028) (= c 0x2029)))
+
+(defn horizontal? [(c i64)] (-> bool)
+  (or (= c 9)
+      (= c 32)
+      (= c 0xa0)
+      (= c 0x1680)
+      (= c 0x180e)
+      (between? c 0x2000 0x200a)
+      (= c 0x202f)
+      (= c 0x205f)
+      (= c 0x3000)))
+
+;;; In Unicode mode, Perl-style POSIX classes and the AWK locale classes
+;;; have different definitions for non-ASCII letters, numbers and spaces.
+(defn perl-class? [(kind i64) (c i64) (flags i64)] (-> bool)
+  (let [r (Rune :value (cast u32 c))
+        category (u/general-category r)]
+    (case kind
+      K-ALPHA (u/letter? r)
+      K-ALNUM (or (u/letter? r) (u/number? r))
+      K-BLANK (horizontal? c)
+      K-CNTRL (= category (u/Control))
+      K-DIGIT (u/decimal-digit? r)
+      K-GRAPH
+        (and (not (unicode-class? K-SEPARATOR c flags))
+             (!= category (u/Control))
+             (!= category (u/Surrogate))
+             (!= category (u/Unassigned)))
+      K-LOWER (unicode-class? K-LETTER-LOWER c flags)
+      K-PRINT
+        (and (!= c 0x2028)
+             (!= c 0x2029)
+             (!= category (u/Control))
+             (!= category (u/Surrogate))
+             (!= category (u/Unassigned)))
+      K-PUNCT (u/punctuation? r)
+      K-SPACE (u/whitespace? r)
+      K-UPPER (unicode-class? K-LETTER-UPPER c flags)
+      K-WORD (word? c flags)
+      K-XDIGIT
+        (or (between? c 0xff10 0xff19)
+            (between? c 0xff21 0xff26)
+            (between? c 0xff41 0xff46))
+      false)))
+
+(defn matches? [(member (ref Member)) (properties (ref ranges/Table)) (c i64) (flags i64)] (-> bool)
+  (let [folding (!= (& flags FOLD) 0)
+        ascii (or (< c 128) (!= (& flags (| BYTES ASCII-CLASS)) 0))]
+    (if (and (not ascii) (!= (& flags (| POSIX PERL)) 0) (between? (.kind member) K-ALPHA K-XDIGIT))
+        (if (!= (& flags PERL) 0)
+            (perl-class? (.kind member) c flags)
+            (locale-class? (.kind member) c flags))
+        (case (.kind member)
+          K-LITERAL
+            (or (between? c (.lo member) (.hi member))
+                (and folding
+                     (let [v (fold-char c flags)]
+                       (or (between? v (.lo member) (.hi member))
+                           (and (<= v 0x10ffff)
+                                (= (& flags (| BYTES ASCII-CLASS)) 0)
+                                (between? (cast i64 (.value (u/to-upper (Rune :value (cast u32 v)))))
+                                          (.lo member)
+                                          (.hi member)))
+                           (and (between? v 97 122) (between? (- v 32) (.lo member) (.hi member)))
+                           (and (= (.lo member) (.hi member)) (= v (fold-char (.lo member) flags)))))))
+          K-HORIZONTAL (and (or (< c 128) (not ascii)) (horizontal? c))
+          K-VERTICAL (and (or (< c 128) (not ascii)) (vertical? c))
+          K-WORD-CHAR (word? c flags)
+          K-DIGIT-CHAR (if ascii (digit? c) (unicode-class? K-DECIMAL c flags))
+          K-SPACE-CHAR (if ascii (space? c) (unicode-class? K-WHITESPACE c flags))
+          K-ALPHA (alpha? c)
+          K-ALNUM (or (alpha? c) (digit? c))
+          K-ASCII (< c 128)
+          K-BLANK (or (= c 9) (= c 32))
+          K-CNTRL (or (< c 32) (= c 127))
+          K-DIGIT (digit? c)
+          K-GRAPH (between? c 33 126)
+          K-LOWER (or (between? c 97 122) (and folding (between? c 65 90)))
+          K-PRINT (between? c 32 126)
+          K-PUNCT (and (between? c 33 126) (not (alpha? c)) (not (digit? c)))
+          K-SPACE (space? c)
+          K-UPPER (or (between? c 65 90) (and folding (between? c 97 122)))
+          K-WORD (or (alpha? c) (digit? c) (= c 95))
+          K-XDIGIT (or (digit? c) (between? (lower-ascii c) 97 102))
+          (if (>= (.kind member) K-RANGE)
+              (ranges/contains? properties (- (.kind member) K-RANGE) c)
+              (unicode-class? (.kind member) c flags))))))
+
+(defn merge? [(left bool) (right bool) (op i64)] (-> bool)
+  (case op
+    K-AND (and left right)
+    K-SUBTRACT (and left (not right))
+    K-XOR (!= left right)
+    right))
+
+;;; Adjacent members form a union. Explicit set operations have equal
+;;; precedence and associate left to right. Nested classes are compiled
+;;; first, so their IDs always refer to already-completed masks.
+(defn contains? [(classes (ref Classes)) (first i64) (limit i64) (c i64) (flags i64)] (-> bool)
+  (let [(mut left) false
+        (mut group) false
+        (mut op) 0]
+    (for i (range first limit)
+      (let [m (Vec::at (.members classes) i)
+            kind (.kind m)]
+        (cond
+          (between? kind K-AND K-XOR)
+          (do
+            (set! left (merge? left group op))
+            (set! group false)
+            (set! op kind))
+          group 0
+          (= kind K-NESTED) (set! group (accepts? classes (.lo m) c flags))
+          ; A malformed POSIX byte can match an explicit byte in
+          ; the pattern but belongs to no positive named class.
+          :else
+          (set! group
+                (!= (.neg m)
+                    (if (> c 0x10ffff)
+                        (and (= kind K-LITERAL) (between? c (.lo m) (.hi m)))
+                        (matches? m (.properties classes) c flags)))))))
+    (merge? left group op)))
+
+(defn add-class! [(classes (mut Classes)) (first i64) (neg bool) (flags i64)] (-> i64)
+  (let [n (Vec::len (.sets classes))
+        limit (Vec::len (.members classes))
+        (mut low) 0
+        (mut high) 0]
+    (for c (range 0 128)
+      (when (!= neg (contains? classes first limit c flags))
+        (if (< c 64) (set! low (| low (<< 1 c))) (set! high (| high (<< 1 (- c 64)))))))
+    (Vec::push! (mut (.sets classes))
+                (Charset
+                  :first first
+                  :limit limit
+                  :neg neg
+                  :low low
+                  :high high))
+    n))
+
+(defn accepts? :inline (Always) [(classes (ref Classes)) (index i64) (c i64) (flags i64)] (-> bool)
+  (let [s (Vec::at (.sets classes) index)]
+    (cond
+      (< c 0) false
+      (< c 64) (!= (& (.low s) (<< 1 c)) 0)
+      (< c 128) (!= (& (.high s) (<< 1 (- c 64))) 0)
+      (and (> c 0x10ffff) (= (& flags POSIX) 0)) false
+      :else (!= (.neg s) (contains? classes (.first s) (.limit s) c flags)))))

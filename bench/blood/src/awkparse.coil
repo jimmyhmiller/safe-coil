@@ -1,0 +1,1098 @@
+;;; Lexer and precedence parser for pattern/action programs. The program owns
+;;; flat tables. Node numbers survive vector growth and node zero means "absent".
+;;; Expression and statement lists are chains of (link item next) nodes.
+(module race.awkparse)
+(import "safe.core" :use [borrow replace!])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "race.io" :as io)
+(import "race.awktext" :as tx)
+
+;;; The single-byte operators have their ASCII codes. Compound assignments
+;;; are distinct so the interpreter can evaluate their lvalue just once.
+(const eof 0)
+
+(const nl 10)
+
+(const lparen 40)
+
+(const rparen 41)
+
+(const comma 44)
+
+(const semi 59)
+
+(const lbracket 91)
+
+(const rbracket 93)
+
+(const lbrace 123)
+
+(const rbrace 125)
+
+(const ident 256)
+
+(const numeric 257)
+
+(const quoted 258)
+
+(const regexp 259)
+
+(const le 260)
+
+(const ge 261)
+
+(const eq 262)
+
+(const ne 263)
+
+(const nomatch 264)
+
+(const logical-and 265)
+
+(const logical-or 266)
+
+(const inc 267)
+
+(const dec 268)
+
+(const append 269)
+
+(const add-eq 270)
+
+(const sub-eq 271)
+
+(const mul-eq 272)
+
+(const div-eq 273)
+
+(const mod-eq 274)
+
+(const pow-eq 275)
+
+(const k-begin 276)
+
+(const k-end 277)
+
+(const k-function 278)
+
+(const k-if 279)
+
+(const k-else 280)
+
+(const k-do 281)
+
+(const k-while 282)
+
+(const k-for 283)
+
+(const k-in 284)
+
+(const k-break 285)
+
+(const k-continue 286)
+
+(const k-next 287)
+
+(const k-nextfile 288)
+
+(const k-exit 289)
+
+(const k-return 290)
+
+(const k-delete 291)
+
+(const k-print 292)
+
+(const k-printf 293)
+
+(const k-getline 294)
+
+(const link 295)
+
+(const expr-stmt 296)
+
+(const subscript 297)
+
+(const tuple 298)
+
+(const for-in 299)
+
+(const concat-op 300)
+
+(const unary-plus 301)
+
+(const unary-minus 302)
+
+(const post-inc 303)
+
+(const post-dec 304)
+
+(const invoke 305)
+
+(const fn-length 310)
+
+(const fn-int 311)
+
+(const fn-log 312)
+
+(const fn-exp 313)
+
+(const fn-sqrt 314)
+
+(const fn-sin 315)
+
+(const fn-cos 316)
+
+(const fn-atan2 317)
+
+(const fn-rand 318)
+
+(const fn-srand 319)
+
+(const fn-index 320)
+
+(const fn-substr 321)
+
+(const fn-match 322)
+
+(const fn-sub 323)
+
+(const fn-gsub 324)
+
+(const fn-split 325)
+
+(const fn-tolower 326)
+
+(const fn-toupper 327)
+
+(const fn-sprintf 328)
+
+(const fn-close 329)
+
+(const fn-fflush 330)
+
+(const fn-system 331)
+
+(const v-fs 0)
+
+(const v-ofs 1)
+
+(const v-rs 2)
+
+(const v-ors 3)
+
+(const v-ofmt 4)
+
+(const v-convfmt 5)
+
+(const v-nr 6)
+
+(const v-fnr 7)
+
+(const v-nf 8)
+
+(const v-filename 9)
+
+(const v-rstart 10)
+
+(const v-rlength 11)
+
+(const v-subsep 12)
+
+(const v-argc 13)
+
+(const v-argv 14)
+
+(const v-environ 15)
+
+(const user-slot 16)
+
+(defstruct Node [(op i64) (a i64) (b i64) (c i64) (d i64)])
+
+(defstruct Rule [(start i64) (stop i64) (body i64)])
+
+(defstruct Func [(id i64) (params (Vec i64)) (body i64)])
+
+(defstruct Program
+  [(code (Vec Node))
+   (literals (Vec Str))
+   (numbers (Vec f64))
+   (names (Vec Str))
+   (globals (Map Str i64))
+   (array (Vec bool))
+   (funcs (Vec Func))
+   (begin (Vec i64))
+   (rules (Vec Rule))
+   (end (Vec i64))
+   (err Str)
+   (environment bool :default false)
+   (lines (Vec i64) :default (Vec::new [i64]))
+   (error-line i64 :default 0)])
+
+(defstruct Token [(kind i64) (lo i64) (hi i64) (number f64)])
+
+(defstruct Reader
+  [(src Str)
+   (pos i64)
+   (line i64)
+   (tok Token)
+   (pg Program)
+   (params (Vec i64))
+   (depth i64)
+   (loops i64)
+   (context i64)
+   (restricted bool)
+   (strict bool)
+   (print-start i64 :default -1)
+   (token-line i64 :default 1)
+   (previous-line i64 :default 1)])
+
+(defn node :inline (Always) [(p (ref Program)) (i i64)] (-> Node)
+  (get (.code p) i))
+
+(defn list-size [(p (ref Program)) (i i64)] (-> i64)
+  (let [(mut n) 0
+        (mut at) i]
+    (while (!= at 0)
+      (set! n (+ n 1))
+      (set! at (.b (node p at))))
+    n))
+
+(defn arg [(p (ref Program)) (head i64) (index i64)] (-> i64)
+  (let [(mut at) head]
+    (for j (range 0 index) (set! at (.b (node p at))))
+    (.a (node p at))))
+
+(defn function-id [(p (ref Program)) (id i64)] (-> i64)
+  (block :found
+    (for i (range 0 (len (.funcs p)))
+      (when (= (.id (Vec::at (.funcs p) i)) id) (return-from :found i)))
+    -1))
+
+(defn add-slot! [(p (mut Program)) (name Str) (local bool)] (-> i64)
+  (let [i (len (.names p))]
+    (unless local (Map::insert! (mut (.globals p)) (Str::copy name) i))
+    (Vec::push! (mut (.names p)) name)
+    (Vec::push! (mut (.array p)) false)
+    i))
+
+(defn add-global! [(p (mut Program)) (name (ref Str))] (-> i64)
+  (if (Map::has? (.globals p) name)
+      (Map::at (.globals p) name)
+      (add-slot! (mut p) (Str::copy name) false)))
+
+(defn program [] (-> Program)
+  (let [(mut p)
+          (Program
+            :code (Vec::new [Node])
+            :literals (Vec::new [Str])
+            :numbers (Vec::new [f64])
+            :names (Vec::new [Str])
+            :globals (Map::new [Str i64])
+            :array (Vec::new [bool])
+            :funcs (Vec::new [Func])
+            :begin (Vec::new [i64])
+            :rules (Vec::new [Rule])
+            :end (Vec::new [i64])
+            :err (Str::new))]
+    (Vec::push! (mut (.code p))
+                (Node
+                  :op 0
+                  :a 0
+                  :b 0
+                  :c 0
+                  :d 0))
+    (Vec::push! (mut (.lines p)) 0)
+    (for i (range 0 user-slot)
+      (add-slot! (mut p)
+                 (Str::from (case i
+                              v-fs "FS"
+                              v-ofs "OFS"
+                              v-rs "RS"
+                              v-ors "ORS"
+                              v-ofmt "OFMT"
+                              v-convfmt "CONVFMT"
+                              v-nr "NR"
+                              v-fnr "FNR"
+                              v-nf "NF"
+                              v-filename "FILENAME"
+                              v-rstart "RSTART"
+                              v-rlength "RLENGTH"
+                              v-subsep "SUBSEP"
+                              v-argc "ARGC"
+                              v-argv "ARGV"
+                              "ENVIRON"))
+                 false))
+    (set! (mut (.array p)) v-argv true)
+    (set! (mut (.array p)) v-environ true)
+    p))
+
+(defn blank-token [] (-> Token)
+  (Token
+    :kind eof
+    :lo 0
+    :hi 0
+    :number 0.0))
+
+;;; Record locations separately so the hot interpreter does not
+;;; carry an extra word on every operation.
+(defn fail! [(r (mut Reader)) (msg (slice u8))] (-> void)
+  (when (= (Str::len (.err (.pg r))) 0)
+    (set! (.error-line (.pg r)) (.token-line r))
+    (set! (.err (.pg r)) (Str::from msg)))
+  (set! (.tok r) (blank-token))
+  (set! (.pos r) (Str::len (.src r))))
+
+(defn kind [(r (ref Reader))] (-> i64)
+  (.kind (.tok r)))
+
+(defn new-node! [(r (mut Reader)) (op i64) (a i64) (b i64) (c i64) (d i64)] (-> i64)
+  (let [i (len (.code (.pg r)))]
+    (Vec::push! (mut (.code (.pg r)))
+                (Node
+                  :op op
+                  :a a
+                  :b b
+                  :c c
+                  :d d))
+    (Vec::push! (mut (.lines (.pg r))) (.previous-line r))
+    i))
+
+(defn emit! [(r (mut Reader)) (op i64) (a i64) (b i64)] (-> i64)
+  (new-node! (mut r) op a b 0 0))
+
+(defn text-node! [(r (mut Reader)) (op i64) (value Str)] (-> i64)
+  (let [idx (len (.literals (.pg r)))]
+    (Vec::push! (mut (.literals (.pg r))) value)
+    (emit! (mut r) op idx 0)))
+
+(defstruct ListBuilder [(first i64) (last i64)])
+
+(defn chain! [(r (mut Reader)) (xs (mut ListBuilder)) (item i64)] (-> void)
+  (let [index (emit! (mut r) link item 0)]
+    (if (= (.last xs) 0)
+        (set! (.first xs) index)
+        (set! (.b (Vec::at-mut (mut (.code (.pg r))) (.last xs))) index))
+    (set! (.last xs) index)))
+
+(defn keyword-op [(name (ref Str))] (-> i64)
+  (cond
+    (io/eq? name "BEGIN") k-begin
+    (io/eq? name "END") k-end
+    (io/eq? name "function") k-function
+    (io/eq? name "func") k-function
+    (io/eq? name "if") k-if
+    (io/eq? name "else") k-else
+    (io/eq? name "do") k-do
+    (io/eq? name "while") k-while
+    (io/eq? name "for") k-for
+    (io/eq? name "in") k-in
+    (io/eq? name "break") k-break
+    (io/eq? name "continue") k-continue
+    (io/eq? name "next") k-next
+    (io/eq? name "nextfile") k-nextfile
+    (io/eq? name "exit") k-exit
+    (io/eq? name "return") k-return
+    (io/eq? name "delete") k-delete
+    (io/eq? name "print") k-print
+    (io/eq? name "printf") k-printf
+    (io/eq? name "getline") k-getline
+    (io/eq? name "length") fn-length
+    (io/eq? name "int") fn-int
+    (io/eq? name "log") fn-log
+    (io/eq? name "exp") fn-exp
+    (io/eq? name "sqrt") fn-sqrt
+    (io/eq? name "sin") fn-sin
+    (io/eq? name "cos") fn-cos
+    (io/eq? name "atan2") fn-atan2
+    (io/eq? name "rand") fn-rand
+    (io/eq? name "srand") fn-srand
+    (io/eq? name "index") fn-index
+    (io/eq? name "substr") fn-substr
+    (io/eq? name "match") fn-match
+    (io/eq? name "sub") fn-sub
+    (io/eq? name "gsub") fn-gsub
+    (io/eq? name "split") fn-split
+    (io/eq? name "tolower") fn-tolower
+    (io/eq? name "toupper") fn-toupper
+    (io/eq? name "sprintf") fn-sprintf
+    (io/eq? name "close") fn-close
+    (io/eq? name "fflush") fn-fflush
+    (io/eq? name "system") fn-system
+    :else ident))
+
+(defn double-op [(a i64) (b i64)] (-> i64)
+  (cond
+    (= b 61)
+    (case a
+      60 le
+      62 ge
+      61 eq
+      33 ne
+      43 add-eq
+      45 sub-eq
+      42 mul-eq
+      47 div-eq
+      37 mod-eq
+      94 pow-eq
+      0)
+    (and (= a 33) (= b 126)) nomatch
+    (= a b) (case a 38 logical-and 124 logical-or 43 inc 45 dec 62 append 0)
+    :else 0))
+
+(defn token-text [(r (ref Reader))] (-> Str)
+  (tx/part (.src r) (.lo (.tok r)) (.hi (.tok r))))
+
+(defn advance! [(r (mut Reader))] (-> void)
+  (set! (.previous-line r) (.token-line r))
+  (let [n (Str::len (.src r))
+        (mut i) (.pos r)]
+    (while (< i n)
+      (let [c (tx/byte-at (.src r) i)]
+        (cond
+          (or (= c 32) (= c 9) (= c 13) (= c 12)) (set! i (+ i 1))
+          (= c 35) (set! i (io/find-byte (.src r) i n 10))
+          (and (= c 92) (= (tx/byte-at (.src r) (+ i 1)) 10))
+          (do (set! i (+ i 2)) (set! (.line r) (+ (.line r) 1)))
+          (and (= c 92)
+               (= (tx/byte-at (.src r) (+ i 1)) 13)
+               (= (tx/byte-at (.src r) (+ i 2)) 10))
+          (do (set! i (+ i 3)) (set! (.line r) (+ (.line r) 1)))
+          :else (break))))
+    ; A newline token belongs to the line it terminates. A continued
+    ; string also retains its opening line through the lexer's read-ahead.
+    (set! (.token-line r) (.line r))
+    (let [start i
+          c (tx/byte-at (.src r) i)
+          following (tx/byte-at (.src r) (+ i 1))
+          (mut op) c
+          (mut x) 0.0]
+      (cond
+        (= i n) (set! op eof)
+        (tx/alpha? c)
+        (do
+          (set! i (+ i 1))
+          (while (tx/ident? (tx/byte-at (.src r) i)) (set! i (+ i 1)))
+          (set! op (keyword-op (tx/part (.src r) start i))))
+        (or (tx/digit? c) (and (= c 46) (tx/digit? following)))
+        (let [number (tx/scan (.src r) i n true)]
+          (set! i (.end number))
+          (set! x (.number number))
+          (set! op numeric))
+        (= c 34)
+        (do
+          (set! i (+ i 1))
+          (while (and (< i n) (!= (Str::byte (.src r) i) 34))
+            (when (= (Str::byte (.src r) i) 10) (break))
+            (when (= (Str::byte (.src r) i) 92)
+              (set! i (+ i 1))
+              (when (and (= (tx/byte-at (.src r) i) 13) (= (tx/byte-at (.src r) (+ i 1)) 10))
+                (set! i (+ i 1)))
+              (when (= (tx/byte-at (.src r) i) 10) (set! (.line r) (+ (.line r) 1))))
+            (set! i (+ i 1)))
+          (if (= (tx/byte-at (.src r) i) 34)
+              (do (set! i (+ i 1)) (set! op quoted))
+              (do (fail! (mut r) "unterminated string") (set! op eof) (set! i n))))
+        (and (= c 42) (= following 42) (not (.strict r)))
+        (if (= (tx/byte-at (.src r) (+ i 2)) 61)
+            (do (set! op pow-eq) (set! i (+ i 3)))
+            (do (set! op 94) (set! i (+ i 2))))
+        (= c 0) (do (fail! (mut r) "NUL in program") (set! i n))
+        :else
+        (let [both (double-op c following)]
+          (when (= c nl) (set! (.line r) (+ (.line r) 1)))
+          (if (= both 0)
+              (set! i (+ i 1))
+              (do (set! op both) (set! i (+ i 2))))))
+      (set! (.pos r) i)
+      (set! (.tok r)
+            (Token
+              :kind op
+              :lo start
+              :hi i
+              :number x)))))
+
+(defn take-token! [(r (mut Reader)) (want i64)] (-> bool)
+  (if (= (kind r) want) (do (advance! (mut r)) true) false))
+
+(defn expect! [(r (mut Reader)) (want i64) (what (slice u8))] (-> void)
+  (unless (take-token! (mut r) want) (fail! (mut r) what)))
+
+(defn newlines! [(r (mut Reader))] (-> void)
+  (while (= (kind r) nl) (advance! (mut r))))
+
+(defn separators! [(r (mut Reader))] (-> void)
+  (while (or (= (kind r) nl) (= (kind r) semi)) (advance! (mut r))))
+
+(defn variable! [(r (mut Reader))] (-> i64)
+  (block :id
+    (unless (= (kind r) ident) (fail! (mut r) "expected variable") (return-from :id 0))
+    (let [name (token-text r)]
+      (advance! (mut r))
+      (for i (range 0 (len (.params r)))
+        (let [id (get (.params r) i)]
+          (when (Str::eq? name (Vec::at (.names (.pg r)) id)) (return-from :id id))))
+      (let [id (add-global! (mut (.pg r)) name)]
+        (when (= id v-environ) (set! (.. r pg environment) true))
+        id))))
+
+;;; A slash begins an ERE only in operand position. The lexical delimiter
+;;; must be escaped even inside a bracket expression. Dynamic ERE strings
+;;; have no such delimiter.
+(defn regex! [(r (mut Reader))] (-> i64)
+  (let [start (+ 1 (.lo (.tok r)))
+        (mut i) start]
+    (while (< i (Str::len (.src r)))
+      (let [c (tx/byte-at (.src r) i)]
+        (when (or (= c 10) (= c 47)) (break))
+        (when (= c 92)
+          (when (and (= (tx/byte-at (.src r) (+ i 1)) 13) (= (tx/byte-at (.src r) (+ 2 i)) 10))
+            (set! i (+ i 1)))
+          (when (= (tx/byte-at (.src r) (+ i 1)) 10) (set! (.line r) (+ (.line r) 1)))
+          (set! i (+ i 1)))
+        (set! i (+ i 1))))
+    (if (!= (tx/byte-at (.src r) i) 47)
+        (do (fail! (mut r) "unterminated regular expression") 0)
+        (let [literal (tx/part (.src r) start i)]
+          (set! (.pos r) (+ i 1))
+          (advance! (mut r))
+          (text-node! (mut r) regexp literal)))))
+
+(defn assign-op? [(op i64)] (-> bool)
+  (or (= op 61) (and (>= op add-eq) (<= op pow-eq))))
+
+(defn comparison? [(op i64)] (-> bool)
+  (or (= op 60) (= op 62) (and (>= op le) (<= op ne))))
+
+(defn reverse-comparison [(op i64)] (-> i64)
+  (case op 60 62 62 60 le ge ge le op))
+
+(defn lvalue? [(op i64)] (-> bool)
+  (or (= op ident) (= op subscript) (= op 36)))
+
+;;; A parenthesized expression is not an lvalue. The initial parenthesis
+;;; of print can also delimit its argument list, where postfix is allowed.
+(defn target? [(n Node)] (-> bool)
+  (and (lvalue? (.op n)) (= (.d n) 0)))
+
+(defn postfix? [(n Node)] (-> bool)
+  (and (lvalue? (.op n)) (!= (.d n) 1)))
+
+(defn begins-value? [(op i64)] (-> bool)
+  (or (= op ident)
+      (= op numeric)
+      (= op quoted)
+      (= op 36)
+      (= op lparen)
+      (= op 33)
+      (= op k-getline)
+      (and (>= op fn-length) (<= op fn-system))))
+
+(defn precedence [(op i64)] (-> i64)
+  (cond
+    (assign-op? op) 1
+    (= op 63) 2
+    (= op logical-or) 3
+    (= op logical-and) 4
+    (or (= op k-in) (= op 124)) 5
+    (or (= op 126) (= op nomatch)) 6
+    (comparison? op) 7
+    (= op concat-op) 8
+    (or (= op 43) (= op 45)) 9
+    (or (= op 42) (= op 47) (= op 37)) 10
+    (= op 94) 12
+    (or (= op inc) (= op dec)) 14
+    :else 0))
+
+(defn arguments! [(r (mut Reader)) (close i64) (printing bool)] (-> i64)
+  (let [(mut xs) (ListBuilder :first 0 :last 0)]
+    (when (!= close 0) (newlines! (mut r)))
+    (loop (let [x (expression! (mut r) 1 printing)] (chain! (mut r) (mut xs) x))
+      (when (!= close 0) (newlines! (mut r)))
+      (unless (take-token! (mut r) comma) (break))
+      (newlines! (mut r)))
+    (when (!= close 0)
+      (expect! (mut r) close (if (= close rparen) "expected ')'" "expected ']'")))
+    (.first xs)))
+
+(defn mark-array! [(r (mut Reader)) (slot i64)] (-> void)
+  (set! (mut (.array (.pg r))) slot true))
+
+(defn validate-builtin! [(r (mut Reader)) (op i64) (args i64)] (-> void)
+  (let [n (list-size (.pg r) args)
+        min
+          (case op
+            fn-length 0
+            fn-rand 0
+            fn-srand 0
+            fn-fflush 0
+            fn-atan2 2
+            fn-index 2
+            fn-substr 2
+            fn-match 2
+            fn-sub 2
+            fn-gsub 2
+            fn-split 2
+            1)
+        max
+          (case op
+            fn-rand 0
+            fn-atan2 2
+            fn-index 2
+            fn-match 2
+            fn-substr 3
+            fn-sub 3
+            fn-gsub 3
+            fn-split 3
+            fn-sprintf n
+            1)]
+    (when (or (< n min) (> n max)) (fail! (mut r) "wrong number of arguments to built-in"))
+    (when (and (= op fn-system) (.restricted r)) (fail! (mut r) "safe mode: system is disabled"))
+    (when (= op fn-split)
+      (let [array (node (.pg r) (arg (.pg r) args 1))]
+        (if (= (.op array) ident)
+            (mark-array! (mut r) (.a array))
+            (fail! (mut r) "split expects an array as second argument"))))
+    (when (and (or (= op fn-sub) (= op fn-gsub)) (= n 3))
+      (unless (lvalue? (.op (node (.pg r) (arg (.pg r) args 2))))
+        (fail! (mut r) "substitution expects an assignable target")))))
+
+(defn call-node! [(r (mut Reader)) (op i64) (id i64)] (-> i64)
+  (let [line (.previous-line r)
+        (mut args) 0]
+    (when (take-token! (mut r) lparen)
+      (newlines! (mut r))
+      (unless (take-token! (mut r) rparen)
+        (set! args (arguments! (mut r) rparen false))))
+    (unless (= op invoke) (validate-builtin! (mut r) op args))
+    (let [index (emit! (mut r) op args id)]
+      (set! (mut (.lines (.pg r))) index line)
+      index)))
+
+(defn read-expr! [(r (mut Reader)) (channel i64) (printing bool)] (-> i64)
+  (let [name (and (= (kind r) ident) (!= (tx/byte-at (.src r) (.hi (.tok r))) lparen))
+        target (if (or name (= (kind r) 36)) (expression! (mut r) 15 false) 0)
+        (mut source) channel
+        (mut op) (if (= channel 0) 0 124)]
+    (when (and (= channel 0) (take-token! (mut r) 60))
+      (set! op 60)
+      (set! source (expression! (mut r) 8 printing)))
+    (when (and (!= target 0) (not (lvalue? (.op (node (.pg r) target)))))
+      (fail! (mut r) "getline expects an assignable target"))
+    (when (and (.restricted r) (!= op 0)) (fail! (mut r) "safe mode: redirected getline is disabled"))
+    (new-node! (mut r) k-getline target source op 0)))
+
+(defn membership! [(r (mut Reader)) (key i64)] (-> i64)
+  (let [id (variable! (mut r))]
+    (mark-array! (mut r) id)
+    (emit! (mut r) k-in key id)))
+
+(defn operand! [(r (mut Reader)) (printing bool)] (-> i64)
+  (let [tok (.tok r)
+        op (.kind tok)]
+    (cond
+      (= op ident)
+      (let [id (variable! (mut r))]
+        (cond
+          (and (= (kind r) lparen) (= (.hi tok) (.lo (.tok r)))) (call-node! (mut r) invoke id)
+          (take-token! (mut r) lbracket)
+          (let [keys (arguments! (mut r) rbracket false)]
+            (mark-array! (mut r) id)
+            (emit! (mut r) subscript id keys))
+          :else (emit! (mut r) ident id 0)))
+      (= op numeric)
+      (let [id (len (.numbers (.pg r)))]
+        (advance! (mut r))
+        (Vec::push! (mut (.numbers (.pg r))) (.number tok))
+        (emit! (mut r) numeric id 0))
+      (= op quoted)
+      (let [text (tx/unescape (.src r) (+ (.lo tok) 1) (- (.hi tok) 1) false)]
+        (advance! (mut r))
+        (text-node! (mut r) quoted text))
+      (or (= op 47) (= op div-eq)) (regex! (mut r))
+      (= op lparen)
+      (do
+        (advance! (mut r))
+        (unless (= (.lo tok) (.print-start r)) (newlines! (mut r)))
+        (let [x (expression! (mut r) 1 false)]
+          (newlines! (mut r))
+          (if (take-token! (mut r) comma)
+              (do
+                (newlines! (mut r))
+                (let [tail (arguments! (mut r) rparen false)
+                      xs (emit! (mut r) link x tail)
+                      key (emit! (mut r) tuple xs 0)]
+                  ; Only the outermost print parentheses can
+                  ; delimit an argument list. Else the list and
+                  ; 'in array' form a single membership operand.
+                  (if (= (.lo tok) (.print-start r))
+                      (do
+                        (unless (or (boundary? (kind r)) (redirect? (kind r)))
+                          (fail! (mut r) "expected end of print argument list"))
+                        key)
+                      (do
+                        (expect! (mut r) k-in "expected 'in' after subscript list")
+                        (membership! (mut r) key)))))
+              (do
+                (expect! (mut r) rparen "expected ')'")
+                (when (lvalue? (.op (node (.pg r) x)))
+                  (let [kind (if (= (.lo tok) (.print-start r)) 2 1)]
+                    (set! (.d (Vec::at-mut (mut (.code (.pg r))) x)) kind)))
+                x))))
+      (or (= op 36) (= op 43) (= op 45) (= op 33) (= op inc) (= op dec))
+      (do
+        (advance! (mut r))
+        (let [prec (case op 36 (if (= (kind r) 36) 14 15) inc 13 dec 13 11)
+              (mut target) (expression! (mut r) prec printing)
+              t (node (.pg r) target)
+              look (kind r)]
+          ; In $indices[i]++, the postfix operator belongs to the
+          ; array element. In $i++ it belongs to the field itself.
+          (when (and (= op 36)
+                     (= (.op t) subscript)
+                     (postfix? t)
+                     (or (= look inc) (= look dec)))
+            (advance! (mut r))
+            (set! target (emit! (mut r) (if (= look inc) post-inc post-dec) target 0)))
+          (when (and (or (= op inc) (= op dec)) (not (target? (node (.pg r) target))))
+            (fail! (mut r) "increment expects an assignable operand"))
+          (emit! (mut r) (case op 43 unary-plus 45 unary-minus op) target 0)))
+      (= op k-getline) (do (advance! (mut r)) (read-expr! (mut r) 0 printing))
+      (and (>= op fn-length) (<= op fn-system)) (do (advance! (mut r)) (call-node! (mut r) op 0))
+      :else (do (fail! (mut r) "expected expression") 0))))
+
+(defn redirect? [(op i64)] (-> bool)
+  (or (= op 62) (= op append) (= op 124)))
+
+(defn expression! [(r (mut Reader)) (min i64) (printing bool)] (-> i64)
+  (if (>= (.depth r) 200)
+      (do (fail! (mut r) "expression nesting limit") 0)
+      (do
+        (set! (.depth r) (+ (.depth r) 1))
+        (let [(mut lhs) (operand! (mut r) printing)
+              (mut count) 0]
+          (loop (let [look (kind r)
+                      left (node (.pg r) lhs)
+                      prefix (and (or (= look inc) (= look dec)) (not (postfix? left)))
+                      op (if (or (begins-value? look) prefix) concat-op look)
+                      prec (precedence op)
+                      assignment (and (<= min 8) (assign-op? op) (target? left))]
+                  (when (or (and (< prec min) (not assignment)) (and printing (redirect? op))) (break))
+                  (set! count (+ count 1))
+                  (when (> count 500) (fail! (mut r) "expression too long") (break))
+                  (unless (= op concat-op) (advance! (mut r)))
+                  (cond
+                    (or (= op inc) (= op dec))
+                    (set! lhs (emit! (mut r) (if (= op inc) post-inc post-dec) lhs 0))
+                    (= op 63)
+                    (do
+                      (newlines! (mut r))
+                      (let [yes (expression! (mut r) 1 printing)]
+                        (expect! (mut r) 58 "expected ':' in conditional")
+                        (newlines! (mut r))
+                        (let [no (expression! (mut r) 1 printing)]
+                          (set! lhs (new-node! (mut r) op lhs yes no 0)))))
+                    (= op k-in) (set! lhs (membership! (mut r) lhs))
+                    ; A literal ERE completes the match expression. A
+                    ; following comparison or concatenation uses its result.
+                    ; Dynamic patterns instead parse a normal expression.
+                    (and (or (= op 126) (= op nomatch))
+                         (or (= (kind r) 47) (= (kind r) div-eq)))
+                    (let [rhs (regex! (mut r))
+                          next-prec (precedence (kind r))]
+                      (when (and (>= next-prec 9) (<= next-prec 12))
+                        (fail! (mut r) "parenthesize a match before arithmetic"))
+                      (set! lhs (emit! (mut r) op lhs rhs)))
+                    (= op 124)
+                    (do
+                      (expect! (mut r) k-getline "expected getline after pipe")
+                      (set! lhs (read-expr! (mut r) lhs printing)))
+                    :else
+                    (do
+                      (when (and (assign-op? op) (not (target? left)))
+                        (fail! (mut r) "assignment expects an assignable operand"))
+                      (when (or (= op logical-or) (= op logical-and)) (newlines! (mut r)))
+                      (let [rhs
+                              (expression! (mut r)
+                                           (if (or (assign-op? op) (= op 94)) prec (+ prec 1))
+                                           printing)]
+                        (set! lhs (emit! (mut r) op lhs rhs)))))))
+          (set! (.depth r) (- (.depth r) 1))
+          lhs))))
+
+(defn boundary? [(op i64)] (-> bool)
+  (or (= op eof) (= op nl) (= op semi) (= op rbrace) (= op k-else)))
+
+(defn print-stmt! [(r (mut Reader)) (op i64)] (-> i64)
+  (let [(mut args) 0
+        (mut redir) 0
+        (mut target) 0]
+    (unless (or (boundary? (kind r)) (redirect? (kind r)))
+      (set! (.print-start r) (.lo (.tok r)))
+      (set! args (arguments! (mut r) 0 true))
+      (set! (.print-start r) -1)
+      (let [head (node (.pg r) args)
+            first (node (.pg r) (.a head))]
+        (when (and (= (.op first) tuple) (= (.b head) 0))
+          (set! args (.a first)))))
+    (when (redirect? (kind r))
+      (when (.restricted r) (fail! (mut r) "safe mode: output redirection is disabled"))
+      (set! redir (kind r))
+      (advance! (mut r))
+      (set! target (expression! (mut r) 1 false)))
+    (new-node! (mut r) op args redir target 0)))
+
+(defn condition! [(r (mut Reader))] (-> i64)
+  (expect! (mut r) lparen "expected '('")
+  (let [test (expression! (mut r) 1 false)]
+    (newlines! (mut r))
+    (expect! (mut r) rparen "expected ')'")
+    test))
+
+(defn loop-body! [(r (mut Reader))] (-> i64)
+  (newlines! (mut r))
+  (set! (.loops r) (+ (.loops r) 1))
+  (let [body (statement! (mut r))]
+    (set! (.loops r) (- (.loops r) 1))
+    body))
+
+(defn for-stmt! [(r (mut Reader))] (-> i64)
+  (expect! (mut r) lparen "expected '(' after for")
+  (newlines! (mut r))
+  (let [init (if (= (kind r) semi) 0 (expression! (mut r) 1 false))
+        head (node (.pg r) init)]
+    (when (= (.op head) k-in) (newlines! (mut r)))
+    (if (and (= (.op head) k-in) (take-token! (mut r) rparen))
+        (do
+          (unless (= (.op (node (.pg r) (.a head))) ident)
+            (fail! (mut r) "expected a loop variable before in"))
+          (let [body (loop-body! (mut r))]
+            (new-node! (mut r) for-in (.a head) (.b head) body 0)))
+        (do
+          (expect! (mut r) semi "expected ';' in for")
+          (newlines! (mut r))
+          (let [test (if (= (kind r) semi) 0 (expression! (mut r) 1 false))]
+            (expect! (mut r) semi "expected ';' in for")
+            (newlines! (mut r))
+            (let [update (if (= (kind r) rparen) 0 (expression! (mut r) 1 false))]
+              (newlines! (mut r))
+              (expect! (mut r) rparen "expected ')' after for clauses")
+              (let [body (loop-body! (mut r))]
+                (new-node! (mut r) k-for init test update body))))))))
+
+(defn branch! [(r (mut Reader))] (-> i64)
+  (let [test (condition! (mut r))]
+    (newlines! (mut r))
+    (let [yes (statement! (mut r))
+          (mut no) 0]
+      (separators! (mut r))
+      (when (take-token! (mut r) k-else)
+        (newlines! (mut r))
+        (set! no (statement! (mut r))))
+      (new-node! (mut r) k-if test yes no 0))))
+
+(defn simple-stmt! [(r (mut Reader))] (-> i64)
+  (let [op (kind r)]
+    (cond
+      (= op semi) (do (advance! (mut r)) 0)
+      (= op lbrace) (block-stmt! (mut r))
+      (= op k-if) (do (advance! (mut r)) (branch! (mut r)))
+      (= op k-for) (do (advance! (mut r)) (for-stmt! (mut r)))
+      (= op k-while)
+      (do
+        (advance! (mut r))
+        (let [test (condition! (mut r))
+              body (loop-body! (mut r))]
+          (emit! (mut r) op test body)))
+      (= op k-do)
+      (do
+        (advance! (mut r))
+        (let [body (loop-body! (mut r))]
+          (separators! (mut r))
+          (expect! (mut r) k-while "expected while after do")
+          (let [test (condition! (mut r))]
+            (emit! (mut r) op test body))))
+      (or (= op k-print) (= op k-printf)) (do (advance! (mut r)) (print-stmt! (mut r) op))
+      (or (= op k-exit) (= op k-return))
+      (do
+        (advance! (mut r))
+        (when (and (= op k-return) (!= (.context r) k-function))
+          (fail! (mut r) "return outside function"))
+        (let [value (if (boundary? (kind r)) 0 (expression! (mut r) 1 false))]
+          (emit! (mut r) op value 0)))
+      (or (= op k-break) (= op k-continue) (= op k-next) (= op k-nextfile))
+      (do
+        (advance! (mut r))
+        (when (and (or (= op k-break) (= op k-continue)) (= (.loops r) 0))
+          (fail! (mut r) "break or continue outside loop"))
+        (when (and (or (= op k-next) (= op k-nextfile))
+                   (!= (.context r) 0))
+          (fail! (mut r) "next or nextfile outside input processing"))
+        (emit! (mut r) op 0 0))
+      (= op k-delete)
+      (do
+        (advance! (mut r))
+        (let [id (variable! (mut r))
+              keys (if (take-token! (mut r) lbracket) (arguments! (mut r) rbracket false) 0)]
+          (mark-array! (mut r) id)
+          (emit! (mut r) op id keys)))
+      :else
+      (let [expr (expression! (mut r) 1 false)]
+        (when (and (= op quoted) (= (.op (node (.pg r) expr)) quoted))
+          (fail! (mut r) "bare string as a statement"))
+        (emit! (mut r) expr-stmt expr 0)))))
+
+(defn statement! [(r (mut Reader))] (-> i64)
+  (if (>= (.depth r) 200)
+      (do (fail! (mut r) "statement nesting limit") 0)
+      (do
+        (set! (.depth r) (+ (.depth r) 1))
+        (let [first (kind r)
+              line (.token-line r)
+              result (simple-stmt! (mut r))]
+          (when (!= result 0) (set! (mut (.lines (.pg r))) result line))
+          (unless (or (boundary? (kind r))
+                      (= first semi)
+                      (= first lbrace)
+                      (= first k-if)
+                      (= first k-while)
+                      (= first k-for))
+            (fail! (mut r) "expected a statement separator"))
+          (set! (.depth r) (- (.depth r) 1))
+          result))))
+
+(defn block-stmt! [(r (mut Reader))] (-> i64)
+  (expect! (mut r) lbrace "expected '{'")
+  (let [(mut statements) (ListBuilder :first 0 :last 0)]
+    (separators! (mut r))
+    (while (and (!= (kind r) rbrace) (!= (kind r) eof))
+      (let [stmt (statement! (mut r))]
+        (when (!= stmt 0) (chain! (mut r) (mut statements) stmt)))
+      (separators! (mut r)))
+    (expect! (mut r) rbrace "expected '}'")
+    (.first statements)))
+
+(defn definition! [(r (mut Reader))] (-> void)
+  (let [id (variable! (mut r))]
+    (when (>= (function-id (.pg r) id) 0) (fail! (mut r) "duplicate function definition"))
+    (expect! (mut r) lparen "expected '(' after function name")
+    (newlines! (mut r))
+    (unless (= (kind r) rparen)
+      (loop (unless (= (kind r) ident) (fail! (mut r) "expected parameter name") (break))
+        (let [name (token-text r)]
+          (when (Str::eq? name (Vec::at (.names (.pg r)) id))
+            (fail! (mut r) "function name used as a parameter"))
+          (for i (range 0 (len (.params r)))
+            (when (Str::eq? name (Vec::at (.names (.pg r)) (get (.params r) i)))
+              (fail! (mut r) "duplicate parameter name")))
+          (let [slot (add-slot! (mut (.pg r)) name true)]
+            (Vec::push! (mut (.params r)) slot)))
+        (advance! (mut r))
+        (newlines! (mut r))
+        (unless (take-token! (mut r) comma) (break))
+        (newlines! (mut r))))
+    (expect! (mut r) rparen "expected ')' after parameters")
+    (newlines! (mut r))
+    (let [body (block-stmt! (mut r))
+          params (replace! (mut (.params r)) (Vec::new [i64]))]
+      (Vec::push! (mut (.funcs (.pg r)))
+                  (Func
+                    :id id
+                    :params params
+                    :body body)))))
+
+(defn rule! [(r (mut Reader))] (-> void)
+  (let [start (if (= (kind r) lbrace) 0 (expression! (mut r) 1 false))
+        (mut stop) 0]
+    (when (take-token! (mut r) comma)
+      (newlines! (mut r))
+      (set! stop (expression! (mut r) 1 false)))
+    (let [body
+            (if (= (kind r) lbrace)
+                (block-stmt! (mut r))
+                (do
+                  (unless (boundary? (kind r)) (fail! (mut r) "expected action or end of rule"))
+                  (emit! (mut r) k-print 0 0)))]
+      (Vec::push! (mut (.rules (.pg r)))
+                  (Rule
+                    :start start
+                    :stop stop
+                    :body body)))))
+
+;;; Resolve forward calls once. An array parameter forces its corresponding
+;;; actual argument to be an array, even through mutually recursive calls.
+(defn resolve-calls! [(p (mut Program))] (-> void)
+  (block :done
+    (for i (range 1 (len (.code p)))
+      (let [n (node p i)
+            op (.op n)
+            slot
+              (cond
+                (or (= op ident) (= op subscript) (= op k-delete)) (.a n)
+                (or (= op k-in) (= op for-in)) (.b n)
+                :else -1)]
+        (when (and (>= slot 0) (>= (function-id p slot) 0))
+          (set! (.error-line p) (get (.lines p) i))
+          (set! (.err p) (str-of "cannot use function {} as a variable" (Vec::at (.names p) slot)))
+          (return-from :done 0))
+        (when (= (.op n) invoke)
+          (let [which (function-id p (.b n))]
+            (when (< which 0)
+              (set! (.error-line p) (get (.lines p) i))
+              (set! (.err p) (str-of "undefined function {}" (Vec::at (.names p) (.b n))))
+              (return-from :done 0))
+            (set! (.b (Vec::at-mut (mut (.code p)) i)) which)))))
+    (let [(mut changed) true]
+      (while changed
+        (set! changed false)
+        (for i (range 1 (len (.code p)))
+          (let [n (node p i)]
+            (when (= (.op n) invoke)
+              (let [params (borrow (.params (Vec::at (.funcs p) (.b n))))
+                    (mut args) (.a n)]
+                (for j (range 0 (len params))
+                  (when (= args 0) (break))
+                  (let [item (node p args)
+                        actual (node p (.a item))]
+                    (when (and (get (.array p) (get params j)) (= (.op actual) ident))
+                      (unless (get (.array p) (.a actual))
+                        (set! (mut (.array p)) (.a actual) true)
+                        (set! changed true)))
+                    (set! args (.b item))))))))))
+    0))
+
+(defn parse [(source Str) (restricted bool) (strict bool)] (-> Program)
+  (let [(mut r)
+          (Reader
+            :src source
+            :pos 0
+            :line 1
+            :tok (blank-token)
+            :pg (program)
+            :params (Vec::new [i64])
+            :depth 0
+            :loops 0
+            :context 0
+            :restricted restricted
+            :strict strict)]
+    (advance! (mut r))
+    (separators! (mut r))
+    (while (!= (kind r) eof)
+      (let [op (kind r)]
+        (cond
+          (or (= op k-begin) (= op k-end))
+          (do
+            (set! (.context r) op)
+            (advance! (mut r))
+            (newlines! (mut r))
+            (let [body (block-stmt! (mut r))]
+              (if (= op k-begin)
+                  (Vec::push! (mut (.begin (.pg r))) body)
+                  (Vec::push! (mut (.end (.pg r))) body))))
+          (= op k-function) (do (set! (.context r) op) (advance! (mut r)) (definition! (mut r)))
+          :else (do (set! (.context r) 0) (rule! (mut r)))))
+      (separators! (mut r)))
+    (when (= (Str::len (.err (.pg r))) 0) (resolve-calls! (mut (.pg r))))
+    (.pg r)))

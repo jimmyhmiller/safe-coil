@@ -1,0 +1,348 @@
+;;; Directory traversal shared by grep and fd. Each worker reuses its
+;;; directory buffer and path. Only queued subdirectories and accepted
+;;; grep files need their own copies. Siblings can share a parent fd.
+(module race.walk)
+
+(export Search is-dir? files files-with Job Visitor Plan start run! Continue Prune Stop)
+
+(import "safe.core" :use [borrow borrow-mut replace!])
+(import "safe.str" :use [Str])
+(import "safe.thread" :use [spawn Task])
+(import "safe.sync" :use [Arc])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "race.darwin" :as dar)
+(import "race.entry" :as ent)
+(import "race.ignore" :as ign)
+(import "race.jobs" :as jobs :use [Jobs Local])
+(import "race.order" :as order :use [Indexed])
+
+(defstruct Search
+  [(hidden bool :default false)
+   (ignore bool :default true)
+   (follow bool :default false)
+   (depth i64 :default -1)
+   (max-size i64 :default -1)
+   (sort i64 :default 0)
+   (reverse bool :default false)
+   (jobs i64 :default 0)
+   (one-fs bool :default false)
+   (hidden-files bool :default false)
+   (override-files bool :default false)
+   (no-ignore-dot bool :default false)
+   (no-ignore-vcs bool :default false)
+   (no-ignore-exclude bool :default false)
+   (no-ignore-global bool :default false)
+   (no-ignore-parent bool :default false)
+   (no-require-git bool :default false)
+   (ignore-case bool :default false)])
+
+(defstruct Plan [(search Search) (layout i64) (grep bool)])
+
+(defstruct Identity [(dev i64) (ino i64)])
+
+(defstruct Job
+  [(prefix Str)
+   (depth i64)
+   (device i64)
+   (seen (Vec Identity))
+   (scope ign/Scope)
+   (anchor ent/Anchor :default (ent/Anchor))])
+
+(const Continue 0)
+
+(const Prune 1)
+
+(const Stop 2)
+
+(deftrait Visitor [Self]
+  ; Decide on a leaf while its name is still in the directory buffer.
+  ; A directory must reach visit! so it can be pruned or descended into.
+  (leaf! [(self (mut Self)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref ent/Attr))]
+    (-> bool))
+  (visit! [(self (mut Self))
+           (path (ref Str))
+           (base i64)
+           (depth i64)
+           (attr (ref ent/Attr))
+           (directory (ref dar/Directory))] (-> i64))
+  (issue! [(self (mut Self)) (path (ref Str)) (depth i64)] (-> void)))
+
+(defn is-dir? [(path (ref Str))] (-> bool)
+  (= (ent/kind path true) ent/Folder))
+
+(defn rules [(config (ref Plan))] (-> ign/Options)
+  (let [s (borrow (.search config))]
+    (ign/Options
+      :enabled (.ignore s)
+      :grep (.grep config)
+      :fold (.ignore-case s)
+      :vcs (not (.no-ignore-vcs s))
+      :dot (not (.no-ignore-dot s))
+      :exclude (not (.no-ignore-exclude s))
+      :global (not (.no-ignore-global s))
+      :parents (not (.no-ignore-parent s))
+      :require-git (not (.no-require-git s)))))
+
+;;; Track identities on this path only. Two non-cyclic symlinks to the
+;;; same directory are both valid searches, even on different threads.
+(defn seen? [(ancestors (ref (Vec Identity))) (a (ref ent/Attr))] (-> bool)
+  (block :found
+    (for i (range 0 (Vec::len ancestors))
+      (let [d (Vec::at ancestors i)]
+        (when (and (= (.dev d) (.dev a)) (= (.ino d) (.ino a)))
+          (return-from :found true))))
+    false))
+
+(defn track! [(v (mut (Vec Identity))) (a (ref ent/Attr))] (-> void)
+  (Vec::push! (mut v) (Identity :dev (.dev a) :ino (.ino a))))
+
+(defn start [(root (ref Str)) (plan (ref Plan)) (extra (ref (Vec Str)))] (-> (Option Job))
+  (let [(mut data) (dar/buffer 4096)
+        info (ent/stat! (mut data) root ent/Details true)]
+    (if (!= (.kind info) ent/Folder)
+        (None [Job])
+        (let [(mut name) (clone root)
+              (mut seen) (Vec::new [Identity])]
+          (ent/slash! (mut name))
+          (when (.follow (.search plan)) (track! (mut seen) info))
+          (let [scope (ign/initial name (rules plan) extra)]
+            (Some (Job
+                    :prefix name
+                    :depth 0
+                    :device (.dev info)
+                    :seen seen
+                    :scope scope)))))))
+
+(defn child [(path (ref Str))
+             (parent (ref Job))
+             (scope (ref ign/Scope))
+             (follow bool)
+             (info (ref ent/Attr))
+             (anchor ent/Anchor)] (-> Job)
+  (let [(mut name) (Str::with-capacity (+ (Str::len path) 1))
+        (mut seen) (Vec::new [Identity])]
+    (io/append! (mut name) path 0 (Str::len path))
+    (ent/slash! (mut name))
+    (when follow
+      (let [ancestors (borrow (.seen parent))
+            n (Vec::len ancestors)]
+        (Vec::reserve! (mut seen) (+ n 1))
+        (for i (range 0 n)
+          (let [id (Vec::at ancestors i)]
+            (Vec::push! (mut seen) (Identity :dev (.dev id) :ino (.ino id)))))
+        (track! (mut seen) info)))
+    (Job
+      :prefix name
+      :depth (+ 1 (.depth parent))
+      :device (.device parent)
+      :seen seen
+      :scope (ign/copy scope)
+      :anchor anchor)))
+
+(defstruct Scratch
+  [(data Str)
+   (stat Str)
+   (path Str)
+   (children (Local Job))
+   (limit i64 :default (dar/parent-limit))])
+
+(defn scan! [(V Visitor)] [(v (mut V)) (dir (ref Job)) (plan (ref Plan)) (work (mut Scratch))] (-> bool)
+  (block :done
+    (let [opts (borrow (.search plan))
+          layout (.layout plan)
+          follow (.follow opts)
+          depth (+ 1 (.depth dir))]
+      (when (and (>= (.depth opts) 0) (> depth (.depth opts))) (return-from :done true))
+      (let [shared
+              (match (ent/open-at (.anchor dir) (.prefix dir) (or follow (= (.depth dir) 0)))
+                (None []
+                      (Visitor::issue! (mut v) (.prefix dir) (.depth dir))
+                      (return-from :done true))
+                (Some [d] (Arc::new d)))
+            handle (Arc::get shared)
+            end (ent/read! handle (mut (.data work)) layout)]
+        (when (< end 0)
+          (Visitor::issue! (mut v) (.prefix dir) (.depth dir))
+          (return-from :done true))
+        (let [buf (borrow (.data work))
+              path (borrow-mut (mut (.path work)))
+              base (Str::len (.prefix dir))
+              scope (ign/below (.scope dir) (.prefix dir) (rules plan) buf end layout)
+              filter (ign/active? scope)
+              (mut at) 0]
+          (io/clear! (mut path))
+          (io/append! (mut path) (.prefix dir) 0 base)
+          (while (< at end)
+            (let [pos at
+                  rec (ent/record buf at layout end)
+                  (mut k) (.kind rec)]
+              (set! at (.next rec))
+              (when (= k ent/Skip) (continue))
+              (when (= k ent/Unknown)
+                (io/truncate! (mut path) base)
+                (io/append! (mut path) buf (.lo rec) (.hi rec))
+                (set! k (.kind (ent/stat! (mut (.stat work)) path ent/Names false))))
+              (when (= k 0)
+                (Visitor::issue! (mut v) (.prefix dir) depth)
+                (continue))
+              (when (and (not (.hidden opts))
+                         (= (Str::byte buf (.lo rec)) 46)
+                         (or (not (.hidden-files opts)) (= k ent/Folder)))
+                (continue))
+              (let [(mut info) (ent/attributes buf pos layout k)
+                    resolve (and follow (= k ent/Link))]
+                (when resolve
+                  (io/truncate! (mut path) base)
+                  (io/append! (mut path) buf (.lo rec) (.hi rec))
+                  (let [target (ent/stat! (mut (.stat work)) path layout true)]
+                    (cond
+                      (!= (.kind target) 0) (set! info target)
+                      (.grep plan)
+                      (do
+                        (Visitor::issue! (mut v) path depth)
+                        (continue))
+                      :else 0)))
+                (let [folder (= (.kind info) ent/Folder)]
+                  (unless folder
+                    (when (and (>= (.max-size opts) 0) (> (.bytes info) (.max-size opts)))
+                      (continue))
+                    (unless (Visitor::leaf! (mut v) buf (.lo rec) (.hi rec) depth info)
+                      (continue)))
+                  (unless resolve
+                    (io/truncate! (mut path) base)
+                    (io/append! (mut path) buf (.lo rec) (.hi rec)))
+                  (when (and folder follow (seen? (.seen dir) info))
+                    (Visitor::issue! (mut v) path depth)
+                    (continue))
+                  (when (and (.one-fs opts) (!= (.dev info) (.device dir))) (continue))
+                  (when (and filter
+                             (or folder (not (.override-files opts)))
+                             (ign/skip? scope path base folder (.ignore-case opts)))
+                    (continue))
+                  (let [action (Visitor::visit! (mut v) path base depth info handle)]
+                    (when (= action Stop) (return-from :done false))
+                    (when (and folder
+                               (= action Continue)
+                               (or (< (.depth opts) 0) (< depth (.depth opts))))
+                      (Vec::push! (mut (.stack (.children work)))
+                                  (child path
+                                         dir
+                                         scope
+                                         follow
+                                         info
+                                         (ent/anchor shared base (.limit work)))))))))))))
+    true))
+
+(defn run! [(V Visitor)] [(v (mut V)) (queue (ref (Jobs Job))) (plan (ref Plan))] (-> void)
+  (let [(mut scratch)
+          (Scratch
+            :data (dar/buffer 65536)
+            :stat (dar/buffer 4096)
+            :path (Str::with-capacity 256)
+            :children (Local :stack (Vec::new [Job])))]
+    (loop (match (Jobs::next! queue (mut (.children scratch)))
+            (None [] (break))
+            (Some [dir]
+                  (unless (scan! (mut v) dir plan (mut scratch))
+                    (Jobs::cancel! queue)
+                    (break))))))
+  0)
+
+(defstruct Found [(paths (Vec Str)) (times (Vec i64)) (sort i64) (failed bool :default false)])
+
+(defn found [(sort i64)] (-> Found)
+  (Found
+    :paths (Vec::new [Str])
+    :times (Vec::new [i64])
+    :sort sort))
+
+(impl Visitor Found
+  (leaf! [(v (mut Found)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref ent/Attr))] (-> bool)
+    (= (.kind a) ent/File))
+  (issue! [(f (mut Found)) (path (ref Str)) (depth i64)] (-> void)
+    (when (= depth 0) (set! (.failed f) true))
+    0)
+  (visit! [(f (mut Found))
+           (path (ref Str))
+           (base i64)
+           (depth i64)
+           (a (ref ent/Attr))
+           (directory (ref dar/Directory))] (-> i64)
+    (when (= (.kind a) ent/File)
+      (Vec::push! (mut (.paths f)) (ent/copy-range path 0 (Str::len path)))
+      (when (> (.sort f) 1)
+        (Vec::push! (mut (.times f))
+                    (cond
+                      (= (.sort f) 2) (.modified a)
+                      (= (.sort f) 3) (.accessed a)
+                      :else (.created a)))))
+    Continue))
+
+(impl Indexed Found
+  (compare-index [(f (ref Found)) (i i64) (j i64)] (-> i64)
+    (block :result
+      (when (> (.sort f) 1)
+        (let [a (Vec::at (.times f) i)
+              b (Vec::at (.times f) j)]
+          (when (!= a b) (return-from :result (if (< a b) -1 1)))))
+      (ent/compare (Vec::at (.paths f) i) (Vec::at (.paths f) j)))))
+
+(defn gather [(queue (Jobs Job)) (plan Plan)] (-> Found)
+  (let [(mut result) (found (.sort (.search plan)))]
+    (run! (mut result) queue plan)
+    result))
+
+(defn extend! [(out (mut Found)) (other Found)] (-> void)
+  (let [(mut batch) other]
+    (when (.failed batch) (set! (.failed out) true))
+    (Vec::reserve! (mut (.paths out)) (Vec::len (.paths batch)))
+    (for i (range 0 (Vec::len (.paths batch)))
+      (Vec::push! (mut (.paths out))
+                  (replace! (mut (Vec::at-mut (mut (.paths batch)) i)) (Str::new)))
+      (when (> (.sort out) 1)
+        (Vec::push! (mut (.times out)) (Vec::at (.times batch) i)))))
+  0)
+
+(defn finish [(results Found) (reverse bool)] (-> (Option (Vec Str)))
+  (cond
+    (.failed results) (None [(Vec Str)])
+    (= (.sort results) 0) (Some (.paths results))
+    :else
+    (let [n (Vec::len (.paths results))
+          order (order/indices results n reverse)
+          (mut paths) (.paths results)
+          (mut out) (Vec::new [Str])]
+      (Vec::reserve! (mut out) n)
+      (for i (range 0 n)
+        (let [j (Vec::at order i)]
+          (Vec::push! (mut out) (replace! (mut (Vec::at-mut (mut paths) j)) (Str::new)))))
+      (Some out))))
+
+(defn files-with [(root (ref Str)) (opts (ref Search)) (extra (ref (Vec Str)))] (-> (Option (Vec Str)))
+  (let [layout
+          (cond
+            (> (.sort opts) 1) ent/Times
+            (or (.follow opts) (.one-fs opts) (>= (.max-size opts) 0)) ent/Details
+            :else ent/Names)
+        plan
+          (Plan
+            :search opts
+            :layout layout
+            :grep true)]
+    (match (start root plan extra)
+      (None [] (None [(Vec Str)]))
+      (Some [first]
+            (let [n (jobs/workers (.jobs opts))
+                  queue (Jobs::start first n)
+                  (mut tasks) (Vec::new [(Task Found)])]
+              (for i (range 1 n)
+                (Vec::push! (mut tasks) (spawn (gather (Jobs::clone queue) plan))))
+              (let [(mut result) (gather (Jobs::clone queue) plan)]
+                (loop (match (Vec::pop! (mut tasks))
+                        (None [] (break))
+                        (Some [task] (extend! (mut result) (Task::join task)))))
+                (finish result (.reverse opts))))))))
+
+(defn files [(root (ref Str)) (opts (ref Search))] (-> (Option (Vec Str)))
+  (files-with root opts (Vec::new [Str])))

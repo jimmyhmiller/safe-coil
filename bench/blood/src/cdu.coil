@@ -1,0 +1,90 @@
+;;; cdu, a parallel disk usage analyzer in safe Coil.
+(module race.cdu)
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.sync" :use [Arc])
+(import "race.io" :as io)
+(import "race.duargs" :as args :use [Options fail])
+(import "race.dutree" :as tree :use [Tree Scan])
+(import "race.duscan" :as fs)
+(import "race.durank" :use [View])
+(import "race.dureport" :as report)
+(import "race.dubranch" :as hierarchy)
+(import "race.dufmt" :use [put! number!])
+(import "race.duncdu" :as ncdu)
+(import "race.duui" :as ui)
+
+(defstruct Results
+  [(output Str :default (Str::new))
+   (total i64 :default 0)
+   (shown i64 :default 0)
+   (status i64 :default 0)])
+
+(defn render! [(r (mut Results)) (o (ref Options)) (root (ref Str)) (t Tree)] (-> void)
+  (block :done
+    (when (> (.errors t) 0)
+      (cond
+        (< (.root t) 0) (set! (.status r) 2)
+        (= (.status r) 0) (set! (.status r) 1)
+        :else 0))
+    (when (and (< (.root t) 0) (or (not (.json o)) (= (.errors t) 0)))
+      (return-from :done 0))
+    (set! (.total r) (tree/sum-bytes (.total r) (tree/totals t (.apparent o))))
+    (let [v
+            (View
+              :tree t
+              :sort (.sort o)
+              :apparent (.apparent o))]
+      (cond
+        (> (Str::len (.target o)) 0)
+        (unless (ncdu/write! v (.target o))
+          (set! (.status r) (fail (str-of "cannot export to '{}'" (.target o)))))
+        (.json o)
+        (do
+          (when (> (.shown r) 0) (Str::push! (mut (.output r)) 44))
+          (report/json! (mut (.output r)) v o root))
+        (args/traditional? o) (hierarchy/traditional! (mut (.output r)) v o)
+        (.tree o) (hierarchy/tree! (mut (.output r)) v o root)
+        :else (report/ranked! (mut (.output r)) v o root)))
+    (set! (.shown r) (+ 1 (.shown r)))
+    0))
+
+(defn flush! [(r (mut Results)) (o (ref Options))] (-> bool)
+  (when (and (.total o) (args/traditional? o))
+    (hierarchy/line! (mut (.output r)) o (.total r) (Str::from "total")))
+  (if (and (.json o) (= (Str::len (.target o)) 0))
+      (if (> (Vec::len (.roots o)) 1)
+          (let [(mut prefix) (Str::from "{\"total_bytes\":")]
+            (number! (mut prefix) (.total r))
+            (Str::push-text! (mut prefix) ",\"roots\":[")
+            (Str::push-text! (mut (.output r)) "]}\n")
+            (and (io/write! 1 prefix) (io/write! 1 (.output r))))
+          (do (Str::push! (mut (.output r)) 10) (io/write! 1 (.output r))))
+      (io/write! 1 (.output r))))
+
+(defn run [(config (Arc Options))] (-> i64)
+  (block
+    :done
+      (let [o (Arc::get config)
+            (mut r) (Results)
+            (mut state) (Scan :lca (.lca o))]
+        (when (.tty o) (return-from :done (ui/run config)))
+        (when (and (> (Str::len (.target o)) 0) (!= (Vec::len (.roots o)) 1))
+          (return-from :done (fail (Str::from "export requires exactly one path"))))
+        (if (> (Str::len (.source o)) 0)
+            (match (ncdu/read (.source o) o)
+              (None [] (return-from :done (fail (Str::from "cannot read an ncdu v1 scan"))))
+              (Some [t]
+                    (let [label (tree/path t (.root t))]
+                      (render! (mut r) o label t))))
+            (for i (range 0 (Vec::len (.roots o)))
+              (let [path (Vec::at (.roots o) i)
+                    t (fs/scan config path (mut state))]
+                (render! (mut r) o path t)
+                (when (= (.status r) 2) (break)))))
+        (if (flush! (mut r) o) (.status r) 1))))
+
+(defn main [] (-> i64)
+  (let [(mut opts) (Options)
+        rc (args/parse! (mut opts) (io/args))]
+    (if (>= rc 0) rc (run (Arc::new opts)))))

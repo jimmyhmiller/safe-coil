@@ -1,0 +1,165 @@
+;;; A record separator can span short reads. A match of /a|a.*z/ is not
+;;; final after seeing "ab" because another read could still contain "z".
+;;; Run the shared ERE program incrementally without capture registers.
+;;; Every position is relative to the beginning of the unread record, so
+;;; compacting the read buffer does not invalidate a suspended search.
+(module race.awkrs)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "race.regex" :as rx)
+(import "race.regexparse" :as p :use [Program ACCEPT SPLIT CHAR CLASS SAVE START END BOUNDARY])
+(import "race.regexchars" :as rc)
+(import "race.regexliteral" :as literal)
+
+(defstruct Thread [(pc i64) (start i64)])
+
+(defstruct Queue [(n i64 :default 0) (threads (Vec Thread) :default (Vec::new [Thread]))])
+
+(defstruct Walk
+  [(seen (Vec i64) :default (Vec::new [i64]))
+   (epoch i64 :default 0)
+   (stack (Vec i64) :default (Vec::new [i64]))
+   (first i64 :default -1)
+   (last i64 :default -1)])
+
+(defstruct Search
+  [(a Queue :default (Queue))
+   (b Queue :default (Queue))
+   (walk Walk :default (Walk))
+   (flip bool :default false)
+   (at i64 :default 0)])
+
+(defn begin! [(s (mut Search))] (-> void)
+  (set! (.. s a n) 0)
+  (set! (.. s walk first) -1)
+  (set! (.. s walk last) -1)
+  (set! (.flip s) false)
+  (set! (.at s) 0))
+
+(defn carry! [(q (mut Queue)) (pc i64) (start i64)] (-> void)
+  (let [item (Thread :pc pc :start start)
+        i (.n q)]
+    (if (< i (len (.threads q)))
+        (set! (mut (.threads q)) i item)
+        (Vec::push! (mut (.threads q)) item))
+    (set! (.n q) (+ i 1))))
+
+;;; Grow an epsilon closure in order of increasing start position. Only the
+;;; earliest thread to reach each instruction has to survive. At an unknown
+;;; end, preserve consumers and end assertions without inventing an EOF.
+(defn expand! [(w (mut Walk))
+               (out (mut Queue))
+               (pg (ref Program))
+               (thread Thread)
+               (text (ref Str))
+               (base i64)
+               (at i64)
+               (ch i64)
+               (initial bool)
+               (partial bool)] (-> void)
+  (let [(mut pc) (.pc thread)
+        start (.start thread)
+        (mut top) 0]
+    (loop (loop (when (= (get (.seen w) pc) (.epoch w)) (break))
+            (set! (mut (.seen w)) pc (.epoch w))
+            (let [ins (Vec::at (.code pg) pc)
+                  op (.op ins)]
+              (cond
+                (= op ACCEPT)
+                (do
+                  (when (and (> at start) (or (< (.first w) 0) (<= start (.first w))))
+                    (set! (.first w) start)
+                    (set! (.last w) at))
+                  (break))
+                (= op SPLIT)
+                (do
+                  (if (< top (len (.stack w)))
+                      (set! (mut (.stack w)) top (.arg ins))
+                      (Vec::push! (mut (.stack w)) (.arg ins)))
+                  (set! top (+ top 1)))
+                (= op SAVE) 0
+                (and partial (or (= op END) (= op BOUNDARY) (and (>= op CHAR) (<= op CLASS))))
+                (do (carry! (mut out) pc start) (break))
+                (and (>= op CHAR) (<= op CLASS))
+                (do
+                  (when (rx/consumes? pg ins ch)
+                    (carry! (mut out) (.next ins) start))
+                  (break))
+                (and (= op START) (not initial)) (break)
+                (not (rx/assertion? ins text base (Str::len text) (+ base at) ch)) (break))
+              (set! pc (.next ins))))
+      (when (= top 0) (break))
+      (set! top (- top 1))
+      (set! pc (get (.stack w) top)))))
+
+(defn step! [(w (mut Walk))
+             (in (ref Queue))
+             (out (mut Queue))
+             (pg (ref Program))
+             (text (ref Str))
+             (base i64)
+             (at i64)
+             (ch i64)
+             (initial bool)
+             (partial bool)] (-> bool)
+  (set! (.epoch w) (+ 1 (.epoch w)))
+  (set! (.n out) 0)
+  (for i (range 0 (.n in))
+    (let [thread (get (.threads in) i)]
+      (when (and (>= (.first w) 0) (> (.start thread) (.first w))) (break))
+      (expand! (mut w) (mut out) pg thread text base at ch initial partial)))
+  (when (and (< (.first w) 0)
+             (not partial)
+             (>= ch 0)
+             (or (not (.anchored pg)) (and initial (= at 0))))
+    (expand! (mut w) (mut out) pg (Thread :pc (.entry pg) :start at) text base at ch initial partial))
+  (and (>= (.first w) 0)
+       (or (= (.n out) 0) (> (.start (get (.threads out) 0)) (.first w)))))
+
+(defn incomplete? [(text (ref Str)) (at i64) (n i64)] (-> bool)
+  (block
+    :answer
+      (let [b (Str::byte text at)]
+        (when (or (< b 194) (> b 244) (<= (+ at (if (< b 224) 2 (if (< b 240) 3 4))) n))
+          (return-from :answer false))
+        (for j (range (+ at 1) n)
+          (when (!= (& (Str::byte text j) 192) 128) (return-from :answer false)))
+        true)))
+
+;;; For literal separators the longest suffix that might still participate
+;;; has fewer bytes than the separator itself. No frontier is needed.
+(defn exact! [(s (mut Search)) (pg (ref Program)) (text (ref Str)) (base i64)] (-> rx/Match)
+  (let [n (Str::len text)
+        width (Str::len (.prefix pg))
+        i (if (> width 0) (literal/find text (+ base (.at s)) n (.prefix pg) (.prefix-probe pg)) n)]
+    (if (< i n)
+        (rx/Match :start i :end (+ i width))
+        (do
+          (set! (.at s) (if (and (> width 0) (>= (- n base) width)) (+ 1 (- n (+ base width))) 0))
+          (rx/Match)))))
+
+(defn scan! [(s (mut Search))
+             (pg (ref Program))
+             (text (ref Str))
+             (base i64)
+             (initial bool)
+             (eof bool)] (-> rx/Match)
+  (block :result
+    (when (.exact pg) (return-from :result (exact! (mut s) pg text base)))
+    (while (< (len (.. s walk seen)) (len (.code pg)))
+      (Vec::push! (mut (.. s walk seen)) 0))
+    (let [n (Str::len text)
+          utf (= (& (.flags pg) rc/BYTES) 0)]
+      (loop (let [at (.at s)
+                  i (+ base at)
+                  partial (and (not eof) (or (= i n) (and utf (< (- n i) 4) (incomplete? text i n))))
+                  ch (if partial 0 (rc/rune text i n (.flags pg)))
+                  ready
+                    (if (.flip s)
+                        (step! (mut (.walk s)) (.b s) (mut (.a s)) pg text base at ch initial partial)
+                        (step! (mut (.walk s)) (.a s) (mut (.b s)) pg text base at ch initial partial))]
+              (when ready
+                (break (rx/Match :start (+ base (.. s walk first)) :end (+ base (.. s walk last)))))
+              (when (or partial (= i n)) (break (rx/Match)))
+              (set! (.flip s) (not (.flip s)))
+              (set! (.at s) (+ at (rc/width ch (.flags pg)))))))))

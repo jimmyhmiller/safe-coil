@@ -1,0 +1,318 @@
+;;; The implicit input iterator is shared by the rule loop and unredirected
+;;; getline. Operands are interpreted on demand so BEGIN and a preceding rule
+;;; can edit ARGC, ARGV and assignments before a file is opened.
+(module race.awkio)
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "safe.core" :use [replace!])
+(import "race.io" :as io)
+(import "race.process" :as proc)
+(import "race.awkparse" :as p)
+(import "race.awkvalue" :as v)
+(import "race.awktext" :as tx)
+(import "race.awkstate" :as st :use [Machine Stream])
+(import "race.awkpattern" :as re :use [Patterns])
+(import "race.awkrs" :as sep)
+
+(const block-size 262144)
+
+(defstruct Record [(status i64) (line Str :default (Str::new))])
+
+(defn flush! [(m (mut Machine))] (-> void)
+  (when (> (Str::len (.out m)) 0)
+    (unless (io/write! 1 (.out m)) (st/fail! (mut m) "write error on standard output"))
+    (io/clear! (mut (.out m)))))
+
+(defn maybe-flush! [(m (mut Machine))] (-> void)
+  (when (or (.interactive m) (>= (Str::len (.out m)) block-size)) (flush! (mut m))))
+
+(defn standard-output? [(path (ref Str))] (-> bool)
+  (or (io/eq? path "-") (io/eq? path "/dev/stdout")))
+
+(defn named-flush! [(m (mut Machine)) (path (ref Str))] (-> i64)
+  (cond
+    (or (= (Str::len path) 0) (standard-output? path)) (do (flush! (mut m)) (if (st/failed? m) -1 0))
+    (or (Map::has? (.writes m) path)
+        (Map::has? (.sinks m) path)
+        (io/eq? path "/dev/stderr"))
+    0
+    :else -1))
+
+(defn redirect! [(m (mut Machine)) (mode i64) (path (ref Str)) (s (ref Str))] (-> void)
+  (cond
+    (.restricted m) (st/fail! (mut m) "safe mode: output redirection is disabled")
+    (= (Str::len path) 0) (st/fail! (mut m) "empty output path")
+    (= mode 124)
+    (do
+      (unless (Map::has? (.sinks m) path)
+        (flush! (mut m))
+        (unless (st/failed? m)
+          (match (proc/open! path false)
+            (None [] (st/fail! (mut m) "cannot open output pipe"))
+            (Some [sink]
+                  ; Keep broken pipes on the ordinary output error path.
+                  (io/no-sigpipe! (cast i32 (.fd (.file sink))))
+                  (Map::insert! (mut (.sinks m)) (Str::copy path) sink)))))
+      (unless (st/failed? m)
+        (unless (proc/emit! (mut (Map::at-mut (mut (.sinks m)) path)) s)
+          (st/fail! (mut m) "write error on pipe"))))
+    (standard-output? path) (do (Str::append! (mut (.out m)) s) (maybe-flush! (mut m)))
+    (io/eq? path "/dev/stderr")
+    (unless (io/write! 2 s) (st/fail! (mut m) "write error on standard error"))
+    :else
+    (do
+      (unless (Map::has? (.writes m) path)
+        (match (io/open-output path (= mode p/append))
+          (None [] (set! (.err m) (str-of "cannot open output file {}" path)))
+          (Some [out]
+                ; Named output can be a FIFO as well as a regular file.
+                (io/no-sigpipe! (cast i32 (.fd out)))
+                (Map::insert! (mut (.writes m)) (Str::copy path) out))))
+      (unless (st/failed? m)
+        (unless (io/emit! (mut (Map::at-mut (mut (.writes m)) path)) s)
+          (set! (.err m) (str-of "write error on file {}" path)))))))
+
+;;; One name can denote a writer and a reader at once. Close a single
+;;; stream, preferring output, so closing a writer does not lose unread data.
+(defn close! [(m (mut Machine)) (path (ref Str))] (-> i64)
+  (cond
+    (Map::has? (.writes m) path) (do (Map::remove! (mut (.writes m)) path) 0)
+    (Map::has? (.sinks m) path)
+    (do
+      (flush! (mut m))
+      (let [status (proc/close! (mut (Map::at-mut (mut (.sinks m)) path)))]
+        (Map::remove! (mut (.sinks m)) path)
+        status))
+    (Map::has? (.reads m) path) (do (Map::remove! (mut (.reads m)) path) 0)
+    (Map::has? (.pipes m) path)
+    (let [status (proc/close! (mut (Vec::at-mut (mut (.pipe (Map::at-mut (mut (.pipes m)) path))) 0)))]
+      (Map::remove! (mut (.pipes m)) path)
+      status)
+    :else -1))
+
+(defn system! [(m (mut Machine)) (command (ref Str))] (-> i64)
+  (if (.restricted m)
+      (do (st/fail! (mut m) "safe mode: system is disabled") -1)
+      (do (flush! (mut m)) (if (st/failed? m) -1 (proc/system! command)))))
+
+(defn input-stream [(f io/Input)] (-> Stream)
+  (let [(mut s) (Stream)] (Vec::push! (mut (.file s)) f) s))
+
+(defn pipe-stream [(f proc/Pipe)] (-> Stream)
+  (let [(mut s) (Stream)] (Vec::push! (mut (.pipe s)) f) s))
+
+(defn permitted? [(m (ref Machine)) (path (ref Str))] (-> bool)
+  (block :ok
+    (when (or (not (.restricted m)) (= (Str::len path) 0) (io/eq? path "-"))
+      (return-from :ok true))
+    (for i (range 0 (len (.permitted m)))
+      (when (Str::eq? (Vec::at (.permitted m) i) path) (return-from :ok true)))
+    false))
+
+;;; ARGC and ARGV can both be rewritten by an AWK program. When there is
+;;; a large hole, seek the next canonical positive decimal index instead of
+;;; manufacturing one key for every absent operand up to the new ARGC.
+(defn next-existing [(args (ref (Map Str v/Value))) (start i64) (limit i64)] (-> i64)
+  (if (<= (- limit start) (Map::len args))
+      start
+      (let [(mut cursor) (Map::first args)
+            (mut best) limit]
+        (while (>= cursor 0)
+          (let [key (Map::key-at args cursor)
+                c (tx/byte-at key 0)]
+            (when (and (>= c 49) (<= c 57))
+              (let [i (io/num key -1)]
+                (when (and (>= i start) (< i best)) (set! best i)))))
+          (set! cursor (Map::next args cursor)))
+        best)))
+
+(defn select! [(pg (ref p/Program)) (m (mut Machine))] (-> bool)
+  (block :ready
+    (when (> (len (.input m)) 0) (return-from :ready true))
+    (loop (let [(mut path) (Str::new)]
+            (if (< (.operand m) (v/as-int (st/var m p/v-argc)))
+                (let [key (st/number-key (.operand m))]
+                  (set! (.operand m) (+ 1 (.operand m)))
+                  (unless (Map::has? (st/table m p/v-argv) key)
+                    (set! (.operand m)
+                          (next-existing (st/table m p/v-argv)
+                                         (.operand m)
+                                         (v/as-int (st/var m p/v-argc))))
+                    (continue))
+                  (set! path (st/stringify m (Map::at (st/table m p/v-argv) key)))
+                  (when (= (Str::len path) 0) (continue))
+                  (let [assign (st/assignment-index path)]
+                    (when (>= assign 0)
+                      (st/assign-option! (mut m) pg path assign)
+                      (when (st/failed? m) (return-from :ready false))
+                      (continue))))
+                (when (.opened m) (return-from :ready false)))
+            (unless (permitted? m path)
+              (st/fail! (mut m) "safe mode: file was not an initial operand")
+              (return-from :ready false))
+            (match (io/open-input path)
+              (None []
+                    (set! (.err m) (str-of "cannot open input file {}" path))
+                    (return-from :ready false))
+              (Some [f] (Vec::push! (mut (.input m)) (input-stream f))))
+            (set! (.opened m) true)
+            (st/replace-var! (mut m) p/v-filename (v/text path))
+            (st/set-int! (mut m) p/v-fnr 0)
+            (return-from :ready true)))
+    false))
+
+(defn next-file! [(m (mut Machine))] (-> void)
+  (Vec::clear! (mut (.input m))))
+
+(defn advance-counts! [(m (mut Machine)) (count i64)] (-> void)
+  (let [nr (st/advance (.nr m) count)
+        fnr (st/advance (.fnr m) count)]
+    (st/set-counter! (mut m) p/v-nr nr)
+    (st/set-counter! (mut m) p/v-fnr fnr)))
+
+(defn refill! [(stream (mut Stream))] (-> i64)
+  (let [n
+          (if (> (len (.pipe stream)) 0)
+              (proc/read-chunk! (mut (Vec::at-mut (mut (.pipe stream)) 0)) (mut (.buf stream)))
+              (io/read-chunk! (mut (Vec::at-mut (mut (.file stream)) 0)) (mut (.buf stream))))]
+    (set! (.at stream) 0)
+    (when (<= n 0) (set! (.eof stream) true))
+    n))
+
+(defn next-buffer! [(stream (mut Stream)) (lines bool)] (-> i64)
+  (if lines
+      (refill! (mut stream))
+      (let [n
+              (if (> (len (.pipe stream)) 0)
+                  (proc/read-block! (mut (Vec::at-mut (mut (.pipe stream)) 0))
+                                    (mut (.buf stream))
+                                    1048576)
+                  (io/read-block! (mut (Vec::at-mut (mut (.file stream)) 0))
+                                  (mut (.buf stream))
+                                  1048576))]
+        (set! (.at stream) 0)
+        (when (<= n 0) (set! (.eof stream) true))
+        n)))
+
+;;; Retain the unconsumed suffix once. Subsequent short reads grow the same
+;;; string so a long record is never recopied in full on each extension.
+(defn extend! [(stream (mut Stream)) (lines bool)] (-> i64)
+  (let [(mut tail)
+          (if (= (.at stream) 0)
+              (replace! (mut (.buf stream)) (Str::new))
+              (tx/part (.buf stream) (.at stream) (Str::len (.buf stream))))
+        n (next-buffer! (mut stream) lines)]
+    (io/append! (mut tail) (.buf stream) 0 (Str::len (.buf stream)))
+    (set! (.buf stream) tail)
+    n))
+
+(defn record! [(stream (mut Stream))
+               (rs (ref Str))
+               (cache (mut Patterns))
+               (err (mut Str))] (-> Record)
+  (let [size (Str::len rs)
+        paragraph (= size 0)
+        lines (and (= size 1) (= (Str::byte rs 0) 10))
+        regexp (if (> size 1) (re/intern! (mut cache) rs false (mut err)) -1)
+        (mut searched) 0]
+    (when (>= regexp 0) (sep/begin! (mut (.separator cache))))
+    (loop (when (> (Str::len err) 0) (break (Record :status -1)))
+      (when (>= (.at stream) (Str::len (.buf stream)))
+        (when (.eof stream) (break (Record :status 0)))
+        (let [n (next-buffer! (mut stream) lines)]
+          (when (<= n 0) (break (Record :status n)))))
+      (let [n (Str::len (.buf stream))]
+        (when paragraph
+          (while (and (< (.at stream) n) (= (Str::byte (.buf stream) (.at stream)) 10))
+            (set! (.at stream) (+ (.at stream) 1)))
+          (when (= (.at stream) n) (continue)))
+        (let [start (.at stream)
+              (mut end) n
+              (mut next) n]
+          (cond
+            paragraph
+            (let [(mut i) (+ start searched)]
+              (while (< i n)
+                (let [nl (io/find-byte (.buf stream) i n 10)]
+                  (when (and (< (+ 1 nl) n) (= (Str::byte (.buf stream) (+ 1 nl)) 10))
+                    (set! end nl)
+                    (set! next (+ 2 nl))
+                    (break))
+                  (set! i (+ 1 nl)))))
+            (= size 1)
+            (do
+              (set! end (io/find-byte (.buf stream) (+ start searched) n (Str::byte rs 0)))
+              (set! next (+ 1 end)))
+            :else
+            (let [hit
+                    (sep/scan! (mut (.separator cache))
+                               (.program (Vec::at (.compiled cache) regexp))
+                               (.buf stream)
+                               start
+                               (.initial stream)
+                               (.eof stream))]
+              (when (>= (.start hit) 0)
+                (set! end (.start hit))
+                (set! next (.end hit)))))
+          (when (and (not (.eof stream)) (= end n))
+            (set! searched (- n (+ start (if paragraph 1 0))))
+            (when (< (extend! (mut stream) lines) 0) (break (Record :status -1)))
+            (continue))
+          (if (< end n)
+              (set! (.at stream) next)
+              (do
+                (set! (.at stream) n)
+                (when (and paragraph (> end start) (= (Str::byte (.buf stream) (- end 1)) 10))
+                  (set! end (- end 1)))))
+          (set! (.initial stream) false)
+          (break (Record :status 1 :line (tx/part (.buf stream) start end))))))))
+
+(defn main-record! [(pg (ref p/Program)) (m (mut Machine))] (-> Record)
+  (loop (unless (select! pg (mut m)) (break (Record :status (if (st/failed? m) -1 0))))
+    (let [r
+            (record! (mut (Vec::at-mut (mut (.input m)) 0))
+                     (.s (Vec::at (.vars m) p/v-rs))
+                     (mut (.patterns m))
+                     (mut (.err m)))]
+      (when (= (.status r) 1) (advance-counts! (mut m) 1) (break r))
+      (next-file! (mut m))
+      (when (< (.status r) 0) (st/fail! (mut m) "input read error") (break r)))))
+
+(defn read-named! [(m (mut Machine)) (path (ref Str)) (pipe bool)] (-> Record)
+  (block :got
+    (when (.restricted m)
+      (st/fail! (mut m) "safe mode: redirected getline is disabled")
+      (return-from
+        :got (Record :status -1)))
+    (when (= (Str::len path) 0)
+      (st/fail! (mut m) "empty input path")
+      (return-from
+        :got (Record :status -1)))
+    (if pipe
+        (do
+          (unless (Map::has? (.pipes m) path)
+            (flush! (mut m))
+            (when (st/failed? m)
+              (return-from
+                :got (Record :status -1)))
+            (match (proc/open! path true)
+              (None []
+                    (return-from
+                      :got (Record :status -1)))
+              (Some [input] (Map::insert! (mut (.pipes m)) (Str::copy path) (pipe-stream input)))))
+          (record! (mut (Map::at-mut (mut (.pipes m)) path))
+                   (.s (Vec::at (.vars m) p/v-rs))
+                   (mut (.patterns m))
+                   (mut (.err m))))
+        (do
+          (unless (Map::has? (.reads m) path)
+            (match (io/open-input path)
+              (None []
+                    (return-from
+                      :got (Record :status -1)))
+              (Some [input] (Map::insert! (mut (.reads m)) (Str::copy path) (input-stream input)))))
+          (record! (mut (Map::at-mut (mut (.reads m)) path))
+                   (.s (Vec::at (.vars m) p/v-rs))
+                   (mut (.patterns m))
+                   (mut (.err m)))))))

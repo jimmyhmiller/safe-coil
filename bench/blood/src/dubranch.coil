@@ -1,0 +1,112 @@
+;;; The hierarchy is needed for tree printing, ncdu and browsing. Build it
+;;; on request. A normal summary or a ranked view need only parent links.
+(module race.dubranch)
+
+(export Family children index build traditional! tree! line!)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "safe.core" :use [borrow])
+(import "race.entry" :use [Folder])
+(import "race.order" :as order)
+(import "race.dutree" :as tree :use [Tree node bytes path])
+(import "race.duargs" :use [Options])
+(import "race.durank" :as rank :use [View visible?])
+(import "race.dufmt" :as fmt :use [put!])
+(import "race.dureport" :as report)
+
+(defstruct Family
+  [(index (Map i64 (Vec i64)) :default (Map::new [i64 (Vec i64)]))
+   (empty (Vec i64) :default (Vec::new [i64]))])
+
+(defn children [(f (ref Family)) (parent i64)] (-> (ref (Vec i64)))
+  (if (Map::has? (.index f) parent) (Map::at (.index f) parent) (borrow (.empty f))))
+
+;;; Browsing sorts just the current directory when its order changes.
+;;; Complete tree reports and exports sort every directory up front.
+(defn index [(v (ref View)) (dirs-only bool)] (-> Family)
+  (let [t (borrow (.tree v))
+        (mut f) (Family)]
+    (for w (range 0 (Vec::len (.parts t)))
+      (let [p (Vec::at (.parts t) w)]
+        (for i (range 0 (Vec::len (.nodes p)))
+          (let [n (Vec::at (.nodes p) i)
+                parent (.parent n)]
+            (when (and (>= parent 0) (or (not dirs-only) (= (.kind n) Folder)))
+              (unless (Map::has? (.index f) parent)
+                (Map::insert! (mut (.index f)) parent (Vec::new [i64])))
+              (Vec::push! (mut (Map::at-mut (mut (.index f)) parent)) (tree/make-id w i)))))))
+    f))
+
+(defn build [(v (ref View)) (dirs-only bool)] (-> Family)
+  (let [t (borrow (.tree v))
+        (mut f) (index v dirs-only)]
+    (for w (range 0 (Vec::len (.parts t)))
+      (let [p (Vec::at (.parts t) w)]
+        (for i (range 0 (Vec::len (.dirs p)))
+          (let [id (Vec::at (.dirs p) i)]
+            (when (Map::has? (.index f) id)
+              (order/sort! v (mut (Map::at-mut (mut (.index f)) id)) false))))))
+    f))
+
+(defn line! [(out (mut Str)) (o (ref Options)) (size i64) (label (ref Str))] (-> void)
+  (put! (mut out) (fmt/blocks o size))
+  (Str::push! (mut out) 9)
+  (put! (mut out) label)
+  (Str::push! (mut out) 10))
+
+(defn postorder! [(out (mut Str)) (o (ref Options)) (t (ref Tree)) (f (ref Family)) (id i64)] (-> void)
+  (let [n (node t id)]
+    (when (visible? n o)
+      (let [ids (children f id)]
+        (for i (range 0 (Vec::len ids))
+          (postorder! (mut out) o t f (Vec::at ids i))))
+      (line! (mut out) o (bytes n (.apparent o)) (path t id))))
+  0)
+
+(defn traditional! [(out (mut Str)) (v (ref View)) (o (ref Options))] (-> void)
+  (let [t (borrow (.tree v))
+        id (.root t)]
+    (when (>= id 0)
+      (if (or (.summary o) (= (.depth o) 0))
+          (when (visible? (node t id) o)
+            (line! (mut out) o (tree/totals t (.apparent o)) (path t id)))
+          (postorder! (mut out) o t (build v true) id))))
+  0)
+
+(defn branch! [(out (mut Str))
+               (o (ref Options))
+               (t (ref Tree))
+               (f (ref Family))
+               (id i64)
+               (total i64)
+               (budget i64)] (-> i64)
+  (block
+    :remaining
+      (let [n (node t id)
+            shown (if (< (.kind n) 0) 0 (bytes n (.apparent o)))
+            (mut left) budget]
+        (unless (and (> left 0) (visible? n o) (>= shown (.threshold o)))
+          (return-from :remaining left))
+        (fmt/row! (mut out) shown total (.si o) true)
+        (fmt/indent! (mut out) (* 2 (.depth n)))
+        (put! (mut out) (tree/name t id))
+        (when (and (= (.kind n) Folder) (>= (.parent n) 0)) (Str::push! (mut out) 47))
+        (Str::push! (mut out) 10)
+        (set! left (- left 1))
+        (when (= (.kind n) Folder)
+          (let [ids (children f id)]
+            (for i (range 0 (Vec::len ids))
+              (when (= left 0) (break))
+              (set! left (branch! (mut out) o t f (Vec::at ids i) total left)))))
+        left)))
+
+(defn tree! [(out (mut Str)) (v (ref View)) (o (ref Options)) (root (ref Str))] (-> void)
+  (let [t (borrow (.tree v))]
+    (fmt/header! (mut out) root t o)
+    (when (and (>= (.root t) 0) (> (.top o) 0))
+      (Str::push! (mut out) 10)
+      (branch! (mut out) o t (build v false) (.root t) (tree/totals t (.apparent o)) (.top o)))
+    (when (.by-ext o) (report/extensions! (mut out) v o)))
+  0)

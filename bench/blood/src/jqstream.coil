@@ -1,0 +1,102 @@
+;;; Consume path events incrementally. Each open container has a mutable
+;;; row of unpublished children. Closing it publishes one immutable value
+;;; and appends that value to the parent row, avoiding repeated rebuilding
+;;; of all ancestors on every leaf.
+(module race.jqstream)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "race.jqpath" :as path)
+(import "race.jqreader" :as reader)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+
+(defstruct Row [(key Value) (object bool) (items (Vec Value))])
+
+(defstruct Builder [(stack (Vec Row))])
+
+(defn builder [] (-> Builder)
+  (Builder :stack (Vec::new [Row])))
+
+(defn append! [(d (ref Doc)) (row (mut Row)) (key Value) (v Value)] (-> bool)
+  (cond
+    (.object row)
+    (if (= (j/kind key) j/StringValue)
+        (do
+          (Vec::push! (mut (.items row)) key)
+          (Vec::push! (mut (.items row)) v)
+          true)
+        false)
+    (j/numeric? key)
+    (let [slot (j/index-of-number d key)
+          n (len (.items row))]
+      (cond
+        (or (< slot 0) (> slot (+ n 4194304)) (!= (j/magnitude d key) (cast f64 slot))) false
+        (< slot n) (do (set! (mut (.items row)) slot v) true)
+        :else
+        (do
+          (while (< (len (.items row)) slot) (Vec::push! (mut (.items row)) (j/nil)))
+          (Vec::push! (mut (.items row)) v)
+          true)))
+    :else false))
+
+(defn finish! [(d (mut Doc)) (row (ref Row))] (-> Value)
+  (if (.object row)
+      (let [n (/ (len (.items row)) 2)
+            (mut object) (j/object-room! (mut d) n)]
+        (for i (range n)
+          (j/put! (mut d) (mut object) (get (.items row) (* 2 i)) (get (.items row) (+ 1 (* 2 i)))))
+        (j/finish! (mut d) j/Object (.lo object)))
+      (j/pack! (mut d) j/Array (.items row) 0 (len (.items row)))))
+
+(defn valid? [(d (ref Doc)) (event Value)] (-> bool)
+  (and (= (j/kind event) j/Array)
+       (or (= (j/n event) 1) (= (j/n event) 2))
+       (= (j/kind (j/item d event 0)) j/Array)))
+
+(defn feed! [(b (mut Builder)) (d (mut Doc)) (event Value)] (-> (Result Value Str))
+  (block :out
+    (unless (valid? d event) (return-from :out (Err (Str::from "invalid JSON stream event"))))
+    (let [keys (j/item d event 0)
+          depth (j/n keys)
+          open (len (.stack b))
+          leaf (= (j/n event) 2)]
+      (when (> depth path/MaxDepth) (return-from :out (Err (Str::from "Path too deep"))))
+      (when (or (< depth open) (and (not leaf) (or (= depth 0) (!= depth open))))
+        (return-from :out (Err (Str::from "unexpected JSON stream depth"))))
+      (when (= depth 0) (return-from :out (Ok (j/item d event 1))))
+      (for i (range 1 open)
+        (let [previous (.key (Vec::at (.stack b) i))]
+          (unless (= (j/compare d previous (j/item d keys (- i 1))) 0)
+            (return-from :out (Err (Str::from "JSON stream left a container open"))))))
+      (for i (range open depth)
+        (let [key (if (= i 0) (j/nil) (j/item d keys (- i 1)))
+              object (= (j/kind (j/item d keys i)) j/StringValue)]
+          (Vec::push! (mut (.stack b))
+                      (Row
+                        :key key
+                        :object object
+                        :items (Vec::new [Value])))))
+      (if leaf
+          (let [key (j/item d keys (- depth 1))
+                value (j/item d event 1)]
+            (unless (append! d (mut (Vec::at-mut (mut (.stack b)) (- depth 1))) key value)
+              (return-from :out (Err (Str::from "invalid JSON stream key")))))
+          (match (Vec::pop! (mut (.stack b)))
+            (None [] (return-from :out (Err (Str::from "unexpected JSON stream close"))))
+            (Some [row]
+                  (let [v (finish! (mut d) row)]
+                    (when (> (j/height v) j/MaxHeight)
+                      (return-from :out (Err (Str::from "result is nested too deeply"))))
+                    (when (= depth 1) (return-from :out (Ok v)))
+                    (unless (append! d (mut (Vec::at-mut (mut (.stack b)) (- depth 2))) (.key row) v)
+                      (return-from :out (Err (Str::from "invalid JSON stream key"))))))))
+      (Ok (j/missing)))))
+
+(defn truncate! [(d (mut Doc)) (drop i64) (event Value)] (-> (Result Value Str))
+  (if (valid? d event)
+      (let [keys (j/item d event 0)]
+        (if (>= drop (j/n keys))
+            (Ok (j/missing))
+            (let [kept (j/subarray d keys drop (j/n keys))
+                  value (if (= (j/n event) 1) (j/missing) (j/item d event 1))]
+              (Ok (reader/event! (mut d) kept value)))))
+      (Err (Str::from "invalid JSON stream event"))))

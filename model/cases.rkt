@@ -931,7 +931,48 @@
      ,(prog '() '(unsafe (let ([a (box 1)]) (let ([b a]) (* a))))))
     (reject "unsafe does not reach into a called function"
      ,(prog '((defn peek () ((q (ptr int))) int (load q)))
-            '(let ([a 1]) (unsafe (call peek () (addr a))))))))
+            '(let ([a 1]) (unsafe (call peek () (addr a))))))
+
+    ;; ================================== move paths and discarded reads
+    (accept "discarding a shared closure does not move it"
+     ,(prog '() '(let ([n 3])
+                   (let ([f (lam ((x (ref int) (ref n))) () int (* x))])
+                     (seq f (apply f))))))
+    (reject "discarding an exclusive closure moves it"
+     ,(prog '() '(let ([n 3])
+                   (let ([f (lam ((x (mut int) (mut n))) () int (* x))])
+                     (seq f (apply f))))))
+    (accept "a closure restores its captured owner before returning"
+     ,(prog '((defn fill () ((slot (out (box int)))) unit (set! (* slot) (box 8))))
+            '(let ([f (lamo ((b (box int) (box 3))) () int
+                         (let ([old b]) (seq (call fill () (out b)) (* old))))])
+               (+ (apply f) (apply f)))))
+    (reject "a reusable closure cannot leave a capture moved out"
+     ,(prog '() '(let ([f (lamo ((b (box int) (box 3))) () int (unbox b))])
+                   (apply f))))
+    (accept "refilling a box after moving out of it on one path"
+     ,(prog '() '(let ([b (box (box 1))])
+                   (seq (if0 0 (seq (* b) unit) unit)
+                        (seq (set! (* b) (box 2)) (* (* b)))))))
+    (accept "restoring a box through an exclusive parameter"
+     ,(prog '((defn refill () ((b (mut (box (box int))))) unit (set! (* (* b)) (* (* b)))))
+            '(let ([b (box (box 1))]) (seq (call refill () (mut b)) (* (* b))))))
+    (reject "moving the entire box leaves no place to refill"
+     ,(prog '() '(let ([b (box (box 1))]) (seq b (set! (* b) (box 2))))))
+    (reject "a box with its owner moved out cannot be unboxed"
+     ,(prog '() '(let ([b (box (box 1))]) (seq (* b) (unbox b)))))
+    (reject "moving an owner out of a shared box"
+     ,(prog '() '(let ([b (box (box 1))]) (let ([q (ref b)]) (* (* q))))))
+    (reject "the contents must be restored through an exclusive parameter"
+     ,(prog '((defn forget () ((b (mut (box (box int))))) unit (seq (* (* b)) unit)))
+            '(let ([b (box (box 1))]) (call forget () (mut b)))))
+    (accept "a move from the referent of a parameter is restored"
+     ,(prog '((defn change () ((slot (mut (box int)))) int
+                 (let ([old (* slot)]) (seq (set! (* slot) (box 9)) (* old)))))
+            '(let ([x (box 7)]) (+ (call change () (mut x)) (* x)))))
+    (reject "a move out of an exclusive parameter must be restored"
+     ,(prog '((defn change () ((slot (mut (box int)))) int (unbox (* slot))))
+            '(let ([x (box 7)]) (+ (call change () (mut x)) (* x)))))))
 
 (define (run-cases)
   (define bad 0)

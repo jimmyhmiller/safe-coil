@@ -1,0 +1,246 @@
+;;; System zone information for localtime and strflocaltime. Parse the
+;;; transition table and its POSIX extension in checked code, loading it
+;;; only on explicit use of local time. See RFC 9636 sections 3.1 to 3.3.
+(module race.jqzone)
+(import "race.io" :as io)
+(import "race.jqtext" :as t)
+(import "race.jqformat" :as calendar)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [borrow])
+
+(defstruct Info [(offset i64) (name Str)])
+
+(defstruct Table
+  [(times i64) (ids i64) (records i64) (names i64) (end i64) (tail i64) (width i64)])
+
+(defstruct Zone [(data Str) (table Table) (rules Str) (ready bool :default false)])
+
+(defn utc [] (-> Info)
+  (Info :offset 0 :name (Str::from "UTC")))
+
+(defn new [] (-> Zone)
+  (Zone
+    :data (Str::new)
+    :table
+      (Table
+        :times 0
+        :ids 0
+        :records 0
+        :names 0
+        :end 0
+        :tail 0
+        :width 0)
+    :rules (Str::new)))
+
+;;; Big-endian integers with sign extension before the first shift.
+(defn number [(s (ref Str)) (at i64) (n i64) (signed bool)] (-> i64)
+  (let [(mut x) (cast i64 (Str::byte s at))]
+    (when (and signed (>= x 128)) (set! x (- x 256)))
+    (for i (range 1 n) (set! x (+ (* x 256) (cast i64 (Str::byte s (+ at i))))))
+    x))
+
+(defn header [(s (ref Str)) (at i64) (width i64)] (-> (Option Table))
+  (if (or (> (+ at 44) (Str::len s)) (not (t/matches? s at "TZif")))
+      (None [Table])
+      (let [utc (number s (+ at 20) 4 false)
+            standard (number s (+ at 24) 4 false)
+            leaps (number s (+ at 28) 4 false)
+            changes (number s (+ at 32) 4 false)
+            types (number s (+ at 36) 4 false)
+            chars (number s (+ at 40) 4 false)
+            times (+ at 44)
+            ids (+ times (* changes width))
+            records (+ ids changes)
+            names (+ records (* types 6))
+            end (+ names chars)
+            tail (+ end (* leaps (+ width 4)) standard utc)]
+        (if (or (= types 0) (> types 256) (= chars 0) (> tail (Str::len s)))
+            (None [Table])
+            (Some (Table
+                    :times times
+                    :ids ids
+                    :records records
+                    :names names
+                    :end end
+                    :tail tail
+                    :width width))))))
+
+(defn parse! [(z (mut Zone)) (data Str)] (-> bool)
+  (block :out
+    (match (header data 0 4)
+      (None [] (return-from :out false))
+      (Some [first]
+            (let [(mut table) first]
+              (unless (= (Str::byte data 4) 0)
+                (match (header data (.tail first) 8)
+                  (None [] (return-from :out false))
+                  (Some [second] (set! table second)))
+                (let [at (.tail table)
+                      end (Str::len data)]
+                  (when (and (< (+ at 1) end)
+                             (= (Str::byte data at) 10)
+                             (= (Str::byte data (- end 1)) 10))
+                    (set! (.rules z) (t/part data (+ at 1) (- end 1))))))
+              (set! (.table z) table))))
+    (set! (.data z) data)
+    true))
+
+(defn setting [] (-> (Option Str))
+  (block :out
+    (let [env (io/environment)]
+      (for i (range (len env))
+        (let [entry (Vec::at env i)]
+          (when (and (>= (Str::len entry) 3) (t/matches? entry 0 "TZ="))
+            (let [lo (if (and (> (Str::len entry) 3) (= (Str::byte entry 3) 58)) 4 3)]
+              (return-from :out (Some (t/part entry lo (Str::len entry)))))))))
+    (None [Str])))
+
+(defn zone-name? [(name (ref Str))] (-> bool)
+  (block :out
+    (for i (range (Str::len name))
+      (let [c (Str::byte name i)]
+        (unless (or (and (>= c 65) (<= c 90))
+                    (and (>= c 97) (<= c 122))
+                    (t/digit? c)
+                    (= c 95)
+                    (= c 45)
+                    (= c 43)
+                    (and (> i 0) (= c 47)))
+          (return-from :out false))))
+    (> (Str::len name) 0)))
+
+(defn load! [(z (mut Zone))] (-> bool)
+  (block
+    :out
+      (let [(mut path) (Str::from "/etc/localtime")]
+        (match (setting)
+          (None [] 0)
+          (Some [name]
+                (when (or (= (Str::len name) 0) (io/eq? name "UTC") (io/eq? name "GMT"))
+                  (set! (.rules z) (Str::from "UTC0"))
+                  (return-from :out true))
+                (unless (zone-name? name)
+                  (set! (.rules z) name)
+                  (return-from :out true))
+                (set! path (Str::from "/usr/share/zoneinfo/"))
+                (Str::append! (mut path) name)
+                (set! (.rules z) name)))
+        (match (io/read-all path)
+          (None [] (> (Str::len (.rules z)) 0))
+          (Some [data] (io/clear! (mut (.rules z))) (parse! (mut z) data))))))
+
+(defstruct Cursor [(at i64 :default 0) (ok bool :default true)])
+
+(defn peek [(s (ref Str)) (p (ref Cursor))] (-> i64)
+  (if (< (.at p) (Str::len s)) (cast i64 (Str::byte s (.at p))) -1))
+
+(defn take! [(s (ref Str)) (p (mut Cursor)) (c i64)] (-> bool)
+  (if (= (peek s p) c) (do (set! (.at p) (+ (.at p) 1)) true) false))
+
+(defn name [(s (ref Str)) (p (mut Cursor))] (-> Str)
+  (let [quoted (take! s (mut p) 60)
+        start (.at p)]
+    (loop (let [c (peek s p)]
+            (unless (or (and (>= c 65) (<= c 90))
+                        (and (>= c 97) (<= c 122))
+                        (and quoted (or (= c 43) (= c 45) (and (>= c 48) (<= c 57)))))
+              (break))
+            (set! (.at p) (+ (.at p) 1))))
+    (let [end (.at p)]
+      (when (or (= end start) (and quoted (not (take! s (mut p) 62)))) (set! (.ok p) false))
+      (t/part s start end))))
+
+(defn digits [(s (ref Str)) (p (mut Cursor)) (max i64)] (-> i64)
+  (let [start (.at p)
+        (mut value) 0]
+    (loop (let [c (peek s p)]
+            (unless (and (>= c 48) (<= c 57)) (break))
+            (when (> value max) (break))
+            (set! value (+ (* value 10) (- c 48)))
+            (set! (.at p) (+ (.at p) 1))))
+    (if (or (= start (.at p)) (> value max)) (do (set! (.ok p) false) 0) value)))
+
+(defn duration [(s (ref Str)) (p (mut Cursor))] (-> i64)
+  (let [negative (take! s (mut p) 45)]
+    (unless negative (take! s (mut p) 43))
+    (let [hour (digits s (mut p) 167)
+          minute (if (take! s (mut p) 58) (digits s (mut p) 59) 0)
+          second (if (take! s (mut p) 58) (digits s (mut p) 59) 0)
+          seconds (+ (* hour 3600) (* minute 60) second)]
+      (if negative (- seconds) seconds))))
+
+;;; POSIX rules use month.week.weekday, a Julian day ignoring February 29,
+;;; or a zero-based day of year. Transition times are in the prior zone.
+(defn transition [(s (ref Str)) (p (mut Cursor)) (year i64) (offset i64)] (-> i64)
+  (let [(mut day) (calendar/year-start year)]
+    (cond
+      (take! s (mut p) 77)
+      (let [month (digits s (mut p) 12)
+            dot-a (take! s (mut p) 46)
+            week (digits s (mut p) 5)
+            dot-b (take! s (mut p) 46)
+            weekday (digits s (mut p) 6)]
+        (unless (and dot-a dot-b (> week 0) (> month 0)) (set! (.ok p) false))
+        (for i (range 1 month) (set! day (+ day (calendar/month-days year i))))
+        (let [first (% (+ 7 (% (+ day 4) 7)) 7)
+              pos (+ (% (+ weekday 7 (- first)) 7) (* 7 (- week 1)))]
+          (set! day (+ day (if (>= pos (calendar/month-days year month)) (- pos 7) pos)))))
+      (take! s (mut p) 74)
+      (let [n (digits s (mut p) 365)]
+        (when (= n 0) (set! (.ok p) false))
+        (set! day (+ day (- n 1) (if (and (>= n 60) (= (calendar/month-days year 2) 29)) 1 0))))
+      :else (set! day (+ day (digits s (mut p) 365))))
+    (let [time (if (take! s (mut p) 47) (duration s (mut p)) 7200)]
+      (- (+ (* day 86400) time) offset))))
+
+(defn extension [(rules (ref Str)) (seconds i64) (year i64)] (-> (Option Info))
+  (block
+    :out
+      (let [(mut p) (Cursor)
+            standard (name rules (mut p))
+            offset (- (duration rules (mut p)))]
+        (when (and (.ok p) (= (.at p) (Str::len rules)))
+          (return-from :out (Some (Info :offset offset :name standard))))
+        (let [summer (name rules (mut p))
+              shift (if (= (peek rules p) 44) (+ offset 3600) (- (duration rules (mut p))))
+              comma-a (take! rules (mut p) 44)
+              start (transition rules (mut p) year offset)
+              comma-b (take! rules (mut p) 44)
+              end (transition rules (mut p) year shift)]
+          (unless (and (.ok p) comma-a comma-b (= (.at p) (Str::len rules)))
+            (return-from :out (None [Info])))
+          (if (if (< start end)
+                  (and (>= seconds start) (< seconds end))
+                  (or (>= seconds start) (< seconds end)))
+              (Some (Info :offset shift :name summer))
+              (Some (Info :offset offset :name standard)))))))
+
+(defn local! [(z (mut Zone)) (seconds i64) (year i64)] (-> (Option Info))
+  (block :out
+    (unless (.ready z)
+      (unless (load! (mut z)) (return-from :out (None [Info])))
+      (set! (.ready z) true))
+    (let [table (.table z)
+          data (borrow (.data z))
+          n (- (.records table) (.ids table))
+          width (.width table)
+          (mut lo) 0
+          (mut hi) n]
+      (while (< lo hi)
+        (let [mid (/ (+ lo hi) 2)
+              stamp (number data (+ (.times table) (* mid width)) width true)]
+          (if (<= stamp seconds) (set! lo (+ mid 1)) (set! hi mid))))
+      (when (and (= lo n) (> (Str::len (.rules z)) 0))
+        (return-from :out (extension (.rules z) seconds year)))
+      (let [index (if (= lo 0) 0 (cast i64 (Str::byte data (+ (.ids table) (- lo 1)))))
+            base (+ (.records table) (* index 6))]
+        (when (> (+ base 6) (.names table)) (return-from :out (None [Info])))
+        (let [offset (number data base 4 true)
+              start (+ (.names table) (cast i64 (Str::byte data (+ base 5))))]
+          (when (or (>= start (.end table)) (< offset -86400) (> offset 86400))
+            (return-from :out (None [Info])))
+          (let [end (io/find-byte data start (.end table) 0)]
+            (unless (and (< end (.end table)) (t/valid? data start end))
+              (return-from :out (None [Info])))
+            (Some (Info :offset offset :name (t/part data start end)))))))))

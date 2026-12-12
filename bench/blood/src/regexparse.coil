@@ -1,0 +1,1236 @@
+;;; Recursive-descent parser and Thompson compiler for runtime patterns.
+;;; Sequences and alternatives are linked in reverse order. Code generation
+;;; can therefore pass the next instruction directly into each subexpression.
+(module race.regexparse)
+
+(export Program
+        Instruction
+        parse
+        name-id
+        smart-upper
+        ACCEPT
+        CHAR
+        DOT
+        CLASS
+        SPLIT
+        SAVE
+        START
+        END
+        BOUNDARY
+        BACKREF
+        LOOK
+        ATOMIC
+        GUARD
+        RESET
+        CURSOR
+        NEWLINE
+        GRAPHEME)
+
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [replace! nth])
+(import "race.regexchars"
+        :as
+        c
+        :use
+        [FOLD MULTI DOTALL BYTES EXTENDED UNGREEDY Classes Member K-INVALID K-LITERAL K-WORD-CHAR
+         K-DIGIT-CHAR K-SPACE-CHAR K-NESTED K-AND K-SUBTRACT K-XOR])
+(import "race.io" :as io)
+(import "race.regexgrapheme" :as grapheme)
+(import "race.regexliteral" :as literal :use [Probe])
+
+; CHAR, DOT and CLASS consume a single scalar. SPLIT puts next ahead of arg.
+; SAVE writes a byte offset to a capture slot. LOOK and ATOMIC call a nested
+; program that ends at the same ACCEPT as the outer program.
+(const ACCEPT 0)
+
+(const CHAR 1)
+
+(const DOT 2)
+
+(const CLASS 3)
+
+(const SPLIT 4)
+
+(const SAVE 5)
+
+(const START 6)
+
+(const END 7)
+
+(const BOUNDARY 8)
+
+(const BACKREF 9)
+
+(const LOOK 10)
+
+(const ATOMIC 11)
+
+(const GUARD 12)
+
+(const RESET 13)
+
+(defstruct Instruction
+  [(op i64)
+   (arg i64 :default 0)
+   (next i64 :default 0)
+   (flags i64 :default 0)
+   (extra i64 :default 0)])
+
+(defstruct Alias [(name Str) (id i64)])
+
+(defstruct Program
+  [(code (Vec Instruction) :default (Vec::new [Instruction]))
+   (entry i64 :default 0)
+   (classes Classes :default (Classes))
+   (graphemes grapheme/Table :default (grapheme/Table))
+   ; Index zero is always the whole match.
+   (names (Vec Str) :default (Vec::new [Str]))
+   (aliases (Vec Alias) :default (Vec::new [Alias]))
+   (flags i64 :default 0)
+   (posix bool :default false)
+   (complex bool :default false)
+   (mixed bool :default false)
+   (guards i64 :default 0)
+   (prefix Str :default (Str::new))
+   (prefix-probe Probe :default (Probe))
+   (required Str :default (Str::new))
+   (required-probe Probe :default (Probe))
+   (literals (Vec Str) :default (Vec::new [Str]))
+   ; A branch-free expression has fixed scalar width. A positive suffix
+   ; is the last PC of a mandatory instruction chain ending at end-of-text.
+   (width i64 :default -1)
+   (suffix i64 :default 0)
+   (exact bool :default false)
+   (anchored bool :default false)])
+
+; Structural nodes exist only until compilation.
+(const CONCAT 14)
+
+(const ALTERNATE 15)
+
+(const GROUP 16)
+
+(const REPEAT 17)
+
+(const EMPTY 18)
+
+(const CURSOR 19)
+
+(const NEWLINE 20)
+
+(const GRAPHEME 21)
+
+(defstruct Node
+  [(kind i64)
+   (prev i64 :default -1)
+   (arg i64 :default 0)
+   (flags i64 :default 0)
+   (sub i64 :default -1)
+   (min i64 :default 0)
+   (max i64 :default 0)
+   (lazy bool :default false)
+   (upper i64 :default 0)
+   (repeats i64 :default 0)])
+
+(defstruct Parser
+  [(s Str)
+   (at i64 :default 0)
+   (flags i64)
+   (pcre bool)
+   (perl bool)
+   (ere bool)
+   (scalar-only bool :default false)
+   (smart bool :default false)
+   (sensitive bool :default false)
+   (next-group i64 :default 1)
+   (widths (Vec i64) :default (Vec::new [i64]))
+   (failed bool :default false)
+   (depth i64 :default 0)
+   (in-look bool :default false)
+   (nodes (Vec Node) :default (Vec::new [Node]))
+   (program Program)
+   ; A bounded repeat can expand far beyond the size of the source. Bound
+   ; the work even when the repeated subpattern emits no instructions.
+   (fuel i64 :default 262144)])
+
+(defn peek-at [(p (ref Parser)) (offset i64)] (-> i64)
+  (let [i (+ (.at p) offset)]
+    (if (>= i (Str::len (.s p))) -1 (c/byte (.s p) i))))
+
+(defn peek [(p (ref Parser))] (-> i64)
+  (peek-at p 0))
+
+(defn take! [(p (mut Parser))] (-> i64)
+  (let [ch (peek p)]
+    (when (>= ch 0) (set! (.at p) (+ (.at p) 1)))
+    ch))
+
+(defn next-rune! [(p (mut Parser))] (-> i64)
+  ; A pattern may contain a Unicode scalar even when its subject is
+  ; byte-oriented. Preserve that scalar as a single atom for repetition.
+  (let [flags (if (.ere p) (.flags p) 0)
+        ch (c/rune (.s p) (.at p) (Str::len (.s p)) flags)]
+    (when (>= ch 0) (set! (.at p) (+ (.at p) (c/width ch flags))))
+    (if (and (> ch 0x10ffff) (!= (& (.flags p) BYTES) 0)) (- ch 0x110000) ch)))
+
+(defn eat! [(p (mut Parser)) (ch i64)] (-> bool)
+  (if (= (peek p) ch) (do (take! (mut p)) true) false))
+
+(defn expect! [(p (mut Parser)) (ch i64)] (-> void)
+  (unless (eat! (mut p) ch) (set! (.failed p) true)))
+
+(defn whitespace! [(p (mut Parser))] (-> void)
+  (when (!= (& (.flags p) EXTENDED) 0)
+    (loop (cond
+            (c/space? (peek p)) (take! (mut p))
+            (= (peek p) #\#) (while (and (>= (peek p) 0) (!= (peek p) #\newline)) (take! (mut p)))
+            :else (break)))))
+
+(defn fail! [(p (mut Parser))] (-> i64)
+  (set! (.failed p) true)
+  -1)
+
+(const behind-limit 256)
+
+(const unbounded 257)
+
+;;; A lookbehind needs at most 256 scalars of context. Larger and
+;;; unbounded subexpressions share a sentinel, so nested bounds cannot
+;;; overflow. Earlier capture groups contribute their maximum widths.
+(defn leaf-bound [(p (ref Parser)) (n (ref Node))] (-> i64)
+  (case (.kind n)
+    CHAR 1
+    DOT 1
+    CLASS 1
+    NEWLINE 2
+    GRAPHEME unbounded
+    BACKREF
+      (let [i (- (.arg n) 1)]
+        (if (and (>= i 0) (< i (Vec::len (.widths p))) (>= (get (.widths p) i) 0))
+            (get (.widths p) i)
+            unbounded))
+    0))
+
+;;; Count nested repeats along the deepest branch. A stacked quantifier
+;;; does not create a parenthesis, so group nesting alone cannot bound the
+;;; compiler's recursive descent through an arbitrarily long sequence.
+(defn node! [(p (mut Parser)) (value Node)] (-> i64)
+  (let [id (Vec::len (.nodes p))
+        (mut n) value
+        op (.kind n)
+        (mut sub) (.sub n)
+        (mut depth) 0
+        (mut upper) (leaf-bound p n)]
+    (while (>= sub 0)
+      (let [child (Vec::at (.nodes p) sub)
+            bound (.upper child)]
+        (when (> (.repeats child) depth) (set! depth (.repeats child)))
+        (cond
+          (= op CONCAT) (when (< upper unbounded) (set! upper (+ upper bound)))
+          (= op ALTERNATE) (when (> bound upper) (set! upper bound))
+          (or (= op ATOMIC) (= op GROUP) (= op REPEAT)) (set! upper bound)
+          ; Assertions do not advance the caller's cursor.
+          (= op LOOK)
+          (when (and (.perl p) (>= (.arg n) 2) (> bound behind-limit))
+            (set! (.failed p) true))
+          :else 0)
+        (set! sub (.prev child))))
+    (when (= op REPEAT)
+      (set! depth (+ 1 depth))
+      (when (> upper 0)
+        (set! upper (if (< (.max n) 0) unbounded (* upper (.max n))))))
+    (when (> upper behind-limit) (set! upper unbounded))
+    (set! (.upper n) upper)
+    (when (and (= op GROUP) (not (.failed p)))
+      (let [idx (- (.arg n) 1)]
+        (when (> upper (get (.widths p) idx)) (set! (mut (.widths p)) idx upper))))
+    (when (> depth 96) (set! (.failed p) true))
+    (set! (.repeats n) depth)
+    (Vec::push! (mut (.nodes p)) n)
+    id))
+
+(defn link! [(p (mut Parser)) (id i64) (prev i64)] (-> i64)
+  (when (>= id 0)
+    (let [(mut n) (Vec::at-mut (mut (.nodes p)) id)]
+      (set! (.prev n) prev)))
+  id)
+
+(defn char! [(p (mut Parser)) (ch i64)] (-> i64)
+  (when (and (.smart p) (c/upper? ch)) (set! (.sensitive p) true))
+  (if (< ch 0)
+      (fail! (mut p))
+      (node! (mut p)
+             (Node
+               :kind CHAR
+               :arg (c/fold-char ch (.flags p))
+               :flags (.flags p)))))
+
+(defn scalar! [(p (mut Parser)) (ch i64)] (-> i64)
+  (if (or (< ch 128) (= (& (.flags p) BYTES) 0) (.ere p))
+      (char! (mut p) ch)
+      (let [(mut encoded) (Str::new)
+            (mut tail) -1]
+        (c/append-rune! (mut encoded) ch)
+        (for i (range 0 (Str::len encoded))
+          (let [id (char! (mut p) (c/byte encoded i))]
+            (set! tail (link! (mut p) id tail))))
+        (node! (mut p) (Node :kind CONCAT :sub tail)))))
+
+(defn number! [(p (mut Parser))] (-> i64)
+  (let [(mut n) 0]
+    (while (c/digit? (peek p))
+      (when (> n 100000) (set! (.failed p) true) (break))
+      (set! n (+ (* n 10) (- (take! (mut p)) 48))))
+    n))
+
+(defn hex! [(p (mut Parser)) (digits i64)] (-> i64)
+  (let [braces (eat! (mut p) #\{)
+        (mut n) 0
+        (mut count) 0]
+    (while (and (< count (if braces 8 digits)) (>= (c/hex-digit (peek p)) 0))
+      (set! n (+ (* 16 n) (c/hex-digit (take! (mut p)))))
+      (set! count (+ count 1)))
+    (when braces (expect! (mut p) #\}))
+    (if (or (= count 0)
+            (and (not braces) (!= count digits))
+            (> n 0x10ffff)
+            (c/between? n 0xd800 0xdfff))
+        (fail! (mut p))
+        n)))
+
+(defn escaped-char! [(p (mut Parser)) (ch i64)] (-> i64)
+  (case ch
+    #\n 10
+    #\r 13
+    #\t 9
+    #\f 12
+    #\a 7
+    #\b 8
+    #\v 11
+    #\0 0
+    #\x (hex! (mut p) 2)
+    #\u (hex! (mut p) 4)
+    #\U (hex! (mut p) 8)
+    (if (or (< ch 0) (and (c/alpha? ch) (not (.ere p))))
+        (fail! (mut p))
+        ch)))
+
+(defn read-until! [(p (mut Parser)) (close i64)] (-> Str)
+  (let [start (.at p)
+        (mut s) (Str::new)]
+    (while (and (>= (peek p) 0) (!= (peek p) close)) (take! (mut p)))
+    (io/append! (mut s) (.s p) start (.at p))
+    (expect! (mut p) close)
+    s))
+
+(defn property! [(p (mut Parser)) (posix bool) (negative bool)] (-> Member)
+  (let [braced (and (not posix) (eat! (mut p) #\{))
+        invert (and (or posix braced) (eat! (mut p) #\^))
+        name
+          (cond
+            posix (read-until! (mut p) #\:)
+            braced (read-until! (mut p) #\})
+            :else
+            (let [(mut s) (Str::new)]
+              (when (>= (peek p) 0) (Str::push! (mut s) (cast u8 (take! (mut p)))))
+              s))
+        kind (c/property! (mut (.. p program classes)) name posix (.perl p))]
+    (when (and (.smart p) (c/upper-class? name kind)) (set! (.sensitive p) true))
+    (when (or (= kind K-INVALID) (and (not posix) (!= (& (.flags p) BYTES) 0)))
+      (set! (.failed p) true))
+    (Member :kind kind :neg (!= negative invert))))
+
+(defn escape-member! [(p (mut Parser)) (ch i64)] (-> Member)
+  (let [lower (c/lower-ascii ch)
+        neg (!= lower ch)]
+    (case lower
+      #\d (Member :kind K-DIGIT-CHAR :neg neg)
+      #\w (Member :kind K-WORD-CHAR :neg neg)
+      #\s (Member :kind K-SPACE-CHAR :neg neg)
+      #\p (property! (mut p) false neg)
+      #\h
+        (if (.pcre p)
+            (Member :kind c/K-HORIZONTAL :neg neg)
+            (let [v (escaped-char! (mut p) ch)] (Member :lo v :hi v)))
+      #\v
+        (if (.pcre p)
+            (Member :kind c/K-VERTICAL :neg neg)
+            (let [v (escaped-char! (mut p) ch)] (Member :lo v :hi v)))
+      (let [unicode (or (= ch #\u) (= ch #\U) (and (= ch #\x) (= (peek p) #\{)))
+            v (escaped-char! (mut p) ch)]
+        (Member
+          :lo v
+          :hi v
+          :scalar (and unicode (>= v 128)))))))
+
+(defn class-member! [(p (mut Parser))] (-> Member)
+  (cond
+    (and (= (peek p) #\[) (= (peek-at p 1) #\:))
+    (do
+      (set! (.at p) (+ (.at p) 2))
+      (let [member (property! (mut p) true false)]
+        (expect! (mut p) #\])
+        member))
+    (eat! (mut p) #\\)
+    (let [ch (take! (mut p))]
+      (when (and (= ch #\b) (not (.ere p))) (set! (.failed p) true))
+      (escape-member! (mut p) ch))
+    (and (not (.ere p)) (not (.perl p)) (eat! (mut p) #\[))
+    (let [id (bracket-set! (mut p))]
+      (Member :kind K-NESTED :lo id))
+    :else
+    (let [ch (next-rune! (mut p))]
+      (Member
+        :lo ch
+        :hi ch
+        :scalar (>= ch 128)))))
+
+(defn class-node! [(p (mut Parser)) (id i64)] (-> i64)
+  (let [(mut flags) (.flags p)]
+    ; A Perl class can consume UTF-8 while restricting classification
+    ; to ASCII. An explicit byte class, by contrast, still consumes bytes.
+    (when (and (>= id 0) (.perl p) (!= (& flags BYTES) 0))
+      (let [set (Vec::at (.. p program classes sets) id)]
+        (for i (range (.first set) (.limit set))
+          (let [item (Vec::at (.. p program classes members) i)
+                kind (.kind item)]
+            (when (or (.scalar item)
+                      (= kind K-WORD-CHAR)
+                      (= kind c/K-HORIZONTAL)
+                      (= kind c/K-VERTICAL))
+              (set! flags (| (& flags (- -1 BYTES)) c/ASCII-CLASS))
+              (break))))))
+    (when (!= flags (.flags p))
+      (set! (.. p program mixed) true)
+      (set! (.. p program complex) true))
+    (node! (mut p)
+           (Node
+             :kind CLASS
+             :arg id
+             :flags flags))))
+
+(defn new-class! [(p (mut Parser)) (first i64) (neg bool)] (-> i64)
+  (let [id (c/add-class! (mut (.. p program classes)) first neg (.flags p))]
+    (class-node! (mut p) id)))
+
+(defn set-op [(p (ref Parser)) (first bool)] (-> i64)
+  (let [ch (peek p)]
+    (if (or (.ere p) (.perl p) (!= ch (peek-at p 1)))
+        0
+        (case ch #\& K-AND #\~ K-XOR #\- (if first 0 K-SUBTRACT) 0))))
+
+;;; Collect the direct members locally. Recursing into a nested set must
+;;; not splice its members into the parent's contiguous range.
+(defn bracket-set! [(p (mut Parser))] (-> i64)
+  (block :class
+    (when (>= (.depth p) 96) (return-from :class (fail! (mut p))))
+    (set! (.depth p) (+ (.depth p) 1))
+    (let [neg (eat! (mut p) #\^)
+          (mut members) (Vec::new [Member])
+          (mut started) false]
+      (while (and (not (.failed p))
+                  (>= (peek p) 0)
+                  (or (not started) (!= (peek p) #\])))
+        (let [op (set-op p (not started))]
+          (set! started true)
+          (if (!= op 0)
+              (do
+                (set! (.at p) (+ 2 (.at p)))
+                (Vec::push! (mut members) (Member :kind op)))
+              (let [dash (= (peek p) #\-)
+                    (mut part) (class-member! (mut p))]
+                (when (and (not dash)
+                           (= (.kind part) K-LITERAL)
+                           (= (peek p) #\-)
+                           (>= (peek-at p 1) 0)
+                           (!= (peek-at p 1) #\])
+                           (= (set-op p false) 0))
+                  (take! (mut p))
+                  (let [end (class-member! (mut p))]
+                    (cond
+                      (!= (.kind end) K-LITERAL) (set! (.failed p) true)
+                      (< (.lo end) (.lo part)) (if (.ere p) (continue) (set! (.failed p) true))
+                      :else
+                      (do
+                        (set! (.hi part) (.lo end))
+                        (when (.scalar end) (set! (.scalar part) true))))))
+                (when (and (.smart p)
+                           (= (.kind part) K-LITERAL)
+                           (or (c/upper? (.lo part)) (c/upper? (.hi part))))
+                  (set! (.sensitive p) true))
+                (when (and (.scalar part)
+                           (!= (& (.flags p) BYTES) 0)
+                           (not (.ere p))
+                           (not (.perl p)))
+                  (set! (.failed p) true))
+                (Vec::push! (mut members) part)))))
+      (expect! (mut p) #\])
+      (set! (.depth p) (- (.depth p) 1))
+      (when (.failed p) (return-from :class -1))
+      (let [first (Vec::len (.. p program classes members))]
+        (for i (range 0 (Vec::len members))
+          (Vec::push! (mut (.. p program classes members)) (get members i)))
+        (c/add-class! (mut (.. p program classes)) first neg (.flags p))))))
+
+(defn brackets! [(p (mut Parser))] (-> i64)
+  ; AWK removes descending ranges. If that empties a positive set,
+  ; the result is a zero-width match. Its complement still consumes.
+  (let [id (bracket-set! (mut p))]
+    (if (and (.ere p)
+             (>= id 0)
+             (let [set (Vec::at (.. p program classes sets) id)]
+               (and (not (.neg set)) (= (.first set) (.limit set)))))
+        (node! (mut p) (Node :kind EMPTY))
+        (class-node! (mut p) id))))
+
+(defn name-id [(p (ref Program)) (name (ref Str))] (-> i64)
+  (block :found
+    (when (> (Str::len name) 0)
+      (for i (range 1 (Vec::len (.names p)))
+        (when (Str::eq? name (Vec::at (.names p) i)) (return-from :found i)))
+      (for i (range 0 (Vec::len (.aliases p)))
+        (let [alias (Vec::at (.aliases p) i)]
+          (when (Str::eq? name (.name alias)) (return-from :found (.id alias))))))
+    -1))
+
+;;; Branch-reset groups can reuse an earlier slot, possibly under
+;;; several names. The same name must always refer to the same slot.
+(defn new-group! [(p (mut Parser)) (name (ref Str))] (-> i64)
+  (let [id (.next-group p)
+        known (name-id (.program p) name)]
+    (set! (.next-group p) (+ id 1))
+    (cond
+      (and (>= known 0) (!= known id)) (set! (.failed p) true)
+      (= id (Vec::len (.. p program names)))
+      (do
+        (Vec::push! (mut (.. p program names)) (Str::copy name))
+        (Vec::push! (mut (.widths p)) -1))
+      (or (= known id) (= (Str::len name) 0)) 0
+      (= (Str::len (Vec::at (.. p program names) id)) 0)
+      (Str::append! (mut (Vec::at-mut (mut (.. p program names)) id)) name)
+      :else (Vec::push! (mut (.. p program aliases)) (Alias :name (Str::copy name) :id id)))
+    id))
+
+(defn backref! [(p (mut Parser)) (id i64)] (-> i64)
+  (when (or (not (.pcre p)) (< id 1) (>= id (Vec::len (.. p program names))))
+    (set! (.failed p) true))
+  (set! (.. p program complex) true)
+  (node! (mut p)
+         (Node
+           :kind BACKREF
+           :arg id
+           :flags (.flags p))))
+
+(defn boundary-kind! [(p (mut Parser)) (ch i64)] (-> i64)
+  (if (and (= ch #\b) (not (.pcre p)) (= (peek p) #\{) (c/alpha? (peek-at p 1)))
+      (do
+        (take! (mut p))
+        (let [name (read-until! (mut p) #\})]
+          (cond
+            (io/eq? name "start") 2
+            (io/eq? name "end") 3
+            (io/eq? name "start-half") 4
+            (io/eq? name "end-half") 5
+            :else (fail! (mut p)))))
+      (case ch #\b 0 #\B 1 #\< 2 3)))
+
+(defn escape! [(p (mut Parser))] (-> i64)
+  (let [ch (take! (mut p))]
+    (cond
+      (= ch #\A) (node! (mut p) (Node :kind START))
+      (= ch #\z) (node! (mut p) (Node :kind END))
+      (and (.pcre p) (= ch #\Z)) (node! (mut p) (Node :kind END :arg 1))
+      (and (.pcre p) (or (= ch #\G) (= ch #\R)))
+      (do
+        (set! (.. p program complex) true)
+        (node! (mut p) (Node :kind (if (= ch #\G) CURSOR NEWLINE) :flags (.flags p))))
+      (and (.perl p) (= ch #\X))
+      (do
+        (set! (.. p program complex) true)
+        (grapheme/load! (mut (.. p program graphemes)))
+        (node! (mut p) (Node :kind GRAPHEME)))
+      (and (.pcre p) (= ch #\E)) (node! (mut p) (Node :kind EMPTY))
+      (and (.pcre p) (or (= ch #\<) (= ch #\>))) (char! (mut p) ch)
+      (and (= ch #\K) (.pcre p))
+      ; A reset inside a zero-width assertion could move the
+      ; reported match start beyond its end.
+      (if (.in-look p)
+          (fail! (mut p))
+          (do
+            (set! (.. p program complex) true)
+            (node! (mut p) (Node :kind RESET))))
+      (or (= ch #\b) (= ch #\B) (= ch #\<) (= ch #\>))
+      (let [arg (boundary-kind! (mut p) ch)]
+        (node! (mut p)
+               (Node
+                 :kind BOUNDARY
+                 :flags (.flags p)
+                 :arg arg)))
+      (c/between? ch 49 57)
+      (do
+        (set! (.at p) (- (.at p) 1))
+        (let [n (number! (mut p))] (backref! (mut p) n)))
+      (and (.pcre p) (= ch #\k))
+      (let [close (case (take! (mut p)) #\< #\> #\{ #\} #\' #\' -1)]
+        (if (< close 0)
+            (fail! (mut p))
+            (let [name (read-until! (mut p) close)
+                  id (name-id (.program p) name)]
+              (backref! (mut p) id))))
+      (and (.pcre p) (= ch #\g))
+      (if (eat! (mut p) #\{)
+          (let [name (read-until! (mut p) #\})
+                number (io/num name 0)
+                id
+                  (cond
+                    (> number 0) number
+                    (< number 0) (+ (.next-group p) number)
+                    :else (name-id (.program p) name))]
+            (backref! (mut p) id))
+          (let [relative (eat! (mut p) #\-)
+                n (number! (mut p))]
+            (backref! (mut p) (if relative (- (.next-group p) n) n))))
+      :else
+      (let [m (escape-member! (mut p) ch)]
+        (if (= (.kind m) K-LITERAL)
+            (if (.scalar m) (scalar! (mut p) (.lo m)) (char! (mut p) (.lo m)))
+            (let [first (Vec::len (.. p program classes members))]
+              (Vec::push! (mut (.. p program classes members)) m)
+              (new-class! (mut p) first false)))))))
+
+(defn flags! [(p (mut Parser))] (-> void)
+  (let [(mut clear) false
+        (mut any) false]
+    (loop (let [ch (peek p)]
+            (when (or (= ch #\:) (= ch #\)) (< ch 0)) (break))
+            (take! (mut p))
+            (if (= ch #\-)
+                (set! clear true)
+                (let [bit
+                        (case ch
+                          #\i FOLD
+                          #\s DOTALL
+                          #\m MULTI
+                          #\x EXTENDED
+                          #\U UNGREEDY
+                          #\u (if (.scalar-only p) c/ASCII-CLASS BYTES)
+                          0)]
+                  (when (= bit 0) (set! (.failed p) true) (break))
+                  (set! any true)
+                  (if (!= clear (= ch #\u))
+                      (set! (.flags p) (& (.flags p) (- -1 bit)))
+                      (set! (.flags p) (| (.flags p) bit)))))))
+    (unless any (set! (.failed p) true))))
+
+(defn group-name? [(name (ref Str))] (-> bool)
+  (block :valid
+    (for i (range 0 (Str::len name))
+      (let [ch (c/byte name i)]
+        (unless (or (= ch #\_) (c/alpha? ch) (and (> i 0) (c/digit? ch)))
+          (return-from :valid false))))
+    (> (Str::len name) 0)))
+
+;;; The default dialect permits a single negative lookahead symbol,
+;;; including an equivalent noncapturing group around that symbol.
+(defn symbol? [(p (ref Parser)) (id i64)] (-> bool)
+  (let [n (Vec::at (.nodes p) id)
+        sub (.sub n)]
+    (if (= (.kind n) CONCAT)
+        (and (>= sub 0) (< (.prev (Vec::at (.nodes p) sub)) 0) (symbol? p sub))
+        (c/between? (.kind n) CHAR CLASS))))
+
+(defn group! [(p (mut Parser))] (-> i64)
+  (block :group
+    (when (>= (.depth p) 96) (return-from :group (fail! (mut p))))
+    (let [old (.flags p)
+          outer (.in-look p)
+          (mut kind) GROUP
+          (mut reset) false
+          (mut arg) 0
+          (mut name) (Str::new)]
+      (when (eat! (mut p) #\?)
+        (when (.ere p) (return-from :group (fail! (mut p))))
+        (cond
+          (eat! (mut p) #\:) (set! kind CONCAT)
+          (and (.perl p) (eat! (mut p) #\|)) (do (set! reset true) (set! kind CONCAT))
+          (eat! (mut p) #\=) (set! kind LOOK)
+          (eat! (mut p) #\!) (do (set! kind LOOK) (set! arg 1))
+          (eat! (mut p) #\>) (set! kind ATOMIC)
+          (eat! (mut p) #\<)
+          (cond
+            (eat! (mut p) #\=) (do (set! kind LOOK) (set! arg 2))
+            (eat! (mut p) #\!) (do (set! kind LOOK) (set! arg 3))
+            :else (set! name (read-until! (mut p) #\>)))
+          (eat! (mut p) #\P)
+          (if (eat! (mut p) #\=)
+              (let [refname (read-until! (mut p) #\))
+                    id (name-id (.program p) refname)]
+                (return-from :group (backref! (mut p) id)))
+              (do (expect! (mut p) #\<) (set! name (read-until! (mut p) #\>))))
+          (and (.pcre p) (eat! (mut p) #\#))
+          (do
+            (read-until! (mut p) #\))
+            (return-from :group (node! (mut p) (Node :kind EMPTY))))
+          :else
+          (do
+            (flags! (mut p))
+            ; A Pike step advances all threads by one scalar.
+            ; Scoped byte mode needs instruction-local cursor
+            ; widths, so dispatch mixed programs to the DFS VM.
+            (when (!= (& old BYTES) (& (.flags p) BYTES))
+              (if (and (= (.depth p) 0) (= (Vec::len (.nodes p)) 0) (= (peek p) #\)))
+                  (set! (.. p program flags) (.flags p))
+                  (do
+                    (set! (.. p program mixed) true)
+                    (set! (.. p program complex) true))))
+            (when (eat! (mut p) #\))
+              (return-from :group (node! (mut p) (Node :kind EMPTY))))
+            (expect! (mut p) #\:)
+            (set! kind CONCAT)))
+        (when (and (= kind GROUP) (not (group-name? name)))
+          (set! (.failed p) true)))
+      (when (or (= kind LOOK) (= kind ATOMIC))
+        (unless (or (.pcre p) (and (= kind LOOK) (= arg 1))) (set! (.failed p) true))
+        (set! (.. p program complex) true))
+      (when (= kind GROUP) (set! arg (new-group! (mut p) name)))
+      (set! (.depth p) (+ (.depth p) 1))
+      (when (= kind LOOK) (set! (.in-look p) true))
+      (let [child (expression! (mut p) reset)]
+        (set! (.in-look p) outer)
+        (set! (.depth p) (- (.depth p) 1))
+        (set! (.flags p) old)
+        (expect! (mut p) #\))
+        (when (and (= kind LOOK) (not (.pcre p)) (not (.failed p)) (not (symbol? p child)))
+          (set! (.failed p) true))
+        (if (= kind CONCAT)
+            child
+            (node! (mut p)
+                   (Node
+                     :kind kind
+                     :arg arg
+                     :sub child)))))))
+
+;;; In the extended dialect an incomplete brace expression is literal
+;;; text. Recognize a full quantifier before consuming any characters.
+(defn interval? [(p (ref Parser)) (offset i64)] (-> bool)
+  (let [(mut i) offset]
+    (while (c/digit? (peek-at p i)) (set! i (+ i 1)))
+    (let [minimum (> i offset)]
+      (if (= (peek-at p i) #\,)
+          (do
+            (set! i (+ i 1))
+            (let [maximum (c/digit? (peek-at p i))]
+              (while (c/digit? (peek-at p i)) (set! i (+ i 1)))
+              (and (or minimum maximum) (= (peek-at p i) #\}))))
+          (and minimum (= (peek-at p i) #\}))))))
+
+(defn atom! [(p (mut Parser))] (-> i64)
+  (let [ch (next-rune! (mut p))]
+    (case ch
+      #\( (group! (mut p))
+      #\[ (brackets! (mut p))
+      #\\ (escape! (mut p))
+      #\. (node! (mut p) (Node :kind DOT :flags (.flags p)))
+      #\^ (node! (mut p) (Node :kind START :flags (.flags p)))
+      #\$ (node! (mut p) (Node :kind END :flags (.flags p)))
+      #\+ (fail! (mut p))
+      #\* (fail! (mut p))
+      #\? (fail! (mut p))
+      #\{
+        (if (or (.ere p) (and (.pcre p) (not (interval? p 0))))
+            (char! (mut p) ch)
+            (fail! (mut p)))
+      (scalar! (mut p) ch))))
+
+(defn repetition! [(p (mut Parser)) (child i64) (stacked bool)] (-> i64)
+  (block :repetition
+    (whitespace! (mut p))
+    (let [(mut lo) 0
+          (mut hi) -1
+          start (.at p)]
+      (cond
+        (eat! (mut p) #\*) 0
+        (eat! (mut p) #\+) (set! lo 1)
+        (eat! (mut p) #\?) (set! hi 1)
+        (and (= (peek p) #\{)
+             (if (.perl p) (interval? p 1) (c/digit? (peek-at p 1))))
+        (do
+          (when (and stacked (.pcre p)) (return-from :repetition (fail! (mut p))))
+          (take! (mut p))
+          (set! lo (number! (mut p)))
+          (if (eat! (mut p) #\,)
+              (when (c/digit? (peek p)) (set! hi (number! (mut p))))
+              (set! hi lo))
+          (when (or (not (eat! (mut p) #\})) (and (>= hi 0) (< hi lo)))
+            (if (.ere p)
+                ; In an ERE a malformed interval is ordinary text.
+                (do (set! (.at p) start) (return-from :repetition child))
+                (set! (.failed p) true)))
+          (let [limit (if (.perl p) 65535 131071)]
+            (when (or (> lo limit) (> hi limit)) (set! (.failed p) true))))
+        :else (return-from :repetition child))
+      (let [lazy
+              (and (not (.ere p))
+                   (!= (!= (& (.flags p) UNGREEDY) 0) (eat! (mut p) #\?)))
+            node
+              (node! (mut p)
+                     (Node
+                       :kind REPEAT
+                       :sub child
+                       :min lo
+                       :max hi
+                       :lazy lazy))]
+        (if (and (not stacked) (not lazy) (.pcre p) (eat! (mut p) #\+))
+            (do
+              (set! (.. p program complex) true)
+              (node! (mut p) (Node :kind ATOMIC :sub node)))
+            node)))))
+
+(defn sequence! [(p (mut Parser))] (-> i64)
+  (let [(mut tail) -1]
+    (loop (whitespace! (mut p))
+      (let [ch (peek p)]
+        ; In AWK, a right parenthesis with no open group is literal.
+        (when (or (.failed p)
+                  (< ch 0)
+                  (= ch #\|)
+                  (and (= ch #\)) (or (not (.ere p)) (> (.depth p) 0))))
+          (break)))
+      (let [(mut id) (atom! (mut p))
+            (mut stacked) false]
+        (while (not (.failed p))
+          (whitespace! (mut p))
+          (let [interval (= (peek p) #\{)
+                next (repetition! (mut p) id stacked)]
+            (when (= next id) (break))
+            (set! id next)
+            (set! stacked true)
+            (when (and (.pcre p)
+                       (or (not (.perl p))
+                           (.failed p)
+                           interval
+                           (= (.kind (Vec::at (.nodes p) id)) ATOMIC)
+                           (= (peek p) #\+)))
+              (break))))
+        (set! tail (link! (mut p) id tail))))
+    (node! (mut p) (Node :kind CONCAT :sub tail))))
+
+(defn expression! [(p (mut Parser)) (reset bool)] (-> i64)
+  (let [base (.next-group p)
+        first (sequence! (mut p))
+        (mut next) (.next-group p)
+        (mut tail) first]
+    (while (and (not (.failed p)) (eat! (mut p) #\|))
+      (when reset (set! (.next-group p) base))
+      (let [part (sequence! (mut p))]
+        (when (> (.next-group p) next) (set! next (.next-group p)))
+        (set! tail (link! (mut p) part tail))))
+    (set! (.next-group p) next)
+    (if (= first tail) first (node! (mut p) (Node :kind ALTERNATE :sub tail)))))
+
+;;; A fixed width in scalars, or -1 for variable-width expressions. Fixed
+;;; lookbehind can move directly to the only possible starting position.
+(defn fixed-width [(p (ref Parser)) (id i64)] (-> i64)
+  (block
+    :width
+      (let [n (get (.nodes p) id)]
+        (case (.kind n)
+          CHAR 1
+          DOT 1
+          CLASS 1
+          BACKREF -1
+          NEWLINE -1
+          GRAPHEME -1
+          ATOMIC (fixed-width p (.sub n))
+          GROUP (fixed-width p (.sub n))
+          REPEAT
+            (if (!= (.min n) (.max n))
+                -1
+                (let [w (fixed-width p (.sub n))]
+                  (if (or (< w 0) (> w 10000000)) -1 (* (.min n) w))))
+          CONCAT
+            (let [(mut total) 0
+                  (mut sub) (.sub n)]
+              (while (>= sub 0)
+                (let [w (fixed-width p sub)]
+                  (when (or (< w 0) (> total 10000000)) (return-from :width -1))
+                  (set! total (+ total w))
+                  (set! sub (.prev (Vec::at (.nodes p) sub)))))
+              total)
+          ALTERNATE
+            (let [head (.sub n)
+                  w (fixed-width p head)
+                  (mut sub) (.prev (Vec::at (.nodes p) head))]
+              (when (< w 0) (return-from :width -1))
+              (while (>= sub 0)
+                (when (!= w (fixed-width p sub)) (return-from :width -1))
+                (set! sub (.prev (Vec::at (.nodes p) sub))))
+              w)
+          0))))
+
+(defn emit! [(p (mut Parser)) (instruction Instruction)] (-> i64)
+  (let [id (Vec::len (.. p program code))]
+    (if (or (.failed p) (>= id 131072))
+        (do (set! (.failed p) true) 0)
+        (do (Vec::push! (mut (.. p program code)) instruction) id))))
+
+(defn fork [(high i64) (low i64) (reverse bool)] (-> Instruction)
+  (Instruction
+    :op SPLIT
+    :next (if reverse low high)
+    :arg (if reverse high low)))
+
+(defn repeat-code! [(p (mut Parser)) (n (ref Node)) (after i64)] (-> i64)
+  (let [(mut entry) after
+        (mut mandatory) (.min n)]
+    (if (< (.max n) 0)
+        (let [split (emit! (mut p) (Instruction :op SPLIT))
+              body (generate! (mut p) (.sub n) split)
+              (mut loop-entry) body]
+          ; A loop with a nullable body needs an explicit progress check
+          ; in the backtracking interpreter. The Pike VM deduplicates PCs.
+          (when (and (.. p program complex) (<= (fixed-width p (.sub n)) 0))
+            (let [slot (.. p program guards)]
+              (set! (.. p program guards) (+ slot 1))
+              (set! loop-entry
+                    (emit! (mut p)
+                           (Instruction
+                             :op GUARD
+                             :arg slot
+                             :next body)))))
+          ; Revisiting this split without consuming a scalar ends this
+          ; iteration. Preserve the exit independently of greedy priority.
+          (let [(mut branch) (fork loop-entry after (.lazy n))]
+            (set! (.extra branch) (+ 1 after))
+            (set! (mut (.. p program code)) split branch))
+          (if (and (> mandatory 0) (= body loop-entry))
+              (do (set! entry body) (set! mandatory (- mandatory 1)))
+              (set! entry split)))
+        (for i (range (.min n) (.max n))
+          (when (.failed p) (break))
+          (let [body (generate! (mut p) (.sub n) entry)]
+            (set! entry (emit! (mut p) (fork body after (.lazy n)))))))
+    (for i (range 0 mandatory)
+      (when (.failed p) (break))
+      (set! entry (generate! (mut p) (.sub n) entry)))
+    entry))
+
+(defn generate! [(p (mut Parser)) (id i64) (after i64)] (-> i64)
+  (block :entry
+    (set! (.fuel p) (- (.fuel p) 1))
+    (when (or (.failed p) (<= (.fuel p) 0))
+      (set! (.failed p) true)
+      (return-from :entry 0))
+    (let [n (get (.nodes p) id)
+          op (.kind n)]
+      (case op
+        EMPTY after
+        CONCAT
+          (let [(mut entry) after
+                (mut part) (.sub n)]
+            (while (and (>= part 0) (not (.failed p)))
+              (set! entry (generate! (mut p) part entry))
+              (set! part (.prev (Vec::at (.nodes p) part))))
+            entry)
+        ALTERNATE
+          (let [(mut entry) -1
+                (mut part) (.sub n)]
+            (while (and (>= part 0) (not (.failed p)))
+              (let [branch (generate! (mut p) part after)]
+                (set! entry (if (< entry 0) branch (emit! (mut p) (fork branch entry false)))))
+              (set! part (.prev (Vec::at (.nodes p) part))))
+            entry)
+        REPEAT (repeat-code! (mut p) n after)
+        GROUP
+          (let [slot (* 2 (.arg n))
+                end
+                  (emit! (mut p)
+                         (Instruction
+                           :op SAVE
+                           :arg (+ slot 1)
+                           :next after))
+                body (generate! (mut p) (.sub n) end)]
+            (emit! (mut p)
+                   (Instruction
+                     :op SAVE
+                     :arg slot
+                     :next body)))
+        LOOK
+          ; Nonnegative widths are exact, -1 denotes no bound, and
+          ; -2-N means a variable width with at most N scalars.
+          (let [body (generate! (mut p) (.sub n) 0)
+                width (fixed-width p (.sub n))
+                upper (.upper (Vec::at (.nodes p) (.sub n)))
+                distance (if (and (< width 0) (< upper unbounded)) (- -2 upper) width)]
+            (emit! (mut p)
+                   (Instruction
+                     :op LOOK
+                     :arg body
+                     :flags (.arg n)
+                     :extra distance
+                     :next after)))
+        ATOMIC
+          (let [body (generate! (mut p) (.sub n) 0)]
+            (emit! (mut p)
+                   (Instruction
+                     :op ATOMIC
+                     :arg body
+                     :next after)))
+        (emit! (mut p)
+               (Instruction
+                 :op op
+                 :arg (.arg n)
+                 :next after
+                 :flags (.flags n)))))))
+
+(defn append-char! [(s (mut Str)) (ch i64) (flags i64)] (-> void)
+  (if (!= (& flags BYTES) 0) (Str::push! (mut s) (cast u8 ch)) (c/append-rune! (mut s) ch)))
+
+;;; The leading literal permits skipping to candidate starts. An exact
+;;; literal needs no VM. Assertions may precede a prefix, but disqualify it
+;;; from being the complete match.
+(defn prefix! [(program (mut Program))] (-> void)
+  (let [(mut pc) (.entry program)
+        (mut exact) true]
+    (loop (let [inst (get (.code program) pc)
+                op (.op inst)]
+            (cond
+              (= op ACCEPT) (do (set! (.exact program) exact) (break))
+              ; An invalid UTF-8 sentinel represents a standalone byte.
+              ; A byte search could also find it inside a valid scalar.
+              (and (= op CHAR) (<= (.arg inst) 0x10ffff) (= (& (.flags inst) FOLD) 0))
+              (append-char! (mut (.prefix program)) (.arg inst) (.flags inst))
+              (or (= op START) (= op SAVE) (= op END) (= op BOUNDARY) (= op LOOK) (= op RESET))
+              (do
+                (set! exact false)
+                (when (and (= op START)
+                           (= (& (.flags inst) MULTI) 0)
+                           (= (Str::len (.prefix program)) 0))
+                  (set! (.anchored program) true)))
+              :else (break))
+            (set! pc (.next inst)))))
+  (io/append! (mut (.required program)) (.prefix program) 0 (Str::len (.prefix program))))
+
+;;; Instructions are emitted backwards, with ACCEPT at zero. Find a
+;;; prefix of that array in which every instruction steps to the preceding
+;;; PC and no branch from outside can jump over any part. If it begins
+;;; with a strict end assertion, its consuming positions are determined
+;;; by the end of the subject. A split or loop can only shrink this chain.
+(defn straight! [(p (mut Program))] (-> void)
+  (unless (or (.exact p) (.complex p))
+    (let [(mut limit) (.entry p)
+          (mut width) 0
+          (mut end) false]
+      (for pc (range 1 (Vec::len (.code p)))
+        (let [ins (Vec::at (.code p) pc)
+              op (.op ins)
+              next (.next ins)]
+          (when (or (= op SPLIT) (!= next (- pc 1)))
+            (when (< (- pc 1) limit) (set! limit (- pc 1)))
+            (when (< next limit) (set! limit next))
+            (when (and (= op SPLIT) (< (.arg ins) limit)) (set! limit (.arg ins))))))
+      (for pc (range 1 (+ limit 1))
+        (let [ins (Vec::at (.code p) pc)
+              op (.op ins)]
+          (cond
+            (and (>= op CHAR) (<= op CLASS)) (set! width (+ width 1))
+            (and (= op END) (= width 0) (= (.arg ins) 0) (= (& (.flags ins) MULTI) 0)) (set! end true)
+            :else 0)))
+      (when (= limit (.entry p)) (set! (.width p) width))
+      (when end (set! (.suffix p) limit))))
+  0)
+
+;;; Search can discard a line before launching any VM if a literal required
+;;; by every path is missing. Never extract across an optional branch or an
+;;; assertion that may be negative. The AST lists are reversed, as are the
+;;; bytes in a tentative ASCII run until it is committed.
+(defn consider! [(best (mut Str)) (run (mut Str))] (-> void)
+  (when (> (Str::len run) (Str::len best))
+    (io/clear! (mut best))
+    (for i (range 0 (Str::len run))
+      (Str::push! (mut best) (Str::byte run (- (Str::len run) i 1)))))
+  (io/clear! (mut run)))
+
+(defn required! [(nodes (ref (Vec Node))) (id i64) (best (mut Str))] (-> void)
+  (let [n (get nodes id)
+        op (.kind n)]
+    (cond
+      (= op CONCAT)
+      (let [(mut part) (.sub n)
+            (mut run) (Str::new)]
+        (while (>= part 0)
+          (let [child (get nodes part)]
+            (if (and (= (.kind child) CHAR) (< (.arg child) 128) (= (& (.flags child) FOLD) 0))
+                (Str::push! (mut run) (cast u8 (.arg child)))
+                (do
+                  (consider! (mut best) (mut run))
+                  (required! nodes part (mut best))))
+            (set! part (.prev child))))
+        (consider! (mut best) (mut run)))
+      (or (= op GROUP)
+          (= op ATOMIC)
+          (and (= op REPEAT) (> (.min n) 0))
+          (and (= op LOOK) (= (& (.arg n) 1) 0)))
+      (required! nodes (.sub n) (mut best)))))
+
+(defn alternatives! [(nodes (ref (Vec Node))) (id i64) (literals (mut (Vec Str)))] (-> void)
+  (let [root (get nodes id)]
+    (when (= (.kind root) ALTERNATE)
+      (let [(mut branch) (.sub root)
+            (mut valid) true]
+        (while (and valid (>= branch 0))
+          (let [(mut part) (.sub (Vec::at nodes branch))
+                (mut chars) (Vec::new [i64])
+                (mut text) (Str::new)]
+            (while (>= part 0)
+              (let [n (get nodes part)]
+                (when (or (!= (.kind n) CHAR) (> (.arg n) 0x10ffff) (!= (& (.flags n) FOLD) 0))
+                  (set! valid false)
+                  (break))
+                (Vec::push! (mut chars) part)
+                (set! part (.prev n))))
+            (when (= (Vec::len chars) 0) (set! valid false))
+            (for i (range 0 (Vec::len chars))
+              (let [n (get nodes (get chars (- (Vec::len chars) i 1)))]
+                (append-char! (mut text) (.arg n) (.flags n))))
+            (Vec::push! (mut literals) text)
+            (set! branch (.prev (Vec::at nodes branch)))))
+        (if valid
+            (for i (range 0 (/ (Vec::len literals) 2))
+              (Vec::swap! (mut literals) i (- (Vec::len literals) 1 i)))
+            (Vec::clear! (mut literals)))))))
+
+;;; In a quoted region, encode ASCII punctuation with byte escapes so
+;;; that quantifiers after the region still bind to the last quoted atom.
+;;; Leave all other backslash pairs together, including escaped delimiters.
+(defn source [(s (ref Str)) (pcre bool)] (-> Str)
+  (let [n (Str::len s)]
+    (if (or (not pcre) (= (io/find-byte s 0 n #\Q) n))
+        (Str::copy s)
+        (let [(mut out) (Str::new)
+              (mut i) 0
+              (mut quoted) false]
+          (while (< i n)
+            (let [ch (Str::byte s i)
+                  slash (and (= ch #\\) (< (+ i 1) n))]
+              (cond
+                (and slash (= (Str::byte s (+ i 1)) (if quoted #\E #\Q)))
+                (do (set! quoted (not quoted)) (set! i (+ i 1)))
+                (and (not quoted) slash) (do (io/append! (mut out) s i (+ i 2)) (set! i (+ i 1)))
+                (and quoted (< ch 128) (not (c/alpha? (cast i64 ch))) (not (c/digit? (cast i64 ch))))
+                (do
+                  (Str::push-text! (mut out) "\\x")
+                  (Str::push! (mut out) (nth "0123456789abcdef" (>> (cast i64 ch) 4)))
+                  (Str::push! (mut out) (nth "0123456789abcdef" (& (cast i64 ch) 15))))
+                :else (Str::push! (mut out) ch)))
+            (set! i (+ i 1)))
+          out))))
+
+;;; In the Perl dialect, Unicode word, property and grapheme operators
+;;; require scalar-sized dots even if their classifications are restricted
+;;; to ASCII. Plain byte-oriented patterns retain one-byte dots.
+(defn scalar-dots? [(p (ref Program))] (-> bool)
+  (block :required
+    (for i (range 0 (Vec::len (.code p)))
+      (let [inst (Vec::at (.code p) i)
+            op (.op inst)]
+        (when (or (= op GRAPHEME) (= op BOUNDARY) (!= (& (.flags inst) c/ASCII-CLASS) 0))
+          (return-from :required true))))
+    (for i (range 0 (Vec::len (.. p classes members)))
+      (let [kind (.kind (Vec::at (.. p classes members) i))]
+        (unless (or (= kind K-LITERAL) (= kind K-DIGIT-CHAR) (= kind K-SPACE-CHAR))
+          (return-from :required true))))
+    false))
+
+(defn scalar-dots! [(p (mut Program))] (-> void)
+  (when (and (!= (& (.flags p) c/PERL) 0)
+             (or (.mixed p) (!= (& (.flags p) BYTES) 0))
+             (scalar-dots? p))
+    (for i (range 0 (Vec::len (.code p)))
+      (let [(mut inst) (Vec::at-mut (mut (.code p)) i)]
+        (when (and (= (.op inst) DOT) (!= (& (.flags inst) BYTES) 0))
+          (set! (.flags inst) (& (.flags inst) (- -1 BYTES)))
+          (set! (.mixed p) true)
+          (set! (.complex p) true))))))
+
+;;; Inspect the expression before folding. The syntax determines which
+;;; uppercase characters are literals, group labels or comments. Failure
+;;; here leaves an extended expression to its own case policy.
+(defn smart-upper [(s (ref Str))] (-> (Option bool))
+  (let [(mut p)
+          (Parser
+            :s (Str::copy s)
+            :flags 0
+            :pcre false
+            :perl false
+            :ere false
+            :smart true
+            :program (Program))]
+    (Vec::push! (mut (.. p program names)) (Str::new))
+    (expression! (mut p) false)
+    (if (and (not (.failed p)) (= (.at p) (Str::len s)))
+        (Some (.sensitive p))
+        (None [bool]))))
+
+(defn parse [(s (ref Str))
+             (flags i64)
+             (posix bool)
+             (pcre bool)
+             (word bool)
+             (line bool)
+             (scalar-only bool)]
+  (-> (Option Program))
+  (let [(mut p)
+          (Parser
+            :s (source s pcre)
+            :flags flags
+            :pcre pcre
+            :scalar-only scalar-only
+            :perl (!= (& flags c/PERL) 0)
+            :ere (!= (& flags c/POSIX) 0)
+            :program (Program :flags flags :posix posix))]
+    (Vec::push! (mut (.. p program names)) (Str::new))
+    (let [root (expression! (mut p) false)]
+      (when (and (not (.failed p)) (= (.at p) (Str::len (.s p))))
+        (emit! (mut p) (Instruction :op ACCEPT))
+        (let [after
+                (cond
+                  line (emit! (mut p) (Instruction :op END :flags flags))
+                  word
+                  (emit! (mut p)
+                         (Instruction
+                           :op BOUNDARY
+                           :arg 5
+                           :flags flags))
+                  :else 0)
+              body (generate! (mut p) root after)
+              start
+                (cond
+                  line
+                  (emit! (mut p)
+                         (Instruction
+                           :op START
+                           :flags flags
+                           :next body))
+                  word
+                  (emit! (mut p)
+                         (Instruction
+                           :op BOUNDARY
+                           :arg 4
+                           :flags flags
+                           :next body))
+                  :else body)]
+          (set! (.. p program entry) start))
+        (unless (.failed p)
+          (prefix! (mut (.program p)))
+          (scalar-dots! (mut (.program p)))
+          (straight! (mut (.program p)))
+          (required! (.nodes p) root (mut (.. p program required)))
+          (set! (.. p program prefix-probe) (literal/prepare (.. p program prefix)))
+          (set! (.. p program required-probe) (literal/prepare (.. p program required)))
+          (unless (or word line)
+            (alternatives! (.nodes p) root (mut (.. p program literals))))))
+      (if (or (.failed p) (!= (.at p) (Str::len (.s p))))
+          (None [Program])
+          (Some (.program p))))))

@@ -1,0 +1,355 @@
+;;; cfd, a parallel file finder in safe Coil.
+(module race.cfd)
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [borrow replace!])
+(import "safe.thread" :use [spawn Task])
+(import "safe.sync" :use [Arc Mutex with-lock])
+(import "coil.primitive" :as primitive)
+(import "race.io" :as io)
+(import "race.darwin" :as dar)
+(import "race.walk" :as walk :use [Job Plan Visitor Continue Prune Stop])
+(import "race.jobs" :as jobs :use [Jobs])
+(import "race.entry" :as ent)
+(import "race.fdargs" :as args :use [Options fail])
+(import "race.fdmatch" :as fm :use [Matcher])
+(import "race.fdindex" :as idx)
+(import "race.fdexec" :as cmd :use [Batch])
+
+(defstruct Report [(hits i64 :default 0) (failed bool :default false) (searched bool :default true)])
+
+(defstruct Root
+  [(options (Arc Options))
+   (plan Plan)
+   (absolute Str)
+   (base i64)
+   (limit i64)
+   (writer (Mutex bool))])
+
+(defstruct Finder
+  [(root (Arc Root))
+   (matcher Matcher)
+   (full Str :default (Str::new))
+   (output Str :default (Str::new))
+   (exec Batch)
+   (report Report :default (Report))])
+
+;;; Hold the output lock across short writes too. A path longer than a
+;;; pipe's atomic write limit must still appear as a single record.
+(defn flush! [(root (ref Root)) (out (mut Str))] (-> bool)
+  (let [ok
+          (or (= (Str::len out) 0)
+              (with-lock (.writer root)
+                         working
+                         (when working (set! working (io/write! 1 out)))
+                         (primitive/load working)))]
+    (io/clear! (mut out))
+    ok))
+
+(defn emit! [(out (mut Str))
+             (o (ref Options))
+             (path (ref Str))
+             (start i64)
+             (lo i64)
+             (hi i64)
+             (dir bool)] (-> void)
+  (let [n (Str::len path)]
+    (if (and (.color o) (>= lo start) (> hi lo) (<= hi n))
+        (do
+          (io/append! (mut out) path start lo)
+          (Str::push! (mut out) 27)
+          (Str::push-text! (mut out) "[1;32m")
+          (io/append! (mut out) path lo hi)
+          (Str::push! (mut out) 27)
+          (Str::push-text! (mut out) "[0m")
+          (io/append! (mut out) path hi n))
+        (io/append! (mut out) path start n))
+    (when dir (Str::push! (mut out) 47))
+    (Str::push! (mut out) (if (.zero o) 0 10))))
+
+(defn send! [(root (ref Root))
+             (output (mut Str))
+             (batch (mut Batch))
+             (m (ref Matcher))
+             (path (ref Str))
+             (start i64)
+             (shift i64)
+             (dir bool)] (-> bool)
+  (let [o (Arc::get (.options root))]
+    (if (> (Vec::len (.command o)) 0)
+        (do (cmd/add! (mut batch) (.command o) path start (.batch o)) true)
+        (do
+          (emit! (mut output)
+                 o
+                 path
+                 start
+                 (+ (.start m) shift)
+                 (+ (.end m) shift)
+                 dir)
+          (or (< (Str::len output) 65536) (flush! root (mut output)))))))
+
+(defn selected! [(m (mut Matcher))
+                 (o (ref Options))
+                 (s (ref Str))
+                 (start i64)
+                 (end i64)
+                 (depth i64)
+                 (a (ref ent/Attr))] (-> bool)
+  (and (fm/selected? o s start end depth a)
+       (or (.full o) (= (Vec::len (.tests m)) 0) (fm/matches! (mut m) s start end))))
+
+(defn candidate! [(v (mut Finder)) (path (ref Str)) (base i64) (depth i64) (a (ref ent/Attr))]
+  (-> i64)
+  (block
+    :action
+      (let [root (Arc::get (.root v))
+            o (Arc::get (.options root))
+            dir (= (.kind a) ent/Folder)
+            need-absolute (or (.full o) (.absolute o))]
+        (when (and (> (Vec::len (.exclude o)) 0)
+                   (fm/excluded? (.exclude o) path (.base root) base dir))
+          (return-from :action Prune))
+        ; The walker already checked leaf names before assembling the path.
+        (when (and (or dir (.tracked o))
+                   (not (selected! (mut (.matcher v)) o path base (Str::len path) depth a)))
+          (return-from :action Continue))
+        (when (and (= (.kind a) ent/Link) (not (fm/allowed-link? o path)))
+          (return-from :action Continue))
+        (when need-absolute
+          (io/truncate! (mut (.full v)) (Str::len (.absolute root)))
+          (io/append! (mut (.full v)) path (.base root) (Str::len path)))
+        (when (and (.full o)
+                   (> (Vec::len (.tests (.matcher v))) 0)
+                   (not (fm/matches! (mut (.matcher v)) (.full v) 0 (Str::len (.full v)))))
+          (return-from :action Continue))
+        (set! (.hits (.report v)) (+ 1 (.hits (.report v))))
+        (when (.quiet o) (return-from :action Stop))
+        (let [diff (- (Str::len (.absolute root)) (.base root))
+              shift
+                (+ (if (.full o) 0 base)
+                   (cond (= (.full o) (.absolute o)) 0 (.absolute o) diff :else (- 0 diff)))
+              begin
+                (if (and (.strip o)
+                         (>= base 2)
+                         (ent/same? path 0 2 "./")
+                         (!= (Str::byte path 2) 45))
+                    2
+                    0)
+              sent
+                (if (.absolute o)
+                    (send! root
+                           (mut (.output v))
+                           (mut (.exec v))
+                           (.matcher v)
+                           (.full v)
+                           0
+                           shift
+                           dir)
+                    (send! root
+                           (mut (.output v))
+                           (mut (.exec v))
+                           (.matcher v)
+                           path
+                           begin
+                           shift
+                           dir))]
+          (unless sent
+            (set! (.failed (.report v)) true)
+            (return-from :action Stop)))
+        (cond
+          (and (> (.limit root) 0) (>= (.hits (.report v)) (.limit root))) Stop
+          (.prune o) Prune
+          :else Continue))))
+
+(impl Visitor Finder
+  (leaf! [(v (mut Finder)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref ent/Attr))] (-> bool)
+    (let [o (Arc::get (.options (Arc::get (.root v))))]
+      (selected! (mut (.matcher v)) o s start end depth a)))
+  (issue! [(v (mut Finder)) (path (ref Str)) (depth i64)] (-> void)
+    (when (= depth 0) (set! (.searched (.report v)) false))
+    (when (or (= depth 0) (.errors (Arc::get (.options (Arc::get (.root v))))))
+      (io/write! 2 (str-of "cfd: cannot traverse {}\n" path)))
+    0)
+  (visit! [(v (mut Finder))
+           (path (ref Str))
+           (base i64)
+           (depth i64)
+           (a (ref ent/Attr))
+           (directory (ref dar/Directory))] (-> i64)
+    (candidate! (mut v) path base depth a)))
+
+;;; Each root has a fresh matcher and path prefix. Command batches belong
+;;; to the invocation. Transfer the pending names and failure status into
+;;; the visitor for this root, then return them even after a walk error.
+(defn finder! [(shared (Arc Root)) (pending (mut Batch))] (-> Finder)
+  (let [full (clone (.absolute (Arc::get shared)))
+        (mut matcher) (Matcher)]
+    (fm/compile! (mut matcher) (Arc::get (.options (Arc::get shared))))
+    (Finder
+      :full full
+      :matcher matcher
+      :root shared
+      :exec (replace! (mut pending) (Batch)))))
+
+(defn finish! [(v (mut Finder)) (pending (mut Batch))] (-> Report)
+  (unless (flush! (Arc::get (.root v)) (mut (.output v)))
+    (set! (.failed (.report v)) true))
+  (set! (mut pending) (replace! (mut (.exec v)) (Batch)))
+  (.report v))
+
+(defn scan! [(shared (Arc Root)) (queue (Jobs Job)) (pending (mut Batch))] (-> Report)
+  (let [plan (.plan (Arc::get shared))
+        (mut v) (finder! shared (mut pending))]
+    (walk/run! (mut v) queue plan)
+    (finish! (mut v) (mut pending))))
+
+(defn worker [(shared (Arc Root)) (queue (Jobs Job))] (-> Report)
+  ; Commands always run on the calling thread. A background visitor
+  ; never needs to carry arguments into a subsequent root.
+  (let [(mut local) (Batch)]
+    (scan! shared queue (mut local))))
+
+(defn parallel! [(shared (ref (Arc Root))) (first Job) (pending (mut Batch))] (-> Report)
+  (let [root (Arc::get shared)
+        o (Arc::get (.options root))
+        requested (.jobs (.search o))
+        available (jobs/workers requested)
+        ; Name-only walks saturate directory enumeration early. A worker
+        ; waiting for file attributes can overlap other directory scans.
+        n
+          (cond
+            (or (.quiet o) (> (.max o) 0) (> (Vec::len (.command o)) 0)) 1
+            (> requested 0) requested
+            (= (.layout (.plan root)) ent/Names) (if (> available 6) 6 available)
+            :else
+            (let [readers (+ available (/ available 2))]
+              (if (> readers 20) 20 readers)))
+        queue (Jobs::start first n)
+        (mut tasks) (Vec::new [(Task Report)])]
+    (for i (range 1 n)
+      (Vec::push! (mut tasks) (spawn (worker (Arc::clone shared) (Jobs::clone queue)))))
+    (let [(mut total) (scan! (Arc::clone shared) queue (mut pending))]
+      (loop (match (Vec::pop! (mut tasks))
+              (None [] (break))
+              (Some [t]
+                    (let [r (Task::join t)]
+                      (set! (.hits total) (+ (.hits total) (.hits r)))
+                      (when (.failed r) (set! (.failed total) true))
+                      (unless (.searched r) (set! (.searched total) false))))))
+      total)))
+
+;;; The index includes deleted entries. Only filters on present metadata
+;;; need a stat call. Depth, hidden and exclusion rules apply to each parent.
+(defn tracked-row! [(v (mut Finder)) (s (ref Str)) (k i64) (scratch (mut Str))] (-> i64)
+  (block
+    :action
+      (let [root (Arc::get (.root v))
+            o (Arc::get (.options root))
+            first (.base root)
+            end (Str::len s)
+            (mut base) first
+            (mut depth) 1]
+        (loop (when (and (not (.hidden (.search o))) (= (Str::byte s base) 46))
+                (return-from :action Continue))
+          (let [slash (io/find-byte s base end 47)]
+            (when (= slash end) (break))
+            (when (and (> (Vec::len (.exclude o)) 0)
+                       (fm/excluded? (.exclude o) (ent/copy-range s 0 slash) first base true))
+              (return-from :action Continue))
+            (set! base (+ slash 1))
+            (set! depth (+ depth 1))))
+        (when (and (>= (.depth (.search o)) 0) (> depth (.depth (.search o))))
+          (return-from :action Continue))
+        (let [layout (.layout (.plan root))
+              (mut a)
+                (if (= layout ent/Names)
+                    (ent/Attr :kind k)
+                    (ent/stat! (mut scratch) s layout false))]
+          (when (= (.kind a) 0) (return-from :action Continue))
+          (set! (.kind a) k)
+          (candidate! (mut v) s base depth a)))))
+
+(defn tracked! [(shared (ref (Arc Root)))
+                (absolute (ref Str))
+                (prefix (ref Str))
+                (pending (mut Batch))] (-> Report)
+  (match (idx/open absolute)
+    (Err [msg] (fail msg 1) (Report :searched false))
+    (Ok [index]
+        (let [(mut it) index
+              (mut v) (finder! (Arc::clone shared) (mut pending))
+              (mut scratch) (dar/buffer 4096)
+              (mut path) (clone prefix)
+              from (Str::len (.prefix it))]
+          (loop (let [kind (idx/next! (mut it))]
+                  (when (= kind 0) (break))
+                  (when (< kind 0)
+                    (fail (Str::from "invalid or unsupported Git index") 1)
+                    (set! (.failed (.report v)) true)
+                    (break))
+                  (io/truncate! (mut path) (Str::len prefix))
+                  (io/append! (mut path) (.name it) from (Str::len (.name it)))
+                  (when (= (tracked-row! (mut v) path kind (mut scratch)) Stop) (break))))
+          (finish! (mut v) (mut pending))))))
+
+(defn search! [(config (ref (Arc Options)))
+               (root (ref Str))
+               (limit i64)
+               (pending (mut Batch))] (-> Report)
+  (let [o (Arc::get config)
+        plan
+          (Plan
+            :search (.search o)
+            :grep false
+            :layout (args/layout o))]
+    (match (dar/absolute root)
+      (None [] (fail (str-of "{}: no such path" root) 1) (Report :searched false))
+      (Some [absolute]
+            (let [(mut prefix) (clone root)
+                  (mut real) (clone absolute)]
+              (ent/slash! (mut prefix))
+              (ent/slash! (mut real))
+              (let [shared
+                      (Arc::new (Root
+                                  :options (Arc::clone config)
+                                  :plan plan
+                                  :absolute real
+                                  :base (Str::len prefix)
+                                  :limit limit
+                                  :writer (Mutex::new true)))]
+                (if (.tracked o)
+                    (tracked! shared absolute prefix (mut pending))
+                    (match (walk/start root plan (Vec::new [Str]))
+                      (Some [first] (parallel! shared first (mut pending)))
+                      (None [] (fail (str-of "{}: not a directory" root) 1) (Report :searched false))))))))))
+
+(defn execute [(config (Arc Options))] (-> i64)
+  (block
+    :status
+      (let [o (Arc::get config)
+            (mut check) (Matcher)
+            (mut pending) (Batch)
+            (mut searched) false
+            (mut failed) false
+            (mut remaining) (.max o)]
+        (when (and (> (Str::len (.base o)) 0) (not (dar/change-dir! (.base o))))
+          (return-from :status (fail (str-of "cannot change directory to {}" (.base o)) 1)))
+        (unless (cmd/valid? (.command o) (.batch o))
+          (return-from :status (fail (Str::from "use one placeholder argument in --exec-batch") 2)))
+        (unless (fm/compile! (mut check) o)
+          (return-from :status (fail (Str::from "invalid regular expression") 2)))
+        (for i (range 0 (Vec::len (.roots o)))
+          (let [r (search! config (Vec::at (.roots o) i) remaining (mut pending))]
+            (when (.searched r) (set! searched true))
+            (when (.failed r) (set! failed true))
+            (when (and (.quiet o) (> (.hits r) 0)) (return-from :status 0))
+            (when (> remaining 0)
+              (set! remaining (- remaining (.hits r)))
+              (when (<= remaining 0) (return-from :status (if failed 1 0))))))
+        (cmd/finish! (mut pending) (.command o))
+        (if (or failed (.failed pending) (not searched) (.quiet o)) 1 0))))
+
+(defn main [] (-> i64)
+  (let [(mut options) (Options)
+        status (args/parse! (mut options) (io/args))]
+    (if (>= status 0) status (execute (Arc::new options)))))

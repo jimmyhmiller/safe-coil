@@ -1,0 +1,369 @@
+;;; Recognize record-local operations after BEGIN. A plan may only read
+;;; constant separators, literal positions and the current record. Unsupported
+;;; expressions and side effects are left to the full evaluator.
+(module race.awkplan)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "race.io" :as io)
+(import "race.regex" :as rx)
+(import "race.awksearch" :as search)
+(import "race.awkparse" :use *)
+(import "race.awktext" :as tx)
+(import "race.awkvalue" :as v)
+(import "race.awkstate" :as st :use [Machine])
+(import "race.awkformat" :as fmt)
+(import "race.awkpattern" :as re)
+
+(const reject 0)
+
+(const count-only 1)
+
+(const project 2)
+
+(const add 3)
+
+(const group 4)
+
+(const words 5)
+
+(const substitute 6)
+
+(defstruct Condition [(op i64) (field i64) (numeric bool) (number f64) (text Str)])
+
+(defstruct Piece [(field i64) (literal Str) (format fmt/Spec)])
+
+(defstruct Update
+  [(slot i64 :default -1)
+   (key i64 :default -1)
+   (field i64 :default -1)
+   (delta f64 :default 1.0)])
+
+(defstruct Plan
+  [(mode i64 :default reject)
+   (sep u8 :default 32)
+   (ending bool :default false)
+   (conditions (Vec Condition) :default (Vec::new [Condition]))
+   (pieces (Vec Piece) :default (Vec::new [Piece]))
+   (tail Str :default (Str::new))
+   (pattern i64 :default -1)
+   (inverted bool :default false)
+   (first Update :default (Update))
+   (second Update :default (Update))
+   (counter i64 :default -1)
+   (subst-regex i64 :default -1)
+   (replacement Str :default (Str::new))
+   (print-after bool :default false)
+   (filter search/Search :default (search/Search))
+   (literal search/Search :default (search/Search))
+   (expanded Str :default (Str::new))])
+
+(defn fixed-field [(pg (ref Program)) (id i64)] (-> i64)
+  (let [field (node pg id)]
+    (if (!= (.op field) 36)
+        -1
+        (let [value (node pg (.a field))]
+          (if (= (.op value) numeric)
+              (let [n (tx/as-int (get (.numbers pg) (.a value)))]
+                (if (and (>= n 0) (<= n re/field-limit)) n -1))
+              -1)))))
+
+(defn single [(pg (ref Program)) (id i64)] (-> i64)
+  (let [n (node pg id)]
+    (if (and (= (.op n) link) (= (.b n) 0)) (.a n) id)))
+
+(defn condition! [(plan (mut Plan)) (pg (ref Program)) (m (ref Machine)) (id i64)] (-> bool)
+  (let [n (node pg id)
+        op (.op n)
+        a (.a n)
+        b (.b n)]
+    (cond
+      (= id 0) true
+      (= op logical-and) (and (condition! (mut plan) pg m a) (condition! (mut plan) pg m b))
+      (or (= op regexp)
+          (and (= op 33) (= (.op (node pg a)) regexp))
+          (and (or (= op 126) (= op nomatch)) (= (fixed-field pg a) 0) (= (.op (node pg b)) regexp)))
+      (if (>= (.pattern plan) 0)
+          false
+          (let [index (cond (= op regexp) id (= op 33) a :else b)]
+            (set! (.pattern plan) (get (.literals (.patterns m)) (.a (node pg index))))
+            (set! (.inverted plan) (or (= op 33) (= op nomatch)))
+            true))
+      (comparison? op)
+      (let [forward (>= (fixed-field pg a) 0)
+            field (fixed-field pg (if forward a b))
+            rhs (node pg (if forward b a))]
+        (if (or (< field 0) (and (!= (.op rhs) quoted) (!= (.op rhs) numeric)))
+            false
+            (let [number? (= (.op rhs) numeric)
+                  x (if number? (get (.numbers pg) (.a rhs)) 0.0)
+                  text
+                    (if number?
+                        (st/stringify m (v/num x))
+                        (Str::copy (Vec::at (.literals pg) (.a rhs))))]
+              (Vec::push! (mut (.conditions plan))
+                          (Condition
+                            :op (if forward op (reverse-comparison op))
+                            :field field
+                            :numeric number?
+                            :number x
+                            :text text))
+              true)))
+      :else false)))
+
+(defn piece! [(plan (mut Plan)) (id i64) (literal Str) (spec fmt/Spec)] (-> void)
+  (Vec::push! (mut (.pieces plan))
+              (Piece
+                :field id
+                :literal literal
+                :format spec)))
+
+(defn projection! [(plan (mut Plan)) (pg (ref Program)) (m (ref Machine)) (args i64)] (-> bool)
+  (block
+    :ok
+      (let [(mut at) args
+            (mut literal) (Str::new)]
+        (when (= at 0) (piece! (mut plan) 0 (Str::new) (fmt/plain 115 -1)))
+        (while (!= at 0)
+          (when (!= at args) (Str::append! (mut literal) (st/special m v-ofs)))
+          (let [entry (node pg at)
+                x (node pg (.a entry))
+                id (fixed-field pg (.a entry))]
+            (cond
+              (>= id 0)
+              (do
+                (piece! (mut plan) id (Str::copy literal) (fmt/plain 115 -1))
+                (io/clear! (mut literal)))
+              (= (.op x) quoted) (Str::append! (mut literal) (Vec::at (.literals pg) (.a x)))
+              (= (.op x) numeric)
+              (fmt/add-default! (mut literal) (get (.numbers pg) (.a x)) (st/special m v-ofmt) (.utf m))
+              :else (return-from :ok false))
+            (set! at (.b entry))))
+        (Str::append! (mut literal) (st/special m v-ors))
+        (set! (.tail plan) literal)
+        true)))
+
+(defn formatted! [(plan (mut Plan)) (pg (ref Program)) (args i64)] (-> bool)
+  (block
+    :ok
+      (let [header (node pg args)
+            fmt-node (node pg (.a header))]
+        (unless (= (.op fmt-node) quoted) (return-from :ok false))
+        (let [s (Vec::at (.literals pg) (.a fmt-node))
+              n (Str::len s)
+              (mut pos) 0
+              (mut at) (.b header)
+              (mut literal) (Str::new)]
+          (while (< pos n)
+            (let [mark (io/find-byte s pos n 37)]
+              (io/append! (mut literal) s pos mark)
+              (when (= mark n) (break))
+              (if (or (= (+ mark 1) n) (= (tx/byte-at s (+ mark 1)) 37))
+                  (do (Str::push! (mut literal) 37) (set! pos (+ 2 mark)))
+                  (let [f (fmt/spec s (+ mark 1))
+                        entry (node pg at)
+                        id (fixed-field pg (.a entry))]
+                    (unless (and (>= id 0)
+                                 (>= (.width f) 0)
+                                 (<= (.width f) fmt/max-width)
+                                 (>= (.prec f) -1)
+                                 (<= (.prec f) fmt/max-width)
+                                 (or (= (.verb f) 115) (fmt/numeric-verb? (.verb f))))
+                      (return-from :ok false))
+                    (piece! (mut plan) id (Str::copy literal) f)
+                    (io/clear! (mut literal))
+                    (set! pos (.end f))
+                    (set! at (.b entry))))))
+          (set! (.tail plan) literal)
+          (= at 0)))))
+
+(defn valid-slot? [(pg (ref Program)) (slot i64)] (-> bool)
+  (and (>= slot user-slot) (not (get (.array pg) slot))))
+
+;;; Independent reductions may update either one scalar or one entry of an
+;;; associative array. An array group uses a common field as its key.
+(defn update [(pg (ref Program)) (m (ref Machine)) (statement i64)] (-> Update)
+  (block
+    :done
+      (let [stmt (node pg statement)]
+        (unless (= (.op stmt) expr-stmt) (return-from :done (Update)))
+        (let [op (.op (node pg (.a stmt)))]
+          (unless (or (= op inc) (= op post-inc) (= op dec) (= op post-dec) (= op add-eq) (= op sub-eq))
+            (return-from :done (Update))))
+        (let [expr (node pg (.a stmt))
+              op (.op expr)
+              target (node pg (.a expr))
+              slot (.a target)
+              (mut key) -1
+              (mut field) -1
+              (mut delta) 1.0]
+          (cond
+            (= (.op target) ident) (unless (valid-slot? pg slot) (return-from :done (Update)))
+            (= (.op target) subscript)
+            (let [args (node pg (.b target))]
+              (unless (and (>= slot user-slot) (= (.b args) 0) (= (Map::len (st/table m slot)) 0))
+                (return-from :done (Update)))
+              (set! key (fixed-field pg (.a args)))
+              (when (< key 0) (return-from :done (Update))))
+            :else (return-from :done (Update)))
+          (cond
+            (or (= op inc) (= op post-inc)) 0
+            (or (= op dec) (= op post-dec)) (set! delta -1.0)
+            (or (= op add-eq) (= op sub-eq))
+            (let [rhs (node pg (.b expr))]
+              (if (= (.op rhs) numeric)
+                  (set! delta (get (.numbers pg) (.a rhs)))
+                  (do
+                    (set! field (fixed-field pg (.b expr)))
+                    (when (< field 0) (return-from :done (Update)))))
+              (when (= op sub-eq) (set! delta (- delta))))
+            :else (return-from :done (Update)))
+          (Update
+            :slot slot
+            :key key
+            :field field
+            :delta delta)))))
+
+;;; A complete induction from 1 through NF whose only effect is counting
+;;; occurrences of the current field. The final loop index is still visible.
+(defn word-loop! [(plan (mut Plan)) (pg (ref Program)) (m (ref Machine)) (stmt Node)] (-> bool)
+  (block :ok
+    (let [init (node pg (.a stmt))
+          test (node pg (.b stmt))
+          step (node pg (.c stmt))]
+      (unless (and (= (.op init) 61) (= (.op test) le) (or (= (.op step) inc) (= (.op step) post-inc)))
+        (return-from :ok false)))
+    (let [init (node pg (.a stmt))
+          i (node pg (.a init))
+          start (node pg (.b init))
+          test (node pg (.b stmt))
+          lhs (node pg (.a test))
+          rhs (node pg (.b test))
+          step (node pg (.c stmt))
+          arg (node pg (.a step))
+          body (node pg (single pg (.d stmt)))]
+      (unless (and (= (.op init) 61)
+                   (= (.op i) ident)
+                   (valid-slot? pg (.a i))
+                   (= (.op start) numeric)
+                   (= (get (.numbers pg) (.a start)) 1.0)
+                   (= (.op test) le)
+                   (= (.op lhs) ident)
+                   (= (.a lhs) (.a i))
+                   (= (.op rhs) ident)
+                   (= (.a rhs) v-nf)
+                   (or (= (.op step) inc) (= (.op step) post-inc))
+                   (= (.op arg) ident)
+                   (= (.a arg) (.a i))
+                   (= (.op body) expr-stmt))
+        (return-from :ok false))
+      (let [op (.op (node pg (.a body)))]
+        (unless (or (= op inc) (= op post-inc)) (return-from :ok false)))
+      (let [bump (node pg (.a body))
+            target (node pg (.a bump))]
+        (unless (and (or (= (.op bump) inc) (= (.op bump) post-inc))
+                     (= (.op target) subscript)
+                     (>= (.a target) user-slot)
+                     (= (Map::len (st/table m (.a target))) 0))
+          (return-from :ok false))
+        (let [keys (node pg (.b target))
+              field (node pg (.a keys))]
+          (unless (and (= (.b keys) 0) (= (.op field) 36)) (return-from :ok false))
+          (let [index (node pg (.a field))]
+            (unless (and (= (.op index) ident) (= (.a index) (.a i))) (return-from :ok false))))
+        (set! (.counter plan) (.a i))
+        (set! (.first plan) (Update :slot (.a target)))
+        true))))
+
+(defn substitution! [(plan (mut Plan))
+                     (pg (ref Program))
+                     (m (ref Machine))
+                     (first i64)
+                     (second i64)] (-> bool)
+  (block
+    :ok
+      (let [stmt (node pg first)
+            out (node pg second)]
+        (unless (= (.op stmt) expr-stmt) (return-from :ok false))
+        (let [expr (node pg (.a stmt))]
+          (unless (= (.op expr) fn-gsub) (return-from :ok false))
+          (let [args (.a expr)
+                pattern (node pg (arg pg args 0))
+                repl (node pg (arg pg args 1))
+                target (arg pg args 2)]
+            (unless (and (= (.op pattern) regexp)
+                         (= (.op repl) quoted)
+                         (or (= target 0) (= (fixed-field pg target) 0))
+                         (or (= second 0)
+                             (and (= (.op out) k-print)
+                                  (= (.b out) 0)
+                                  (or (= (.a out) 0)
+                                      (and (= (list-size pg (.a out)) 1)
+                                           (= (fixed-field pg (arg pg (.a out) 0)) 0))))))
+              (return-from :ok false))
+            (set! (.subst-regex plan) (get (.literals (.patterns m)) (.a pattern)))
+            (set! (.replacement plan) (Str::copy (Vec::at (.literals pg) (.a repl))))
+            (set! (.print-after plan) (!= second 0))
+            true)))))
+
+(defn form! [(plan (mut Plan)) (pg (ref Program)) (m (ref Machine))] (-> i64)
+  (block :mode
+    (unless (io/eq? (st/special m v-rs) "\n") (return-from :mode reject))
+    (when (= (len (.rules pg)) 0) (return-from :mode count-only))
+    (unless (and (= (len (.rules pg)) 1) (= (Str::len (st/special m v-fs)) 1))
+      (return-from :mode reject))
+    (set! (.sep plan) (Str::byte (st/special m v-fs) 0))
+    (let [rule (get (.rules pg) 0)]
+      (when (!= (.stop rule) 0) (return-from :mode reject))
+      (unless (condition! (mut plan) pg m (.start rule)) (return-from :mode reject))
+      (let [body (single pg (.body rule))
+            stmt (node pg body)]
+        (when (= body 0) (return-from :mode count-only))
+        (when (and (or (= (.op stmt) k-print) (= (.op stmt) k-printf)) (= (.b stmt) 0))
+          (let [ok
+                  (if (= (.op stmt) k-print)
+                      (projection! (mut plan) pg m (.a stmt))
+                      (formatted! (mut plan) pg (.a stmt)))]
+            (return-from :mode (if ok project reject))))
+        (when (and (= (.op stmt) k-for) (word-loop! (mut plan) pg m stmt))
+          (return-from :mode words))
+        (let [pair (= (.op stmt) link)
+              first (if pair (.a stmt) body)
+              rest (if pair (.b stmt) 0)
+              second (single pg rest)]
+          (when (and pair (= (.op (node pg second)) link)) (return-from :mode reject))
+          (when (substitution! (mut plan) pg m first second) (return-from :mode substitute))
+          (let [left (update pg m first)
+                right (update pg m second)]
+            (unless (and (>= (.slot left) 0)
+                         (or (= second 0)
+                             (and (>= (.slot right) 0)
+                                  (!= (.slot left) (.slot right))
+                                  (= (.key left) (.key right)))))
+              (return-from :mode reject))
+            (set! (.first plan) left)
+            (set! (.second plan) right)
+            (if (>= (.key left) 0) group add)))))))
+
+(defn build [(pg (ref Program)) (m (ref Machine))] (-> Plan)
+  ;; The recognized record actions cannot read NR or FNR. If no END
+  ;; block exists, a whole-buffer operator need not count line endings.
+  (let [(mut plan) (Plan :ending (> (len (.end pg)) 0))
+        mode (form! (mut plan) pg m)]
+    (set! (.mode plan) mode)
+    (when (>= (.pattern plan) 0)
+      (set! (.filter plan) (search/compile (Vec::at (.compiled (.patterns m)) (.pattern plan)))))
+    (when (and (= mode substitute)
+               (< (.pattern plan) 0)
+               (= (len (.conditions plan)) 0)
+               (io/eq? (st/special m v-ors) "\n"))
+      (let [regex (Vec::at (.compiled (.patterns m)) (.subst-regex plan))]
+        (when (rx/literal? regex)
+          (let [s (rx/required regex)
+                n (Str::len s)]
+            (when (and (> n 0)
+                       (= (io/find-byte s 0 n 10) n)
+                       (or (not (.utf m)) (tx/valid-utf8? s)))
+              (set! (.literal plan) (search/literal s))
+              (re/expansion! (mut (.expanded plan)) (.replacement plan) s 0 n (.strict m)))))))
+    plan))

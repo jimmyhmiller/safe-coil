@@ -1,0 +1,104 @@
+;;; A packed-pair substring prefilter. Two checked, staggered loads compare
+;;; sixteen possible starts at once. The needle still has to be verified at
+;;; each candidate unless the pair already covers every byte.
+(module race.regexliteral)
+
+(export Probe prepare find)
+
+(import "safe.str" :use [Str])
+(import "race.io" :as io)
+(import "race.bytebits" :use [bitmap nibbles])
+(import "coil.simd" :as v)
+(import "coil.primitive" :as primitive)
+
+(defstruct Probe [(a i64 :default 0) (b i64 :default 0)])
+
+(defn prepare [(s (ref Str))] (-> Probe)
+  (let [n (Str::len s)]
+    (if (< n 2)
+        (Probe)
+        (let [(mut a) 0
+              (mut b) (- n 1)]
+          ; When the literal has leading and trailing padding, probe the
+          ; non-space bytes. Otherwise prefer distant, distinct bytes.
+          (while (and (< (+ a 1) b) (<= (Str::byte s a) 32)) (set! a (+ a 1)))
+          (while (and (> b (+ a 1))
+                      (or (<= (Str::byte s b) 32)
+                          (= (Str::byte s b) (Str::byte s a))))
+            (set! b (- b 1)))
+          (Probe :a a :b b)))))
+
+(defn mask :inline (Always) [(s (ref Str))
+                             (i i64)
+                             (p (ref Probe))
+                             (left (vec u8 16))
+                             (right (vec u8 16))] (-> (mask 16))
+  (v/vand (v/v= (io/bytes16 s (+ i (.a p))) left)
+          (v/v= (io/bytes16 s (+ i (.b p))) right)))
+
+(defn verify? :inline (Always) [(s (ref Str)) (at i64) (target (ref Str)) (p (ref Probe))] (-> bool)
+  (block
+    :confirmed
+      (let [n (Str::len target)]
+        (when (= n 2) (return-from :confirmed true))
+        (when (= n 3)
+          (let [index (- 3 (.a p) (.b p))]
+            (return-from :confirmed (= (Str::byte s (+ at index)) (Str::byte target index)))))
+        (let [(mut i) 0]
+          (while (<= (+ i 8) n)
+            (when (!= (io/word s (+ at i)) (io/word target i)) (return-from :confirmed false))
+            (set! i (+ i 8)))
+          (while (< i n)
+            (when (!= (Str::byte s (+ at i)) (Str::byte target i)) (return-from :confirmed false))
+            (set! i (+ i 1))))
+        true)))
+
+(defn first :inline (Always) [(s (ref Str))
+                              (at i64)
+                              (target (ref Str))
+                              (p (ref Probe))
+                              (lanes u64)
+                              (spacing i64)] (-> i64)
+  (block :found
+    (let [(mut bits) lanes]
+      (while (!= bits 0)
+        (let [pos (+ at (/ (cast i64 (primitive/ctz bits)) spacing))]
+          (when (verify? s pos target p) (return-from :found pos))
+          (set! bits (& bits (- bits 1))))))
+    -1))
+
+(defn find [(s (ref Str)) (lo i64) (hi i64) (target (ref Str)) (p (ref Probe))] (-> i64)
+  (block
+    :found
+      (let [n (Str::len target)
+            limit (+ (- hi n) 1)]
+        (when (= n 0) (return-from :found lo))
+        (when (= n 1) (return-from :found (io/find-byte s lo hi (Str::byte target 0))))
+        (when (> n 128) (return-from :found (io/find-substr s lo hi target)))
+        (when (>= lo limit) (return-from :found hi))
+        (let [a (Str::byte target (.a p))
+              b (Str::byte target (.b p))
+              left (v/vsplat [u8 16] a)
+              right (v/vsplat [u8 16] b)
+              (mut i) lo]
+          (while (<= (+ i 64) limit)
+            (let [m0 (mask s i p left right)
+                  m1 (mask s (+ i 16) p left right)
+                  m2 (mask s (+ i 32) p left right)
+                  m3 (mask s (+ i 48) p left right)]
+              (when (v/mask-any? (v/vor (v/vor m0 m1) (v/vor m2 m3)))
+                (let [hit (first s i target p (bitmap m0 m1 m2 m3) 1)]
+                  (when (>= hit 0) (return-from :found hit)))))
+            (set! i (+ i 64)))
+          (while (<= (+ i 16) limit)
+            (let [bits (& (nibbles (mask s i p left right)) 0x1111111111111111)
+                  hit (first s i target p bits 4)]
+              (when (>= hit 0) (return-from :found hit)))
+            (set! i (+ i 16)))
+          (while (< i limit)
+            (when (and (= (Str::byte s (+ i (.a p))) a)
+                       (= (Str::byte s (+ i (.b p))) b)
+                       (verify? s i target p))
+              (return-from :found i))
+            (set! i (+ i 1))))
+        hi)))

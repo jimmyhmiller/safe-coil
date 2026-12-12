@@ -1,0 +1,468 @@
+;;; Each worker builds one part of the scan. IDs name a part and a
+;;; position inside it, so moving a vector or joining a task never
+;;; invalidates a parent. Only directories store a full path. Leaves
+;;; share one name buffer per worker.
+(module race.dutree)
+
+(export Key
+        Part
+        Tree
+        Node
+        Flags
+        Scan
+        totals
+        sum-bytes
+        make-id
+        slot
+        part
+        node
+        change
+        names
+        path
+        name
+        bytes
+        directory!
+        leaf!
+        add!
+        finish-part!
+        finish!
+        common
+        compare-name
+        compare-path
+        metadata
+        flags)
+
+(import "safe.core" :use [borrow stop])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map each-entry])
+(import "race.entry" :as ent :use [Attr File Folder Link])
+(import "race.io" :as io)
+(import "race.duargs" :as args :use [Options])
+
+(defstruct Key [(dev i64) (ino i64)])
+
+(impl Eq Key
+  (= [(a Key) (b Key)] (-> bool)
+    (and (= (.dev a) (.dev b)) (= (.ino a) (.ino b)))))
+
+(impl Hash Key
+  (hash [(k Key)] (-> i64)
+    (^ (.dev k) (^ (.ino k) (>> (.ino k) 32)))))
+
+(defstruct Node
+  [(parent i64)
+   (depth i64)
+   (kind i64)
+   (lo i64)
+   (base i64)
+   (hi i64)
+   (disk i64)
+   (apparent i64)
+   (items i64)
+   ; -1 no child, -2 multiple children, otherwise the sole child folder
+   (only i64 :default -1)])
+
+(defstruct Ticket [(key Key) (id i64)])
+
+(defstruct Candidate
+  [(name Str)
+   (parent i64)
+   (depth i64)
+   (kind i64)
+   (size i64)
+   (disk i64)
+   (apparent i64)])
+
+(defstruct Part
+  [(worker i64)
+   (nodes (Vec Node) :default (Vec::new [Node]))
+   (text Str :default (Str::new))
+   (dirs (Vec i64) :default (Vec::new [i64]))
+   (meta (Vec Attr) :default (Vec::new [Attr]))
+   (tickets (Vec Ticket) :default (Vec::new [Ticket]))
+   (best (Vec Candidate) :default (Vec::new [Candidate]))
+   (omitted i64 :default 0)
+   (root i64 :default -1)
+   (deepest i64 :default 0)
+   (files i64 :default 0)
+   (links i64 :default 0)
+   (errors i64 :default 0)])
+
+(defstruct Tree
+  [(parts (Vec Part) :default (Vec::new [Part]))
+   (root i64 :default -1)
+   (files i64 :default 0)
+   (links i64 :default 0)
+   (dirs i64 :default 0)
+   (errors i64 :default 0)
+   (ms i64 :default 0)
+   (error Str :default (Str::new))])
+
+(defstruct Flags
+  [(dedup bool)
+   (all bool)
+   (keep bool)
+   (meta bool)
+   (limit i64)
+   (apparent bool)
+   (min i64)
+   (depth i64)])
+
+(defstruct Scan
+  [(seen (Map Key bool) :default (Map::new [Key bool]))
+   (roots (Map Key bool) :default (Map::new [Key bool]))
+   (lca bool :default false)])
+
+(defn flags [(o (ref Options))] (-> Flags)
+  (let [keep (not (args/traditional? o))
+        meta (> (Str::len (.target o)) 0)
+        ranked
+          (and keep
+               (not (or meta (.tree o) (.tty o) (.by-ext o)))
+               (= (Str::len (.source o)) 0)
+               (= (.sort o) args/BySize)
+               (< (.top o) 9223372036854775807))]
+    (Flags
+      :dedup (not (.links o))
+      :all (.follow o)
+      :keep keep
+      :meta meta
+      :limit (if ranked (.top o) -1)
+      :apparent (.apparent o)
+      :min (.threshold o)
+      :depth (.depth o))))
+
+(defn make-id :inline (Always) [(worker i64) (index i64)] (-> i64)
+  (| worker (<< index 8)))
+
+(defn slot :inline (Always) [(id i64)] (-> i64)
+  (>> id 8))
+
+(defn part :inline (Always) [(t (ref Tree)) (id i64)] (-> (ref Part))
+  (Vec::at (.parts t) (& id 255)))
+
+(defn node :inline (Always) [(t (ref Tree)) (id i64)] (-> (ref Node))
+  (Vec::at (.nodes (part t id)) (slot id)))
+
+(defn change :inline (Always) [(t (mut Tree)) (id i64)] (-> (mut Node))
+  (Vec::at-mut (mut (.nodes (Vec::at-mut (mut (.parts t)) (& id 255)))) (slot id)))
+
+(defn names :inline (Always) [(t (ref Tree)) (id i64)] (-> (ref Str))
+  (borrow (.text (part t id))))
+
+(defn metadata [(t (ref Tree)) (id i64)] (-> (ref Attr))
+  (Vec::at (.meta (part t id)) (slot id)))
+
+(defn bytes :inline (Always) [(n (ref Node)) (apparent bool)] (-> i64)
+  (if apparent (.apparent n) (.disk n)))
+
+(defn totals [(t (ref Tree)) (apparent bool)] (-> i64)
+  (if (< (.root t) 0) 0 (bytes (node t (.root t)) apparent)))
+
+(defn name [(t (ref Tree)) (id i64)] (-> Str)
+  (let [n (node t id)]
+    (ent/copy-range (names t id) (.base n) (.hi n))))
+
+(defn path [(t (ref Tree)) (id i64)] (-> Str)
+  (let [n (node t id)
+        par (.parent n)]
+    (if (or (< par 0) (= (.kind n) Folder))
+        (ent/copy-range (names t id) (.lo n) (.hi n))
+        (let [d (node t par)
+              (mut s) (Str::with-capacity (+ 1 (- (.hi d) (.lo d)) (- (.hi n) (.base n))))]
+          (io/append! (mut s) (names t par) (.lo d) (.hi d))
+          (ent/slash! (mut s))
+          (io/append! (mut s) (names t id) (.base n) (.hi n))
+          s))))
+
+(defn compare-name [(t (ref Tree)) (i i64) (j i64)] (-> i64)
+  (let [x (node t i)
+        y (node t j)]
+    (ent/compare-range (names t i) (.base x) (.hi x) (names t j) (.base y) (.hi y))))
+
+(defn compare-path [(t (ref Tree)) (i i64) (j i64)] (-> i64)
+  (if (= (.parent (node t i)) (.parent (node t j)))
+      (compare-name t i j)
+      (ent/compare (path t i) (path t j))))
+
+(defn sum-bytes :inline (Always) [(a i64) (b i64)] (-> i64)
+  (when (or (< a 0) (< b 0) (> a (- 9223372036854775807 b)))
+    (stop "disk usage exceeds the supported byte range"))
+  (+ a b))
+
+(defn add! :inline (Always) [(n (mut Node)) (disk i64) (apparent i64) (count i64)] (-> void)
+  (set! (.disk n) (sum-bytes (.disk n) disk))
+  (set! (.apparent n) (sum-bytes (.apparent n) apparent))
+  (set! (.items n) (+ (.items n) count)))
+
+(defn directory! [(p (mut Part))
+                  (parent i64)
+                  (depth i64)
+                  (s (ref Str))
+                  (a (ref Attr))
+                  (f Flags)] (-> i64)
+  (let [lo (Str::len (.text p))
+        id (make-id (.worker p) (Vec::len (.nodes p)))
+        base (if (< parent 0) 0 (ent/basename s))]
+    (io/append! (mut (.text p)) s 0 (Str::len s))
+    (Vec::push! (mut (.nodes p))
+                (Node
+                  :parent parent
+                  :depth depth
+                  :kind Folder
+                  :lo lo
+                  :base (+ lo base)
+                  :hi (Str::len (.text p))
+                  :disk (.disk a)
+                  :apparent (.bytes a)
+                  :items 0))
+    (when (.meta f) (Vec::push! (mut (.meta p)) a))
+    (Vec::push! (mut (.dirs p)) id)
+    (when (< parent 0) (set! (.root p) id))
+    (when (> depth (.deepest p)) (set! (.deepest p) depth))
+    id))
+
+;;; A file outside its worker's top N cannot appear in the global top
+;;; N. Keep only the winners, plus hard links awaiting reconciliation.
+;;; Use the same size/name/path tie breaks as the final ranking. Every
+;;; candidate's parent belongs to this part, where we saw its name.
+(defn ahead? [(p (ref Part))
+              (size i64)
+              (s (ref Str))
+              (lo i64)
+              (hi i64)
+              (parent i64)
+              (b (ref Candidate))] (-> bool)
+  (block :answer
+    (when (!= size (.size b)) (return-from :answer (> size (.size b))))
+    (let [c (ent/compare-range s lo hi (.name b) 0 (Str::len (.name b)))]
+      (when (!= c 0) (return-from :answer (< c 0))))
+    (let [x (Vec::at (.nodes p) (slot parent))
+          y (Vec::at (.nodes p) (slot (.parent b)))
+          text (borrow (.text p))
+          nx (- (.hi x) (.lo x))
+          ny (- (.hi y) (.lo y))
+          ax (if (= (Str::byte text (- (.hi x) 1)) 47) nx (+ nx 1))
+          ay (if (= (Str::byte text (- (.hi y) 1)) 47) ny (+ ny 1))]
+      (if (!= ax ay)
+          (< ax ay)
+          (< (ent/compare-range text (.lo x) (.hi x) text (.lo y) (.hi y)) 0)))))
+
+(defn better? [(p (ref Part)) (i i64) (j i64)] (-> bool)
+  (let [a (Vec::at (.best p) i)]
+    (ahead? p (.size a) (.name a) 0 (Str::len (.name a)) (.parent a) (Vec::at (.best p) j))))
+
+(defn retain! [(p (mut Part))
+               (parent i64)
+               (depth i64)
+               (s (ref Str))
+               (lo i64)
+               (hi i64)
+               (a (ref Attr))
+               (f Flags)] (-> void)
+  (block :done
+    (let [size (if (.apparent f) (.bytes a) (.disk a))
+          n (Vec::len (.best p))
+          full (= n (.limit f))]
+      (when (or (= (.limit f) 0)
+                (< size (.min f))
+                (and (>= (.depth f) 0) (> depth (.depth f))))
+        (return-from :done 0))
+      (when full
+        (set! (.omitted p) (+ (.omitted p) 1))
+        (unless (ahead? p size s lo hi parent (Vec::at (.best p) 0))
+          (return-from :done 0)))
+      (let [item
+              (Candidate
+                :name (ent/copy-range s lo hi)
+                :size size
+                :parent parent
+                :depth depth
+                :kind (.kind a)
+                :disk (.disk a)
+                :apparent (.bytes a))]
+        (if full
+            (let [(mut i) 0]
+              (set! (mut (Vec::at-mut (mut (.best p)) 0)) item)
+              (loop (let [left (+ 1 (* i 2))
+                          right (+ left 1)]
+                      (when (>= left n) (break))
+                      (let [worst (if (and (< right n) (better? p left right)) right left)]
+                        (unless (better? p i worst) (break))
+                        (Vec::swap! (mut (.best p)) i worst)
+                        (set! i worst)))))
+            (let [(mut i) n]
+              (Vec::push! (mut (.best p)) item)
+              (while (> i 0)
+                (let [up (/ (- i 1) 2)]
+                  (unless (better? p up i) (break))
+                  (Vec::swap! (mut (.best p)) up i)
+                  (set! i up)))))))
+    0))
+
+(defn store-leaf! [(p (mut Part))
+                   (parent i64)
+                   (depth i64)
+                   (s (ref Str))
+                   (lo i64)
+                   (hi i64)
+                   (kind i64)
+                   (disk i64)
+                   (apparent i64)] (-> void)
+  (let [start (Str::len (.text p))]
+    (io/append! (mut (.text p)) s lo hi)
+    (Vec::push! (mut (.nodes p))
+                (Node
+                  :parent parent
+                  :depth depth
+                  :kind kind
+                  :lo start
+                  :base start
+                  :hi (Str::len (.text p))
+                  :disk disk
+                  :apparent apparent
+                  :items 1))))
+
+(defn finish-part! [(p (mut Part))] (-> void)
+  (loop (match (Vec::pop! (mut (.best p)))
+          (None [] (break))
+          (Some [a]
+                (store-leaf! (mut p)
+                             (.parent a)
+                             (.depth a)
+                             (.name a)
+                             0
+                             (Str::len (.name a))
+                             (.kind a)
+                             (.disk a)
+                             (.apparent a)))))
+  0)
+
+;;; Only a file with more than one name needs reconciliation after
+;;; joining workers. Under -L even a singly-linked file can have aliases.
+(defn leaf! [(p (mut Part))
+             (parent i64)
+             (depth i64)
+             (s (ref Str))
+             (lo i64)
+             (hi i64)
+             (a (ref Attr))
+             (f Flags)] (-> i64)
+  (let [k (.kind a)
+        regular (= k File)
+        shared (and (.dedup f) regular (or (.all f) (> (.links a) 1)))
+        id (make-id (.worker p) (Vec::len (.nodes p)))]
+    (cond
+      regular (set! (.files p) (+ (.files p) 1))
+      (= k Link) (set! (.links p) (+ (.links p) 1))
+      :else 0)
+    (if (< parent 0)
+        (set! (.root p) id)
+        (let [n (Vec::at-mut (mut (.nodes p)) (slot parent))]
+          (set! (.only n) -2)
+          (add! (mut n) (if shared 0 (.disk a)) (if shared 0 (.bytes a)) 1)))
+    (cond
+      (and (>= (.limit f) 0) (>= parent 0) (not shared)) (retain! (mut p) parent depth s lo hi a f)
+      (or (.keep f) shared (< parent 0))
+      (do
+        (store-leaf! (mut p) parent depth s lo hi k (.disk a) (.bytes a))
+        (when (.meta f) (Vec::push! (mut (.meta p)) a))
+        (when shared
+          (Vec::push! (mut (.tickets p))
+                      (Ticket
+                        :key (Key :dev (.dev a) :ino (.ino a))
+                        :id id))))
+      :else 0)
+    id))
+
+(defn common [(t (ref Tree)) (x i64) (y i64)] (-> i64)
+  (let [(mut a) x
+        (mut b) y]
+    (while (and (!= a b) (>= a 0) (>= b 0))
+      (let [d1 (.depth (node t a))
+            d2 (.depth (node t b))]
+        (when (>= d1 d2) (set! a (.parent (node t a))))
+        (when (>= d2 d1) (set! b (.parent (node t b))))))
+    (if (= a b) a -1)))
+
+;;; A shared inode has one representative among ranked leaves. Charge
+;;; that path, or the nearest directory that contains all the names
+;;; under --hardlink-charge lca. Both are independent of task order.
+(defstruct Charge [(dir i64) (leaf i64)])
+
+(defn account! [(t (mut Tree)) (scan (mut Scan))] (-> void)
+  (let [(mut charges) (Map::new [Key Charge])]
+    (for w (range 0 (Vec::len (.parts t)))
+      (let [count (Vec::len (.tickets (Vec::at (.parts t) w)))]
+        (for i (range 0 count)
+          (let [record (Vec::at (.tickets (Vec::at (.parts t) w)) i)
+                id (.id record)
+                k (.key record)
+                par (.parent (node t id))]
+            (cond
+              (Map::has? (.seen scan) k)
+              (do
+                (set! (.kind (change (mut t) id)) -1)
+                (set! (.files t) (- (.files t) 1))
+                (when (>= par 0)
+                  (let [container (change (mut t) par)]
+                    (set! (.items container) (- (.items container) 1))))
+                (when (< par 0) (set! (.root t) -1)))
+              (Map::has? charges k)
+              (let [c (Map::at-mut (mut charges) k)
+                    old (.leaf c)
+                    first (< (compare-path t id old) 0)
+                    removed (if first old id)]
+                (cond
+                  (.lca scan) (set! (.dir c) (common t (.dir c) par))
+                  first (set! (.dir c) par)
+                  :else 0)
+                (when first (set! (.leaf c) id))
+                (set! (.kind (change (mut t) removed)) -1))
+              :else (do (Map::insert! (mut charges) k (Charge :dir par :leaf id)) 0))))))
+    (each-entry [k c charges]
+                (Map::insert! (mut (.seen scan)) k true)
+                (when (>= (.dir c) 0)
+                  (let [disk (.disk (node t (.leaf c)))
+                        logical (.apparent (node t (.leaf c)))]
+                    (add! (mut (change (mut t) (.dir c))) disk logical 0)))))
+  0)
+
+;;; Directory totals use one bottom-up pass. A folder's item count is
+;;; the number of descendants, including other names of hard-linked files.
+(defn finish! [(t (mut Tree)) (scan (mut Scan))] (-> void)
+  (let [(mut deepest) 0
+        (mut dirs) (Vec::new [(Vec i64)])]
+    (for w (range 0 (Vec::len (.parts t)))
+      (let [p (Vec::at (.parts t) w)]
+        (set! (.files t) (+ (.files t) (.files p)))
+        (set! (.links t) (+ (.links t) (.links p)))
+        (set! (.errors t) (+ (.errors t) (.errors p)))
+        (set! (.dirs t) (+ (.dirs t) (Vec::len (.dirs p))))
+        (when (>= (.root p) 0) (set! (.root t) (.root p)))
+        (when (> (.deepest p) deepest) (set! deepest (.deepest p)))))
+    (account! (mut t) (mut scan))
+    (for depth (range 0 (+ deepest 1))
+      (Vec::push! (mut dirs) (Vec::new [i64])))
+    (for w (range 0 (Vec::len (.parts t)))
+      (let [p (Vec::at (.parts t) w)]
+        (for j (range 0 (Vec::len (.dirs p)))
+          (let [id (Vec::at (.dirs p) j)
+                d (.depth (node t id))]
+            (Vec::push! (mut (Vec::at-mut (mut dirs) d)) id)))))
+    (while (> (Vec::len dirs) 1)
+      (match (Vec::pop! (mut dirs))
+        (None [] (break))
+        (Some [rows]
+              (for i (range 0 (Vec::len rows))
+                (let [id (Vec::at rows i)
+                      n (node t id)
+                      disk (.disk n)
+                      logical (.apparent n)
+                      items (.items n)
+                      parent (.parent n)
+                      par (change (mut t) parent)]
+                  (set! (.only par) (if (= (.only par) -1) id -2))
+                  (add! (mut par) disk logical (+ items 1))))))))
+  0)

@@ -1,0 +1,684 @@
+;;; Execute record-local plans on complete line buffers. The ordinary machine
+;;; owns file selection, state before and after each chunk and the END actions.
+(module race.awkfast)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [replace! borrow])
+(import "coil.math" :as math)
+(import "coil.primitive" :as primitive)
+(import "coil.simd" :as simd)
+(import "race.io" :as io)
+(import "race.bytebits" :as bits)
+(import "race.regexliteral" :as literal)
+(import "race.awkio" :as stream)
+(import "race.awkparse" :as p)
+(import "race.awkvalue" :as v)
+(import "race.awkstate" :as st :use [Machine])
+(import "race.awktext" :as tx)
+(import "race.awkpattern" :as re)
+(import "race.awkformat" :as fmt)
+(import "race.awkscan" :as sc :use [Span Cursor])
+(import "race.awkplan" :as plan :use [Plan Update])
+(import "race.awkrows" :as rows)
+(import "race.awksearch" :as search)
+(import "race.awkgroup" :as group :use [Groups])
+
+(defn passes? [(s (ref Str)) (span Span) (test (ref plan/Condition))] (-> bool)
+  (block :accept
+    (when (.numeric test)
+      (let [num (sc/parsed s span)]
+        (when (.ok num)
+          (return-from :accept (v/relation (.op test) (.number num) (.number test))))))
+    (case (.op test)
+      p/eq (sc/same? s span (.text test))
+      p/ne (not (sc/same? s span (.text test)))
+      (v/relation (.op test) (cast f64 (sc/compare s span (.text test))) 0.0))))
+
+(defn accepts! [(plan (ref Plan))
+                (m (mut Machine))
+                (s (ref Str))
+                (lo i64)
+                (hi i64)
+                (cursor (mut Cursor))] (-> bool)
+  (block :test
+    (when (>= (.pattern plan) 0)
+      (let [fast (search/match-linear (.filter plan) s lo hi)
+            hit
+              (if (< fast 0)
+                  (>= (.start (re/search! (mut (.patterns m)) (.pattern plan) s lo hi lo (mut (.err m))))
+                      0)
+                  (= fast 1))]
+        (when (= hit (.inverted plan)) (return-from :test false))))
+    (for i (range 0 (len (.conditions plan)))
+      (let [test (Vec::at (.conditions plan) i)
+            span (sc/field! s lo hi (.sep plan) (mut cursor) (.field test))]
+        (unless (passes? s span test) (return-from :test false))))
+    true))
+
+(defn add-string! [(out (mut Str)) (s (ref Str)) (span Span) (f fmt/Spec) (utf bool)] (-> void)
+  (let [lo (.start span)
+        hi (.end span)]
+    (if (and (= (.width f) 0) (< (.prec f) 0))
+        (io/append! (mut out) s lo hi)
+        (let [end (if (< (.prec f) 0) hi (math/min hi (tx/char-index s lo (.prec f) utf)))
+              pad (- (.width f) (tx/char-count s lo end utf))]
+          (unless (.left f) (fmt/repeat-byte! (mut out) 32 pad))
+          (io/append! (mut out) s lo end)
+          (when (.left f) (fmt/repeat-byte! (mut out) 32 pad))))))
+
+(defn add-number! [(out (mut Str)) (x f64) (f fmt/Spec)] (-> void)
+  (if (and (or (= (.verb f) 100) (= (.verb f) 105))
+           (>= x 0.0)
+           (< x 9223372036854775808.0)
+           (not (.plus f))
+           (not (.space f))
+           (< (.prec f) 0))
+      (let [n (tx/as-int x)
+            (mut pad) (- (.width f) 1)
+            (mut count) n]
+        (when (> pad 0)
+          (while (>= count 10) (set! count (/ count 10)) (set! pad (- pad 1))))
+        (unless (.left f) (fmt/repeat-byte! (mut out) (if (.zero f) 48 32) pad))
+        (Str::push-int! (mut out) n)
+        (when (.left f) (fmt/repeat-byte! (mut out) 32 pad)))
+      (fmt/add-number! (mut out) x f)))
+
+(defn project! [(plan (ref Plan))
+                (out (mut Str))
+                (s (ref Str))
+                (lo i64)
+                (hi i64)
+                (cursor (mut Cursor))
+                (utf bool)] (-> void)
+  (for i (range 0 (len (.pieces plan)))
+    (let [part (Vec::at (.pieces plan) i)
+          span (sc/field! s lo hi (.sep plan) (mut cursor) (.field part))]
+      (io/append! (mut out) (.literal part) 0 (Str::len (.literal part)))
+      (if (= (.verb (.format part)) 115)
+          (add-string! (mut out) s span (.format part) utf)
+          (add-number! (mut out) (sc/number s span) (.format part)))))
+  (io/append! (mut out) (.tail plan) 0 (Str::len (.tail plan))))
+
+(defn delta! :inline (Always) [(u Update)
+                               (sep u8)
+                               (s (ref Str))
+                               (lo i64)
+                               (hi i64)
+                               (cursor (mut Cursor))] (-> f64)
+  (if (< (.field u) 0)
+      (.delta u)
+      (let [field (sc/field! s lo hi sep (mut cursor) (.field u))]
+        (* (.delta u) (sc/number s field)))))
+
+(defn word-count! [(g (mut Groups)) (sep u8) (s (ref Str)) (lo i64) (hi i64)] (-> i64)
+  (let [(mut at) lo
+        (mut count) 0]
+    (when (< lo hi)
+      (loop (when (= sep 32)
+              (set! at (sc/skip-space s at hi))
+              (when (= at hi) (break)))
+        (let [end (if (= sep 32) (sc/until-space s at hi) (sc/until-sep s at hi sep))]
+          (group/accumulate! (mut g) s (Span :start at :end end) 1.0 0.0)
+          (set! count (+ 1 count))
+          (when (or (= end hi) (> count re/field-limit)) (break))
+          (set! at (+ end 1)))))
+    count))
+
+(defn last-record! [(m (mut Machine)) (s (ref Str)) (lo i64) (hi i64)] (-> void)
+  (st/new-record! (mut m) (v/input (tx/part s lo hi))))
+
+(defn last-line! [(m (mut Machine)) (s (ref Str)) (lo i64) (hi i64)] (-> void)
+  (let [end (if (= (Str::byte s (- hi 1)) 10) (- hi 1) hi)
+        prev (io/find-last s lo end 10)]
+    (last-record! (mut m) s (if (= prev end) lo (+ prev 1)) end)))
+
+(defn initial [(m (ref Machine)) (u Update)] (-> f64)
+  (if (< (.slot u) 0) 0.0 (v/as-num (st/var m (.slot u)))))
+
+;;; For a single unconditional field reduction, the accumulator and
+;;; multiplier stay in registers and there is no need to maintain a cursor.
+(defn sum-column! [(u Update) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut count) 0
+        (mut x) (initial m u)]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            span (sc/nth-space s at hi (.field u))]
+        (set! x (+ x (* (.delta u) (sc/number s span))))
+        (set! count (+ 1 count))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ hi 1))))
+    (when (> count 0) (st/replace-var! (mut m) (.slot u) (v/num x)))
+    (stream/advance-counts! (mut m) count)
+    (last-record! (mut m) s last stop)))
+
+(defn sum-records! [(plan (ref Plan)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut count) 0
+        (mut accepted) false
+        a (.first plan)
+        b (.second plan)
+        (mut x) (initial m a)
+        (mut y) (initial m b)
+        guarded (or (>= (.pattern plan) 0) (> (len (.conditions plan)) 0))]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            (mut cursor) (Cursor :at at)]
+        (when (or (not guarded) (accepts! plan (mut m) s at hi (mut cursor)))
+          (set! x (+ x (delta! a (.sep plan) s at hi (mut cursor))))
+          (when (>= (.slot b) 0) (set! y (+ y (delta! b (.sep plan) s at hi (mut cursor)))))
+          (set! accepted true))
+        (set! count (+ 1 count))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ hi 1))))
+    (when accepted
+      (st/replace-var! (mut m) (.slot a) (v/num x))
+      (when (>= (.slot b) 0) (st/replace-var! (mut m) (.slot b) (v/num y))))
+    (stream/advance-counts! (mut m) count)
+    (last-record! (mut m) s last stop)))
+
+(defn group-records! [(plan (ref Plan))
+                      (g (mut Groups))
+                      (m (mut Machine))
+                      (s (ref Str))
+                      (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut count) 0
+        (mut words) -1
+        a (.first plan)
+        b (.second plan)
+        guarded (or (>= (.pattern plan) 0) (> (len (.conditions plan)) 0))]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            (mut cursor) (Cursor :at at)]
+        (when (or (not guarded) (accepts! plan (mut m) s at hi (mut cursor)))
+          (if (= (.mode plan) plan/words)
+              (do
+                (set! words (word-count! (mut g) (.sep plan) s at hi))
+                (when (> words re/field-limit) (st/fail! (mut m) "too many fields") (break)))
+              (let [left (delta! a (.sep plan) s at hi (mut cursor))
+                    right (if (< (.slot b) 0) 0.0 (delta! b (.sep plan) s at hi (mut cursor)))
+                    key (sc/field! s at hi (.sep plan) (mut cursor) (.key a))]
+                (group/accumulate! (mut g) s key left right))))
+        (set! count (+ 1 count))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ hi 1))))
+    (when (>= words 0) (st/set-int! (mut m) (.counter plan) (+ words 1)))
+    (stream/advance-counts! (mut m) count)
+    (last-record! (mut m) s last stop)))
+
+(defn subst-record! [(plan (ref Plan))
+                     (m (mut Machine))
+                     (s (ref Str))
+                     (lo i64)
+                     (hi i64)
+                     (last bool)] (-> bool)
+  (let [before (Str::len (.out m))
+        changed
+          (re/substitute! (mut (.patterns m))
+                          (.subst-regex plan)
+                          s
+                          lo
+                          hi
+                          (.replacement plan)
+                          true
+                          (.strict m)
+                          (mut (.out m))
+                          (mut (.err m)))]
+    (when (and last (> changed 0))
+      (let [text (tx/part (.out m) before (Str::len (.out m)))]
+        (st/new-record! (mut m) (v/text text))))
+    (if (.print-after plan)
+        (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ors)))
+        (io/truncate! (mut (.out m)) before))
+    (and last (> changed 0))))
+
+(defn output-records! [(plan (ref Plan)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut count) 0
+        (mut changed) false
+        guarded (or (>= (.pattern plan) 0) (> (len (.conditions plan)) 0))]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            (mut cursor) (Cursor :at at)]
+        (when (or (not guarded) (accepts! plan (mut m) s at hi (mut cursor)))
+          (if (= (.mode plan) plan/substitute)
+              (set! changed (subst-record! plan (mut m) s at hi (>= (+ hi 1) end)))
+              (project! plan (mut (.out m)) s at hi (mut cursor) (.utf m)))
+          (when (>= (Str::len (.out m)) stream/block-size)
+            (stream/flush! (mut m))
+            (when (st/failed? m) (break))))
+        (set! count (+ 1 count))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ hi 1))))
+    (stream/advance-counts! (mut m) count)
+    (unless changed (last-record! (mut m) s last stop))))
+
+(defn emit-range! [(m (mut Machine)) (s (ref Str)) (from i64) (to i64)] (-> void)
+  (when (< from to)
+    (if (>= (- to from) stream/block-size)
+        (do
+          (stream/flush! (mut m))
+          (unless (io/put! 1 s from to) (st/fail! (mut m) "write error on standard output")))
+        (io/append! (mut (.out m)) s from to))
+    (when (and (= to (Str::len s)) (!= (Str::byte s (- to 1)) 10)) (Str::push! (mut (.out m)) 10))
+    (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m)))))
+
+(defn events :inline (Always) [(s (ref Str))
+                               (i i64)
+                               (offset i64)
+                               (left (vec u8 16))
+                               (right (vec u8 16))] (-> (mask 16))
+  (let [bytes (io/bytes16 s i)
+        newline (simd/v= bytes (simd/vsplat [u8 16] 10))
+        a (simd/v= bytes left)
+        pair (if (= offset 0) a (simd/vand a (simd/v= (io/bytes16 s (+ i offset)) right)))]
+    (simd/vor pair newline)))
+
+;;; The last distinct byte removes false hits from a repeated first byte.
+;;; A needle consisting of one repeated byte can still use its last byte.
+(defn probe-offset [(s (ref Str))] (-> i64)
+  (let [first (Str::byte s 0)
+        last (- (Str::len s) 1)
+        (mut i) last]
+    (while (and (> i 0) (= (Str::byte s i) first)) (set! i (- i 1)))
+    (if (= i 0) last i)))
+
+;;; Find literal candidates and record terminators in one pass. When
+;;; the first byte is frequent, include a second byte in the prefilter.
+;;; Without an embedded newline no match can cross a record, so each
+;;; candidate can be verified directly. The tail uses bounded searches.
+(defn literal-runs! [(key (ref search/Search))
+                     (inverted bool)
+                     (pair bool)
+                     (m (mut Machine))
+                     (s (ref Str))
+                     (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut i) start
+        (mut row) start
+        (mut count) 0
+        (mut run) -1
+        (mut hit) false
+        n (Str::len (.needle key))
+        offset (if pair (probe-offset (.needle key)) 0)
+        margin (math/max n 8)
+        first (simd/vsplat [u8 16] (.first key))
+        final (simd/vsplat [u8 16] (Str::byte (.needle key) offset))]
+    (while (<= (+ i 64 margin) end)
+      (let [m0 (events s i offset first final)
+            m1 (events s (+ i 16) offset first final)
+            m2 (events s (+ i 32) offset first final)
+            m3 (events s (+ i 48) offset first final)
+            (mut events) (bits/bitmap m0 m1 m2 m3)]
+        (while (!= events 0)
+          (let [at (+ i (cast i64 (primitive/ctz events)))]
+            (if (= (Str::byte s at) 10)
+                (do
+                  (if (!= hit inverted)
+                      (when (< run 0) (set! run row))
+                      (when (>= run 0) (emit-range! (mut m) s run row) (set! run -1)))
+                  (set! count (+ count 1))
+                  (set! hit false)
+                  (set! row (+ 1 at)))
+                (when (or (and pair (<= n 2))
+                          (if (<= n 8)
+                              (= (& (io/word s at) (.mask key)) (.bits key))
+                              (sc/same? s (Span :start at :end (+ at n)) (.needle key))))
+                  (set! hit true))))
+          (set! events (& events (- events 1)))))
+      (set! i (+ i 64)))
+    (while (< row end)
+      (let [hi (io/find-byte s row end 10)
+            accepted (!= (or hit (< (search/find key s i hi) hi)) inverted)]
+        (if accepted
+            (when (< run 0) (set! run row))
+            (when (>= run 0) (emit-range! (mut m) s run row) (set! run -1)))
+        (set! count (+ count 1))
+        (set! hit false)
+        (set! row (+ hi 1))
+        (set! i row)))
+    (when (>= run 0) (emit-range! (mut m) s run end))
+    (stream/advance-counts! (mut m) count)
+    (last-line! (mut m) s start end)))
+
+(defn sparse? [(key (ref search/Search)) (s (ref Str)) (start i64)] (-> bool)
+  (let [limit (math/min (Str::len s) (+ start 4096))
+        (mut i) start
+        (mut hits) 0
+        size (Str::len (.needle key))]
+    (while (and (< i limit) (<= hits 8))
+      (let [pos (search/find key s i limit)]
+        (when (= pos limit) (break))
+        (set! hits (+ 1 hits))
+        (set! i (+ size pos))))
+    (<= (* 512 hits) (- limit start))))
+
+;;; When few records match, search the entire buffer for a candidate and
+;;; visit its boundaries only on a hit. The complement consists of runs
+;;; between these records. Count all newlines independently in parallel.
+(defn sparse-runs! [(plan (ref Plan))
+                    (m (mut Machine))
+                    (s (ref Str))
+                    (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        key (borrow (.filter plan))
+        inverted (.inverted plan)
+        probe (literal/prepare (.needle key))
+        n (Str::len (.needle key))]
+    (while (< at end)
+      (let [hit (literal/find s at end (.needle key) probe)]
+        (when (= hit end) (break))
+        (let [prev (io/find-last s at hit 10)
+              line (if (= prev hit) at (+ prev 1))
+              stop (io/find-byte s (+ hit n) end 10)
+              after (if (= stop end) end (+ 1 stop))]
+          (if inverted
+              (emit-range! (mut m) s at line)
+              (emit-range! (mut m) s line after))
+          (set! at after))))
+    (when inverted (emit-range! (mut m) s at end))
+    (when (.ending plan) (stream/advance-counts! (mut m) (sc/count-lines s start end)))
+    (last-line! (mut m) s start end)))
+
+;;; A small sample selects between the same literal tests with different
+;;; scan orders. It affects only which filter gets to reject candidates.
+(defn dense? [(s (ref Str)) (start i64) (b u8)] (-> bool)
+  (let [limit (math/min (Str::len s) (+ start 1024))
+        (mut n) 0]
+    (for i (range start limit)
+      (when (= (Str::byte s i) b) (set! n (+ n 1))))
+    (> (* 40 n) (- limit start))))
+
+(defn short-literal? [(plan (ref Plan))] (-> bool)
+  (let [n (Str::len (.needle (.filter plan)))]
+    (and (>= (.pattern plan) 0)
+         (> n 0)
+         (<= n 128)
+         (= (len (.tail (.filter plan))) 0)
+         (= (len (.conditions plan)) 0)
+         (= (io/find-byte (.needle (.filter plan)) 0 n 10) n))))
+
+;;; A whole-record projection with the original terminator can copy a run of
+;;; adjacent matches in one operation. A final partial line still gets ORS.
+(defn filter-records! [(plan (ref Plan)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut count) 0
+        (mut run) -1
+        literal
+          (and (>= (.pattern plan) 0)
+               (> (Str::len (.needle (.filter plan))) 0)
+               (= (len (.tail (.filter plan))) 0)
+               (= (len (.conditions plan)) 0))]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            (mut cursor) (Cursor :at at)
+            accepted
+              (if literal
+                  (!= (< (search/find (.filter plan) s at hi) hi) (.inverted plan))
+                  (accepts! plan (mut m) s at hi (mut cursor)))]
+        (if accepted
+            (when (< run 0) (set! run at))
+            (when (>= run 0)
+              (emit-range! (mut m) s run at)
+              (set! run -1)))
+        (set! count (+ count 1))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ hi 1))))
+    (when (>= run 0) (emit-range! (mut m) s run end))
+    (stream/advance-counts! (mut m) count)
+    (last-record! (mut m) s last stop)))
+
+(defn single-field! [(id i64) (sep u8) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut count) 0]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            (mut cursor) (Cursor :at at)
+            span (sc/field! s at hi sep (mut cursor) id)]
+        (io/append! (mut (.out m)) s (.start span) (.end span))
+        (Str::push! (mut (.out m)) 10)
+        (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m)))
+        (set! count (+ 1 count))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ hi 1))))
+    (stream/advance-counts! (mut m) count)
+    (last-record! (mut m) s last stop)))
+
+(defstruct Column [(field i64) (after u8)])
+
+(defn separator [(s (ref Str))] (-> i64)
+  (if (= (Str::len s) 1) (cast i64 (Str::byte s 0)) -1))
+
+;;; A plain projection writes raw spans followed by single-byte separators.
+;;; Store the suffix with its source field so every output piece has the same
+;;; shape. Other layouts go through the formatter above.
+(defn columns! [(cols (mut (Vec Column))) (plan (ref Plan))] (-> bool)
+  (block
+    :ok
+      (let [n (len (.pieces plan))]
+        (unless (and (> n 1) (= (Str::len (.literal (Vec::at (.pieces plan) 0))) 0))
+          (return-from :ok false))
+        (for i (range 0 n)
+          (let [part (Vec::at (.pieces plan) i)
+                f (.format part)
+                after
+                  (if (= (+ i 1) n)
+                      (separator (.tail plan))
+                      (separator (.literal (Vec::at (.pieces plan) (+ 1 i)))))]
+            (unless (and (= (.verb f) 115) (= (.width f) 0) (< (.prec f) 0) (>= after 0))
+              (return-from :ok false))
+            (Vec::push! (mut cols) (Column :field (.field part) :after (cast u8 after)))))
+        true)))
+
+(defn increasing? [(cols (ref (Vec Column)))] (-> bool)
+  (block :ok
+    (let [(mut prior) 0]
+      (for i (range 0 (len cols))
+        (let [n (.field (get cols i))]
+          (when (<= n prior) (return-from :ok false))
+          (set! prior n))))
+    true))
+
+(defn spaced! [(cols (ref (Vec Column))) (out (mut Str)) (s (ref Str)) (lo i64) (hi i64)] (-> void)
+  (let [(mut marks) (sc/Marks :at lo)
+        (mut prior) 0]
+    (for i (range 0 (len cols))
+      (let [col (get cols i)
+            skip (* 2 (- (.field col) prior 1))
+            begin (sc/boundary! (mut marks) s hi skip)
+            end (sc/boundary! (mut marks) s hi 0)]
+        (if (and (< end (Str::len s)) (= (Str::byte s end) (.after col)))
+            (io/append! (mut out) s begin (+ 1 end))
+            (do (io/append! (mut out) s begin end) (Str::push! (mut out) (.after col))))
+        (set! prior (.field col))))))
+
+(defn plain-output! [(cols (ref (Vec Column)))
+                     (sep u8)
+                     (m (mut Machine))
+                     (s (ref Str))
+                     (start i64)] (-> void)
+  (let [ordered (and (= sep 32) (increasing? cols))
+        end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut count) 0]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            (mut cursor) (Cursor :at at)]
+        (if ordered
+            (spaced! cols (mut (.out m)) s at hi)
+            (for i (range 0 (len cols))
+              (let [col (get cols i)
+                    span (sc/field! s at hi sep (mut cursor) (.field col))]
+                (io/append! (mut (.out m)) s (.start span) (.end span))
+                (Str::push! (mut (.out m)) (.after col)))))
+        (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m)))
+        (set! count (+ 1 count))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ hi 1))))
+    (stream/advance-counts! (mut m) count)
+    (last-record! (mut m) s last stop)))
+
+(defn projection! [(plan (ref Plan)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (let [plain
+          (and (= (len (.pieces plan)) 1)
+               (io/eq? (.tail plan) "\n")
+               (= (Str::len (.literal (Vec::at (.pieces plan) 0))) 0)
+               (= (.verb (.format (Vec::at (.pieces plan) 0))) 115)
+               (= (.width (.format (Vec::at (.pieces plan) 0))) 0)
+               (< (.prec (.format (Vec::at (.pieces plan) 0))) 0))
+        id (if plain (.field (Vec::at (.pieces plan) 0)) -1)
+        (mut cols) (Vec::new [Column])
+        always (and (< (.pattern plan) 0) (= (len (.conditions plan)) 0))]
+    (cond
+      (and (= id 0) always)
+      (do
+        (emit-range! (mut m) s start (Str::len s))
+        (when (.ending plan) (stream/advance-counts! (mut m) (sc/count-lines s start (Str::len s))))
+        (last-line! (mut m) s start (Str::len s)))
+      (and (= id 0) (short-literal? plan))
+      (let [dense (dense? s start (.first (.filter plan)))]
+        (cond
+          (and dense (= (Str::len (.needle (.filter plan))) 1)) (filter-records! plan (mut m) s start)
+          (sparse? (.filter plan) s start) (sparse-runs! plan (mut m) s start)
+          :else (literal-runs! (.filter plan) (.inverted plan) dense (mut m) s start)))
+      (= id 0) (filter-records! plan (mut m) s start)
+      (and plain always) (single-field! id (.sep plan) (mut m) s start)
+      (and always (columns! (mut cols) plan)) (plain-output! cols (.sep plan) (mut m) s start)
+      :else (output-records! plan (mut m) s start))))
+
+;;; A nonempty literal without a newline cannot cross a record boundary.
+;;; Replacement expansion is constant too. Only the final record must be
+;;; materialized separately, because END may inspect its modified $0.
+(defn replace-literal! [(plan (ref Plan)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (let [end (Str::len s)
+        (mut at) start
+        size (Str::len (.needle (.literal plan)))
+        len (Str::len (.expanded plan))]
+    (while (< at end)
+      (let [hit (search/find (.literal plan) s at end)]
+        (when (.print-after plan) (io/append! (mut (.out m)) s at hit))
+        (when (= hit end) (break))
+        (when (.print-after plan)
+          (io/append! (mut (.out m)) (.expanded plan) 0 len)
+          (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m))))
+        (set! at (+ hit size))))
+    (when (and (.print-after plan) (!= (Str::byte s (- end 1)) 10))
+      (Str::push! (mut (.out m)) 10))
+    (when (.ending plan) (stream/advance-counts! (mut m) (sc/count-lines s start end)))
+    (let [hi (if (= (Str::byte s (- end 1)) 10) (- end 1) end)
+          prev (io/find-last s start hi 10)
+          lo (if (= prev hi) start (+ prev 1))
+          (mut out) (Str::new)
+          n
+            (re/substitute! (mut (.patterns m))
+                            (.subst-regex plan)
+                            s
+                            lo
+                            hi
+                            (.replacement plan)
+                            true
+                            (.strict m)
+                            (mut out)
+                            (mut (.err m)))]
+      (st/new-record! (mut m) (if (> n 0) (v/text out) (v/input out))))))
+
+(defn chunk! [(plan (ref Plan))
+              (groups (mut Groups))
+              (m (mut Machine))
+              (s (ref Str))
+              (start i64)] (-> void)
+  (case (.mode plan)
+    plan/count-only
+      (do
+        (stream/advance-counts! (mut m) (sc/count-lines s start (Str::len s)))
+        (last-line! (mut m) s start (Str::len s)))
+    plan/add
+      (if (and (= (.sep plan) 32)
+               (< (.slot (.second plan)) 0)
+               (> (.field (.first plan)) 0)
+               (< (.pattern plan) 0)
+               (= (len (.conditions plan)) 0))
+          (sum-column! (.first plan) (mut m) s start)
+          (sum-records! plan (mut m) s start))
+    plan/group (group-records! plan (mut groups) (mut m) s start)
+    plan/words (group-records! plan (mut groups) (mut m) s start)
+    plan/project (projection! plan (mut m) s start)
+    (if (> (Str::len (.needle (.literal plan))) 0)
+        (replace-literal! plan (mut m) s start)
+        (output-records! plan (mut m) s start))))
+
+;;; The cursor may already be partway through a chunk after a BEGIN getline.
+;;; Empty files leave $0 as it was, and a final unterminated line counts.
+(defn run-file! [(pg (ref p/Program)) (plan (ref Plan)) (r (mut rows/Rows)) (m (mut Machine))] (-> bool)
+  (let [(mut g) (Groups)]
+    (when (or (= (.mode plan) plan/group) (= (.mode plan) plan/words))
+      (group/grow! (mut g))
+      (group/grow-words! (mut g)))
+    (while (not (st/stopped? m))
+      (let [n
+              (let [(mut input) (Vec::at-mut (mut (.input m)) 0)]
+                (if (< (.at input) (Str::len (.buf input)))
+                    (- (Str::len (.buf input)) (.at input))
+                    (stream/refill! (mut input))))]
+        (when (< n 0) (st/fail! (mut m) "input read error") (break))
+        (when (= n 0) (break))
+        (let [start (.at (Vec::at (.input m) 0))
+              s (replace! (mut (.buf (Vec::at-mut (mut (.input m)) 0))) (Str::new))
+              end (Str::len s)]
+          (if (.valid r)
+              (rows/chunk! (mut r) pg (mut m) s start)
+              (chunk! plan (mut g) (mut m) s start))
+          (when (.interactive m) (stream/flush! (mut m)))
+          (let [(mut input) (Vec::at-mut (mut (.input m)) 0)]
+            (set! (.buf input) s)
+            (set! (.at input) end)))))
+    (stream/next-file! (mut m))
+    (and (not (st/failed? m))
+         (or (= (.mode plan) plan/group) (= (.mode plan) plan/words))
+         (group/finish! (mut g) pg plan (mut m)))))
+
+(defn run! [(pg (ref p/Program)) (m (mut Machine))] (-> bool)
+  (block :done
+    (while (and (not (st/stopped? m)) (stream/select! pg (mut m)))
+      ;; A getline in BEGIN can switch from a custom RS to newline after
+      ;; reading an unaligned fragment. Let the regular reader finish it.
+      (let [input (Vec::at (.input m) 0)
+            n (Str::len (.buf input))]
+        (when (and (not (.eof input)) (< (.at input) n) (!= (Str::byte (.buf input) (- n 1)) 10))
+          (break)))
+      (let [plan (plan/build pg m)
+            (mut r) (rows/Rows)]
+        (when (= (.mode plan) plan/reject)
+          (rows/compile! (mut r) pg m)
+          (unless (.valid r) (break)))
+        (when (run-file! pg plan (mut r) (mut m)) (return-from :done true))))
+    false))

@@ -1,0 +1,1704 @@
+;;; jq's expression language. The parser resolves names and checks arities
+;;; once per query. Variable slots are unique even across shadowing bindings.
+(module race.jqsyntax)
+(import "race.io" :as io)
+(import "race.jqlibrary" :as lib)
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [size replace!])
+
+(const MaxNesting 64)
+
+(const Identity 0)
+
+(const Constant 1)
+
+(const Field 2)
+
+(const Index 3)
+
+(const Slice 4)
+
+(const Iterate 5)
+
+(const Descend 6)
+
+(const Pipe 7)
+
+(const Comma 8)
+
+(const Alternative 9)
+
+(const Array 10)
+
+(const Object 11)
+
+(const Conditional 12)
+
+(const Try 13)
+
+(const Bind 14)
+
+(const Variable 15)
+
+(const Reduce 16)
+
+(const Foreach 17)
+
+(const User 18)
+
+(const Filter 19)
+
+(const Negate 20)
+
+(const Plus 21)
+
+(const Minus 22)
+
+(const Times 23)
+
+(const Divide 24)
+
+(const Modulo 25)
+
+(const Equal 26)
+
+(const Unequal 27)
+
+(const Less 28)
+
+(const Greater 29)
+
+(const LessEq 30)
+
+(const GreaterEq 31)
+
+(const And 32)
+
+(const Or 33)
+
+(const Assign 34)
+
+(const Update 35)
+
+(const Inc 36)
+
+(const Dec 37)
+
+(const Scale 38)
+
+(const DivAssign 39)
+
+(const ModAssign 40)
+
+(const Default 41)
+
+(const Patterns 42)
+
+(const Label 43)
+
+(const Break 44)
+
+(const Implicit 45)
+
+(const Empty 50)
+
+(const Select 51)
+
+(const Map 52)
+
+(const MapValues 53)
+
+(const Length 54)
+
+(const Bytes 55)
+
+(const Type 56)
+
+(const Keys 57)
+
+(const Unsorted 58)
+
+(const Values 59)
+
+(const Has 60)
+
+(const In 61)
+
+(const Contains 62)
+
+(const Inside 63)
+
+(const Starts 64)
+
+(const Ends 65)
+
+(const Split 66)
+
+(const Join 67)
+
+(const GroupBy 68)
+
+(const SortBy 69)
+
+(const UniqueBy 70)
+
+(const MinBy 71)
+
+(const MaxBy 72)
+
+(const Sort 73)
+
+(const Unique 74)
+
+(const Min 75)
+
+(const Max 76)
+
+(const Reverse 77)
+
+(const First 78)
+
+(const Last 79)
+
+(const Add 80)
+
+(const Entries 81)
+
+(const FromEntries 82)
+
+(const ToString 83)
+
+(const ToNumber 84)
+
+(const ToJSON 85)
+
+(const FromJSON 86)
+
+(const Downcase 87)
+
+(const Upcase 88)
+
+(const Not 89)
+
+(const Transpose 90)
+
+(const Combinations 91)
+
+(const Range 92)
+
+(const Limit 93)
+
+(const Nth 94)
+
+(const IsEmpty 95)
+
+(const Error 96)
+
+(const Floor 97)
+
+(const Ceil 98)
+
+(const Round 99)
+
+(const Abs 100)
+
+(const Explode 101)
+
+(const Implode 102)
+
+(const Indices 103)
+
+(const IndexOf 104)
+
+(const RIndex 105)
+
+(const Trim 106)
+
+(const LTrim 107)
+
+(const RTrim 108)
+
+(const LTrimStr 109)
+
+(const RTrimStr 110)
+
+(const BSearch 111)
+
+(const Until 112)
+
+(const While 113)
+
+(const Repeat 114)
+
+(const Del 115)
+
+(const Walk 116)
+
+(const WithEntries 117)
+
+(const Flatten 118)
+
+(const Any 119)
+
+(const All 120)
+
+(const Recurse 121)
+
+(const Numbers 122)
+
+(const Strings 123)
+
+(const Arrays 124)
+
+(const Objects 125)
+
+(const Booleans 126)
+
+(const Nulls 127)
+
+(const Scalars 128)
+
+(const Iterables 129)
+
+(const ToDate 130)
+
+(const FromDate 131)
+
+(const CSV 140)
+
+(const TSV 141)
+
+(const JSON 142)
+
+(const Text 143)
+
+(const Base64 144)
+
+(const UnBase64 145)
+
+(const URI 146)
+
+(const UnURI 147)
+
+(const HTML 148)
+
+(const Shell 149)
+
+(const Test 150)
+
+(const Match 151)
+
+(const Capture 152)
+
+(const Sub 153)
+
+(const Gsub 154)
+
+(const Scan 155)
+
+(const Splits 156)
+
+(const Skip 157)
+
+(const Path 158)
+
+(const Paths 159)
+
+(const GetPath 160)
+
+(const SetPath 161)
+
+(const DelPaths 162)
+
+(const Pick 163)
+
+(const Builtins 164)
+
+(const Environment 165)
+
+(const HaveDecimal 166)
+
+(const Nan 167)
+
+(const Infinite 168)
+
+(const IsNan 169)
+
+(const IsInfinite 170)
+
+(const IsFinite 171)
+
+(const IsNormal 172)
+
+(const ToBoolean 173)
+
+(const TrimStr 174)
+
+(const RegexSplit 175)
+
+(const StringIndices 176)
+
+(const Fabs 300)
+
+(const Sqrt 301)
+
+(const Trunc 302)
+
+(const Rint 303)
+
+(const Sin 304)
+
+(const Cos 305)
+
+(const Tan 306)
+
+(const Asin 307)
+
+(const Acos 308)
+
+(const Atan 309)
+
+(const Sinh 310)
+
+(const Cosh 311)
+
+(const Tanh 312)
+
+(const Exp 313)
+
+(const Exp2 314)
+
+(const Log 315)
+
+(const Log2 316)
+
+(const Log10 317)
+
+(const Pow 318)
+
+(const Atan2 319)
+
+(const Copysign 320)
+
+(const Fmin 321)
+
+(const Fmax 322)
+
+(const Hypot 323)
+
+(const IndexRows 324)
+
+(const JoinRows 325)
+
+(const InStream 326)
+
+(const Debug 327)
+
+(const Stderr 328)
+
+(const Input 329)
+
+(const Inputs 330)
+
+(const Filename 331)
+
+(const LineNumber 332)
+
+(const Halt 333)
+
+(const HaltError 334)
+
+(const ToStream 335)
+
+(const FromStream 336)
+
+(const TruncateStream 337)
+
+(const Now 338)
+
+(const Gmtime 339)
+
+(const Localtime 340)
+
+(const Mktime 341)
+
+(const Strftime 342)
+
+(const Strflocaltime 343)
+
+(const Strptime 344)
+
+(const ModuleMeta 345)
+
+;;; Use one table for name resolution and the builtins filter. Arity -1
+;;; lists the public signatures. Normal lookups stop at the first match.
+(defstruct Registry [(query Str) (arity i64) (op i64) (names (Vec Str))])
+
+(defn signature! [(r (mut Registry)) (name (slice u8)) (op i64) (lo i64) (hi i64)] (-> void)
+  (let [n (.arity r)]
+    (cond
+      (< n 0)
+      (unless (= (Str::byte (Str::from name) 0) 95)
+        (for i (range lo (+ hi 1))
+          (Vec::push! (mut (.names r)) (str-of "{}/{}" name i))))
+      (and (< (.op r) 0) (>= n lo) (<= n hi) (io/eq? (.query r) name)) (set! (.op r) op)
+      :else 0)))
+
+(defn registry [(name Str) (arity i64)] (-> Registry)
+  (let [(mut r)
+          (Registry
+            :query name
+            :arity arity
+            :op -1
+            :names (Vec::new [Str]))]
+    (signature! (mut r) "_strindices" StringIndices 1 1)
+    (signature! (mut r) "abs" Abs 0 0)
+    (signature! (mut r) "acos" Acos 0 0)
+    (signature! (mut r) "add" Add 0 1)
+    (signature! (mut r) "all" All 0 2)
+    (signature! (mut r) "any" Any 0 2)
+    (signature! (mut r) "arrays" Arrays 0 0)
+    (signature! (mut r) "ascii_downcase" Downcase 0 0)
+    (signature! (mut r) "ascii_upcase" Upcase 0 0)
+    (signature! (mut r) "asin" Asin 0 0)
+    (signature! (mut r) "atan" Atan 0 0)
+    (signature! (mut r) "atan2" Atan2 2 2)
+    (signature! (mut r) "booleans" Booleans 0 0)
+    (signature! (mut r) "bsearch" BSearch 1 1)
+    (signature! (mut r) "builtins" Builtins 0 0)
+    (signature! (mut r) "debug" Debug 0 1)
+    (signature! (mut r) "input" Input 0 0)
+    (signature! (mut r) "inputs" Inputs 0 0)
+    (signature! (mut r) "input_filename" Filename 0 0)
+    (signature! (mut r) "input_line_number" LineNumber 0 0)
+    (signature! (mut r) "halt" Halt 0 0)
+    (signature! (mut r) "halt_error" HaltError 0 1)
+    (signature! (mut r) "tostream" ToStream 0 0)
+    (signature! (mut r) "fromstream" FromStream 1 1)
+    (signature! (mut r) "truncate_stream" TruncateStream 1 1)
+    (signature! (mut r) "now" Now 0 0)
+    (signature! (mut r) "gmtime" Gmtime 0 0)
+    (signature! (mut r) "localtime" Localtime 0 0)
+    (signature! (mut r) "mktime" Mktime 0 0)
+    (signature! (mut r) "strftime" Strftime 1 1)
+    (signature! (mut r) "strflocaltime" Strflocaltime 1 1)
+    (signature! (mut r) "strptime" Strptime 1 1)
+    (signature! (mut r) "modulemeta" ModuleMeta 0 0)
+    (signature! (mut r) "stderr" Stderr 0 0)
+    (signature! (mut r) "IN" InStream 1 2)
+    (signature! (mut r) "INDEX" IndexRows 1 2)
+    (signature! (mut r) "JOIN" JoinRows 2 4)
+    (signature! (mut r) "capture" Capture 1 2)
+    (signature! (mut r) "ceil" Ceil 0 0)
+    (signature! (mut r) "combinations" Combinations 0 1)
+    (signature! (mut r) "contains" Contains 1 1)
+    (signature! (mut r) "copysign" Copysign 2 2)
+    (signature! (mut r) "cos" Cos 0 0)
+    (signature! (mut r) "cosh" Cosh 0 0)
+    (signature! (mut r) "del" Del 1 1)
+    (signature! (mut r) "delpaths" DelPaths 1 1)
+    (signature! (mut r) "empty" Empty 0 0)
+    (signature! (mut r) "endswith" Ends 1 1)
+    (signature! (mut r) "env" Environment 0 0)
+    (signature! (mut r) "error" Error 0 1)
+    (signature! (mut r) "exp" Exp 0 0)
+    (signature! (mut r) "exp2" Exp2 0 0)
+    (signature! (mut r) "explode" Explode 0 0)
+    (signature! (mut r) "fabs" Fabs 0 0)
+    (signature! (mut r) "first" First 0 1)
+    (signature! (mut r) "flatten" Flatten 0 1)
+    (signature! (mut r) "floor" Floor 0 0)
+    (signature! (mut r) "fmax" Fmax 2 2)
+    (signature! (mut r) "fmin" Fmin 2 2)
+    (signature! (mut r) "from_entries" FromEntries 0 0)
+    (signature! (mut r) "fromdate" FromDate 0 0)
+    (signature! (mut r) "fromdateiso8601" FromDate 0 0)
+    (signature! (mut r) "fromjson" FromJSON 0 0)
+    (signature! (mut r) "getpath" GetPath 1 1)
+    (signature! (mut r) "group_by" GroupBy 1 1)
+    (signature! (mut r) "gsub" Gsub 2 3)
+    (signature! (mut r) "has" Has 1 1)
+    (signature! (mut r) "have_decnum" HaveDecimal 0 0)
+    (signature! (mut r) "hypot" Hypot 2 2)
+    (signature! (mut r) "implode" Implode 0 0)
+    (signature! (mut r) "in" In 1 1)
+    (signature! (mut r) "index" IndexOf 1 1)
+    (signature! (mut r) "indices" Indices 1 1)
+    (signature! (mut r) "infinite" Infinite 0 0)
+    (signature! (mut r) "inside" Inside 1 1)
+    (signature! (mut r) "isempty" IsEmpty 1 1)
+    (signature! (mut r) "isfinite" IsFinite 0 0)
+    (signature! (mut r) "isinfinite" IsInfinite 0 0)
+    (signature! (mut r) "isnan" IsNan 0 0)
+    (signature! (mut r) "isnormal" IsNormal 0 0)
+    (signature! (mut r) "iterables" Iterables 0 0)
+    (signature! (mut r) "join" Join 1 1)
+    (signature! (mut r) "keys" Keys 0 0)
+    (signature! (mut r) "keys_unsorted" Unsorted 0 0)
+    (signature! (mut r) "last" Last 0 1)
+    (signature! (mut r) "length" Length 0 0)
+    (signature! (mut r) "limit" Limit 2 2)
+    (signature! (mut r) "log" Log 0 0)
+    (signature! (mut r) "log10" Log10 0 0)
+    (signature! (mut r) "log2" Log2 0 0)
+    (signature! (mut r) "ltrim" LTrim 0 0)
+    (signature! (mut r) "ltrimstr" LTrimStr 1 1)
+    (signature! (mut r) "map" Map 1 1)
+    (signature! (mut r) "map_values" MapValues 1 1)
+    (signature! (mut r) "match" Match 1 2)
+    (signature! (mut r) "max" Max 0 0)
+    (signature! (mut r) "max_by" MaxBy 1 1)
+    (signature! (mut r) "min" Min 0 0)
+    (signature! (mut r) "min_by" MinBy 1 1)
+    (signature! (mut r) "nan" Nan 0 0)
+    (signature! (mut r) "not" Not 0 0)
+    (signature! (mut r) "nth" Nth 1 2)
+    (signature! (mut r) "nulls" Nulls 0 0)
+    (signature! (mut r) "numbers" Numbers 0 0)
+    (signature! (mut r) "objects" Objects 0 0)
+    (signature! (mut r) "path" Path 1 1)
+    (signature! (mut r) "paths" Paths 0 1)
+    (signature! (mut r) "pick" Pick 1 1)
+    (signature! (mut r) "pow" Pow 2 2)
+    (signature! (mut r) "range" Range 1 3)
+    (signature! (mut r) "recurse" Recurse 0 2)
+    (signature! (mut r) "repeat" Repeat 1 1)
+    (signature! (mut r) "reverse" Reverse 0 0)
+    (signature! (mut r) "rindex" RIndex 1 1)
+    (signature! (mut r) "rint" Rint 0 0)
+    (signature! (mut r) "round" Round 0 0)
+    (signature! (mut r) "rtrim" RTrim 0 0)
+    (signature! (mut r) "rtrimstr" RTrimStr 1 1)
+    (signature! (mut r) "scalars" Scalars 0 0)
+    (signature! (mut r) "scan" Scan 1 2)
+    (signature! (mut r) "select" Select 1 1)
+    (signature! (mut r) "setpath" SetPath 2 2)
+    (signature! (mut r) "sin" Sin 0 0)
+    (signature! (mut r) "sinh" Sinh 0 0)
+    (signature! (mut r) "skip" Skip 2 2)
+    (signature! (mut r) "sort" Sort 0 0)
+    (signature! (mut r) "sort_by" SortBy 1 1)
+    (signature! (mut r) "split" RegexSplit 2 2)
+    (signature! (mut r) "split" Split 1 1)
+    (signature! (mut r) "splits" Splits 1 2)
+    (signature! (mut r) "sqrt" Sqrt 0 0)
+    (signature! (mut r) "startswith" Starts 1 1)
+    (signature! (mut r) "strings" Strings 0 0)
+    (signature! (mut r) "sub" Sub 2 3)
+    (signature! (mut r) "tan" Tan 0 0)
+    (signature! (mut r) "tanh" Tanh 0 0)
+    (signature! (mut r) "test" Test 1 2)
+    (signature! (mut r) "to_entries" Entries 0 0)
+    (signature! (mut r) "toboolean" ToBoolean 0 0)
+    (signature! (mut r) "todate" ToDate 0 0)
+    (signature! (mut r) "todateiso8601" ToDate 0 0)
+    (signature! (mut r) "tojson" ToJSON 0 0)
+    (signature! (mut r) "tonumber" ToNumber 0 0)
+    (signature! (mut r) "tostring" ToString 0 0)
+    (signature! (mut r) "transpose" Transpose 0 0)
+    (signature! (mut r) "trim" Trim 0 0)
+    (signature! (mut r) "trimstr" TrimStr 1 1)
+    (signature! (mut r) "trunc" Trunc 0 0)
+    (signature! (mut r) "type" Type 0 0)
+    (signature! (mut r) "unique" Unique 0 0)
+    (signature! (mut r) "unique_by" UniqueBy 1 1)
+    (signature! (mut r) "until" Until 2 2)
+    (signature! (mut r) "utf8bytelength" Bytes 0 0)
+    (signature! (mut r) "values" Values 0 0)
+    (signature! (mut r) "walk" Walk 1 1)
+    (signature! (mut r) "while" While 2 2)
+    (signature! (mut r) "with_entries" WithEntries 1 1)
+    r))
+
+(defn format-op [(s (ref Str))] (-> i64)
+  (cond
+    (io/eq? s "csv") CSV
+    (io/eq? s "tsv") TSV
+    (io/eq? s "json") JSON
+    (io/eq? s "text") Text
+    (io/eq? s "base64") Base64
+    (io/eq? s "base64d") UnBase64
+    (io/eq? s "uri") URI
+    (io/eq? s "urid") UnURI
+    (io/eq? s "html") HTML
+    (io/eq? s "sh") Shell
+    :else -1))
+
+(defstruct Node [(op i64) (a i64) (b i64) (c i64) (slot i64) (v Value)])
+
+(defstruct Param [(id i64) (variable bool)])
+
+(defstruct Function [(params (Vec Param)) (body i64)])
+
+(defstruct Program
+  [(nodes (Vec Node))
+   (links (Vec i64))
+   (functions (Vec Function))
+   (roots (Vec Str))
+   (root i64)
+   (pull bool :default false)])
+
+(defstruct Binding [(name Value) (mode i64) (id i64) (v Value)])
+
+(defstruct Parser
+  [(source Str)
+   (filename Value)
+   (environment Value)
+   (doc Doc)
+   (code Program)
+   (names (Vec Binding))
+   (libraries (Vec lib/Library))
+   (globals i64 :default 0)
+   (problem Str)
+   (token i64)
+   (lo i64)
+   (pos i64)
+   (depth i64)
+   (next-slot i64)
+   (containers i64)])
+
+(defn node :inline (Always) [(code (ref Program)) (id i64)] (-> Node)
+  (get (.nodes code) id))
+
+(defn link :inline (Always) [(code (ref Program)) (id i64)] (-> i64)
+  (get (.links code) id))
+
+(defn parser [(source Str)] (-> Parser)
+  (Parser
+    :source source
+    :filename (j/nil)
+    :environment (j/missing)
+    :doc (j/new)
+    :code
+      (Program
+        :nodes (Vec::new [Node])
+        :links (Vec::new [i64])
+        :functions (Vec::new [Function])
+        :roots (Vec::new [Str])
+        :root 0)
+    :names (Vec::new [Binding])
+    :libraries (Vec::new [lib/Library])
+    :problem (Str::new)
+    :token 0
+    :lo 0
+    :pos 0
+    :depth 0
+    :next-slot 0
+    :containers 0))
+
+(defn emit! [(p (mut Parser)) (op i64) (a i64) (b i64) (c i64) (slot i64) (v Value)] (-> i64)
+  (let [id (len (.nodes (.code p)))]
+    (Vec::push! (mut (.nodes (.code p)))
+                (Node
+                  :op op
+                  :a a
+                  :b b
+                  :c c
+                  :slot slot
+                  :v v))
+    id))
+
+(defn make! [(p (mut Parser)) (op i64) (a i64) (b i64) (c i64)] (-> i64)
+  (emit! (mut p) op a b c -1 (j/nil)))
+
+(defn plain! [(p (mut Parser)) (op i64)] (-> i64)
+  (make! (mut p) op -1 -1 -1))
+
+(defn valued! [(p (mut Parser)) (op i64) (v Value)] (-> i64)
+  (emit! (mut p) op -1 -1 -1 -1 v))
+
+(defn bind-constant! [(p (mut Parser)) (name Value) (v Value)] (-> void)
+  (Vec::push! (mut (.names p))
+              (Binding
+                :name name
+                :mode Constant
+                :id -1
+                :v v)))
+
+(defn bind! [(p (mut Parser)) (name Value) (mode i64)] (-> i64)
+  (let [id (.next-slot p)]
+    (set! (.next-slot p) (+ id 1))
+    (Vec::push! (mut (.names p))
+                (Binding
+                  :name name
+                  :mode mode
+                  :id id
+                  :v (j/nil)))
+    id))
+
+(defn failed? [(p (ref Parser))] (-> bool)
+  (!= (Str::len (.problem p)) 0))
+
+(defn reject! [(p (mut Parser)) (message (slice u8))] (-> i64)
+  (unless (failed? p)
+    (set! (.problem p) (str-of "{} at byte {}" message (.lo p))))
+  (set! (.token p) -1)
+  0)
+
+;;; Single-character tokens use their byte value.
+(const Name 256)
+
+(const Number 257)
+
+(const Recur 258)
+
+(const EqEq 259)
+
+(const BangEq 260)
+
+(const LtEq 261)
+
+(const GtEq 262)
+
+(const SlashSlash 263)
+
+(const PipeEq 264)
+
+(const PlusEq 265)
+
+(const MinusEq 266)
+
+(const TimesEq 267)
+
+(const DivEq 268)
+
+(const ModEq 269)
+
+(const AltEq 270)
+
+(const PatternAlt 271)
+
+(defn name-start? [(c u8)] (-> bool)
+  (or (= c 95) (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))))
+
+(defn combine [(c i64) (b i64)] (-> i64)
+  (cond
+    (and (= c 46) (= b 46)) Recur
+    (and (= c 47) (= b 47)) SlashSlash
+    (= b 61)
+    (case c
+      61 EqEq
+      33 BangEq
+      60 LtEq
+      62 GtEq
+      124 PipeEq
+      43 PlusEq
+      45 MinusEq
+      42 TimesEq
+      47 DivEq
+      37 ModEq
+      c)
+    :else c))
+
+(defn next! [(p (mut Parser))] (-> void)
+  (block :done
+    (when (failed? p) (set! (.token p) -1) (return-from :done 0))
+    (let [end (Str::len (.source p))
+          (mut i) (t/skip (.source p) (.pos p))]
+      ; An odd number of backslashes continues a comment through
+      ; another physical line, including in a jq script's first lines.
+      (while (and (< i end) (= (Str::byte (.source p) i) 35))
+        (loop (let [stop (io/find-byte (.source p) i end 10)
+                    line (if (and (> stop i) (= (Str::byte (.source p) (- stop 1)) 13)) (- stop 1) stop)
+                    (mut k) line]
+                (while (and (> k i) (= (Str::byte (.source p) (- k 1)) 92)) (set! k (- k 1)))
+                (set! i (if (= stop end) end (+ stop 1)))
+                (when (or (= i end) (= (% (- line k) 2) 0)) (break))))
+        (set! i (t/skip (.source p) i)))
+      (set! (.lo p) i)
+      (when (>= i end)
+        (set! (.token p) -1)
+        (set! (.pos p) i)
+        (return-from :done 0))
+      (let [ch (Str::byte (.source p) i)
+            c (cast i64 ch)]
+        (set! i (+ i 1))
+        (cond
+          (name-start? ch)
+          (do
+            (loop (while (and (< i end)
+                              (or (name-start? (Str::byte (.source p) i))
+                                  (t/digit? (Str::byte (.source p) i))))
+                    (set! i (+ i 1)))
+              (unless (and (< (+ i 2) end)
+                           (t/matches? (.source p) i "::")
+                           (name-start? (Str::byte (.source p) (+ i 2))))
+                (break))
+              (set! i (+ i 3)))
+            (set! (.token p) Name))
+          (and (= c 46) (< i end) (t/digit? (Str::byte (.source p) i)))
+          (do
+            (while (and (< i end) (t/digit? (Str::byte (.source p) i))) (set! i (+ i 1)))
+            (when (and (< i end)
+                       (or (= (Str::byte (.source p) i) 69) (= (Str::byte (.source p) i) 101)))
+              (set! i (+ i 1))
+              (when (and (< i end)
+                         (or (= (Str::byte (.source p) i) 43) (= (Str::byte (.source p) i) 45)))
+                (set! i (+ i 1)))
+              (unless (and (< i end) (t/digit? (Str::byte (.source p) i)))
+                (reject! (mut p) "invalid number")
+                (return-from :done 0))
+              (while (and (< i end) (t/digit? (Str::byte (.source p) i))) (set! i (+ i 1))))
+            (set! (.token p) Number))
+          (t/digit? ch)
+          (do
+            (set! i (t/number-end (.source p) (.lo p) end))
+            (when (< i 0) (reject! (mut p) "invalid number") (return-from :done 0))
+            (set! (.token p) Number))
+          :else
+          (let [code (if (< i end) (combine c (cast i64 (Str::byte (.source p) i))) c)]
+            (unless (= code c) (set! i (+ i 1)))
+            (cond
+              (and (= code SlashSlash) (< i end) (= (Str::byte (.source p) i) 61))
+              (do (set! (.token p) AltEq) (set! i (+ i 1)))
+              (and (= code 63) (< (+ i 1) end) (t/matches? (.source p) i "//"))
+              (do (set! (.token p) PatternAlt) (set! i (+ i 2)))
+              :else (set! (.token p) code)))))
+      (set! (.pos p) i))
+    0))
+
+(defn match! [(p (mut Parser)) (token i64)] (-> bool)
+  (if (= (.token p) token) (do (next! (mut p)) true) false))
+
+(defn expect! [(p (mut Parser)) (token i64) (message (slice u8))] (-> void)
+  (unless (match! (mut p) token) (reject! (mut p) message)))
+
+(defn word? [(p (ref Parser)) (text (slice u8))] (-> bool)
+  (and (= (.token p) Name)
+       (= (- (.pos p) (.lo p)) (size text))
+       (t/matches? (.source p) (.lo p) text)))
+
+(defn take-word! [(p (mut Parser)) (text (slice u8))] (-> bool)
+  (if (word? p text) (do (next! (mut p)) true) false))
+
+(defn name! [(p (mut Parser))] (-> Value)
+  (if (= (.token p) Name)
+      (let [v (j/save! (mut (.doc p)) (.source p) (.lo p) (.pos p))]
+        (next! (mut p))
+        v)
+      (do (reject! (mut p) "expected a name") (j/nil))))
+
+(defn list-builtins! [(p (mut Parser))] (-> i64)
+  (let [table (registry (Str::new) -1)
+        base (j/begin (.doc p))]
+    (for i (range (len (.names table)))
+      (let [name (j/string! (mut (.doc p)) (Vec::at (.names table) i))]
+        (j/push! (mut (.doc p)) name)))
+    (let [result (j/finish! (mut (.doc p)) j/Array base)]
+      (valued! (mut p) Constant result))))
+
+;;; Read the process environment only when the query references it.
+(defn environment! [(p (mut Parser))] (-> i64)
+  (when (= (j/kind (.environment p)) j/Missing)
+    (let [entries (io/environment)
+          (mut obj) (j/object-room! (mut (.doc p)) (len entries))]
+      (for i (range (len entries))
+        (let [entry (Vec::at entries i)
+              end (Str::len entry)
+              eq (io/find-byte entry 0 end 61)]
+          (when (and (< eq end) (t/valid? entry 0 end))
+            (let [name (j/save! (mut (.doc p)) entry 0 eq)
+                  value (j/save! (mut (.doc p)) entry (+ eq 1) end)]
+              (j/put! (mut (.doc p)) (mut obj) name value)))))
+      (let [v (j/finish! (mut (.doc p)) j/Object (.lo obj))] (set! (.environment p) v))))
+  (let [v (.environment p)] (valued! (mut p) Constant v)))
+
+(defn location! [(p (mut Parser)) (position i64)] (-> i64)
+  (let [(mut line) 1
+        file
+          (if (= (j/kind (.filename p)) j/Null)
+              (j/literal! (mut (.doc p)) "<top-level>")
+              (.filename p))
+        file-key (j/literal! (mut (.doc p)) "file")
+        line-key (j/literal! (mut (.doc p)) "line")
+        base (j/begin (.doc p))]
+    (for i (range position)
+      (when (= (Str::byte (.source p) i) 10) (set! line (+ line 1))))
+    (j/push! (mut (.doc p)) file-key)
+    (j/push! (mut (.doc p)) file)
+    (j/push! (mut (.doc p)) line-key)
+    (j/push! (mut (.doc p)) (j/integer line))
+    (let [value (j/finish! (mut (.doc p)) j/Object base)]
+      (valued! (mut p) Constant value))))
+
+(defn variable! [(p (mut Parser)) (name Value) (position i64)] (-> i64)
+  (block :out
+    (let [(mut i) (len (.names p))]
+      (while (> i 0)
+        (set! i (- i 1))
+        (let [binding (get (.names p) i)]
+          (when (and (or (= (.mode binding) Variable) (= (.mode binding) Constant))
+                     (j/equal-text? (.doc p) name (.name binding)))
+            (return-from :out (emit! (mut p) (.mode binding) -1 -1 -1 (.id binding) (.v binding)))))))
+    (cond
+      (j/equals? (.doc p) name "__loc__") (location! (mut p) position)
+      (j/equals? (.doc p) name "ENV") (environment! (mut p))
+      :else (reject! (mut p) "unknown variable"))))
+
+(defn links! [(p (mut Parser)) (items (ref (Vec i64)))] (-> i64)
+  (let [lo (len (.links (.code p)))]
+    (for i (range (len items)) (Vec::push! (mut (.links (.code p))) (get items i)))
+    lo))
+
+;;; Relational operators compose existing generators. Lower them once
+;;; so filters used as keys or join expressions retain ordinary lexical
+;;; scope, branching and early termination.
+(defn index-rows! [(p (mut Parser)) (args (ref (Vec i64)))] (-> i64)
+  (let [rows (if (= (len args) 1) (plain! (mut p) Iterate) (get args 0))
+        key (get args (- (len args) 1))
+        text (plain! (mut p) ToString)
+        key-expression (make! (mut p) Pipe key text -1)
+        key-name (j/literal! (mut (.doc p)) "key")
+        value-name (j/literal! (mut (.doc p)) "value")
+        a (valued! (mut p) Constant key-name)
+        b (valued! (mut p) Constant value-name)
+        first (len (.. p code links))]
+    (Vec::push! (mut (.. p code links)) a)
+    (Vec::push! (mut (.. p code links)) key-expression)
+    (Vec::push! (mut (.. p code links)) b)
+    (Vec::push! (mut (.. p code links)) 0)
+    (let [pair (make! (mut p) Object first 2 -1)
+          stream (make! (mut p) Pipe rows pair -1)
+          entries (make! (mut p) Array stream -1 -1)
+          index (plain! (mut p) FromEntries)]
+      (make! (mut p) Pipe entries index -1))))
+
+(defn join-rows! [(p (mut Parser)) (args (ref (Vec i64)))] (-> i64)
+  (let [n (len args)
+        slot (.next-slot p)
+        variable (emit! (mut p) Variable -1 -1 -1 slot (j/nil))
+        capture (make! (mut p) Variable 0 -1 -1)
+        at (len (.. p code links))
+        variants (emit! (mut p) Patterns at 1 1 slot (j/nil))
+        rows (if (= n 2) (plain! (mut p) Iterate) (get args 1))
+        key (if (= n 2) (get args 1) (get args 2))
+        selected (make! (mut p) Index variable key -1)
+        values (make! (mut p) Comma 0 selected -1)
+        pair (make! (mut p) Array values -1 -1)
+        join (if (= n 4) (make! (mut p) Pipe pair (get args 3) -1) pair)
+        stream (make! (mut p) Pipe rows join -1)
+        result (if (= n 2) (make! (mut p) Array stream -1 -1) stream)]
+    (Vec::push! (mut (.. p code links)) capture)
+    (set! (.next-slot p) (+ slot 1))
+    (emit! (mut p) Bind (get args 0) result -1 variants (j/nil))))
+
+(defn invoke! [(p (mut Parser)) (name Value)] (-> i64)
+  (block
+    :out
+      (let [(mut args) (Vec::new [i64])]
+        (when (match! (mut p) 40)
+          (loop (Vec::push! (mut args) (expr! (mut p) 1 true true))
+            (unless (match! (mut p) 59) (break)))
+          (expect! (mut p) 41 "expected ')' after arguments"))
+        (let [count (len args)
+              (mut i) (len (.names p))]
+          (while (> i 0)
+            (set! i (- i 1))
+            (let [binding (get (.names p) i)
+                  mode (.mode binding)
+                  id (.id binding)]
+              (when (and (or (= mode Filter) (= mode User))
+                         (j/equal-text? (.doc p) (.name binding) name))
+                (when (and (= mode Filter) (= count 0))
+                  (return-from :out (emit! (mut p) Filter -1 -1 -1 id name)))
+                (when (and (= mode User)
+                           (= count (len (.params (Vec::at (.functions (.code p)) id)))))
+                  (let [start (links! (mut p) args)]
+                    (return-from :out (make! (mut p) User id start count)))))))
+          (let [entry (registry (j/extract (.doc p) name) count)
+                op (.op entry)]
+            (when (and (>= op Input) (<= op HaltError)) (set! (.. p code pull) true))
+            (when (= op Builtins) (return-from :out (list-builtins! (mut p))))
+            (when (= op IndexRows) (return-from :out (index-rows! (mut p) args)))
+            (when (= op JoinRows) (return-from :out (join-rows! (mut p) args)))
+            (when (= op InStream)
+              (let [source (if (= count 1) 0 (get args 0))
+                    tests (make! (mut p) Equal source (get args (- count 1)) -1)]
+                (return-from :out (make! (mut p) Any tests 0 -1))))
+            (when (= op Environment) (return-from :out (environment! (mut p))))
+            (when (= op RegexSplit)
+              (let [split (make! (mut p) Splits (get args 0) (get args 1) -1)]
+                (return-from :out (make! (mut p) Array split -1 -1))))
+            (when (< op 0)
+              (unless (failed? p)
+                (set! (.problem p) (str-of "{}/{} is not defined" (.query entry) count)))
+              (return-from :out (reject! (mut p) "unknown function")))
+            (make! (mut p)
+                   op
+                   (if (> count 0) (get args 0) -1)
+                   (if (> count 1) (get args 1) -1)
+                   (if (> count 2) (get args 2) -1)))))))
+
+;;; In a quoted string, a backslash followed by '(' starts an expression.
+;;; Resume at the byte after its matching ')', before tokenizing again.
+(defn string-piece! [(p (mut Parser)) (base i64) (piece (ref Str))] (-> i64)
+  (if (and (>= base 0) (= (Str::len piece) 0))
+      base
+      (let [value (j/string! (mut (.doc p)) piece)
+            id (valued! (mut p) Constant value)]
+        (if (< base 0) id (make! (mut p) Plus base id -1)))))
+
+(defn string! [(p (mut Parser)) (format i64)] (-> i64)
+  (block
+    :out
+      (let [end (Str::len (.source p))
+            (mut i) (.pos p)
+            (mut start) i
+            (mut s) (Str::new)
+            (mut result) -1]
+        (while (< i end)
+          (let [c (Str::byte (.source p) i)]
+            (cond
+              (= c 34)
+              (do
+                (io/append! (mut s) (.source p) start i)
+                (set! (.pos p) (+ i 1))
+                (next! (mut p))
+                (return-from :out (string-piece! (mut p) result s)))
+              (and (= c 92) (< (+ i 1) end) (= (Str::byte (.source p) (+ i 1)) 40))
+              (do
+                (io/append! (mut s) (.source p) start i)
+                (set! result (string-piece! (mut p) result s))
+                (io/clear! (mut s))
+                (set! (.pos p) (+ i 2))
+                (next! (mut p))
+                (let [value (expr! (mut p) 1 true true)
+                      formatter (plain! (mut p) format)
+                      formatted (make! (mut p) Pipe value formatter -1)]
+                  (set! result (make! (mut p) Plus result formatted -1)))
+                (unless (= (.token p) 41)
+                  (return-from :out (reject! (mut p) "expected ')' in string interpolation")))
+                (set! i (.pos p))
+                (set! start i))
+              (= c 92)
+              (do
+                (io/append! (mut s) (.source p) start i)
+                (set! i (t/escape! (.source p) i end (mut s)))
+                (when (< i 0) (return-from :out (reject! (mut p) "invalid string escape")))
+                (set! start i))
+              (< c 32) (return-from :out (reject! (mut p) "unescaped control character"))
+              :else (set! i (+ i 1)))))
+        (reject! (mut p) "unterminated string"))))
+
+(defn step! [(p (mut Parser)) (base i64) (id i64)] (-> i64)
+  (let [step (if (match! (mut p) 63) (make! (mut p) Try id -1 -1) id)]
+    (if (= base 0) step (make! (mut p) Pipe base step -1))))
+
+(defn field! [(p (mut Parser)) (base i64)] (-> i64)
+  (cond
+    (= (.token p) Name)
+    (let [name (name! (mut p))
+          id (valued! (mut p) Field name)]
+      (step! (mut p) base id))
+    (= (.token p) 34)
+    (let [key (string! (mut p) Text)
+          n (node (.code p) key)
+          id
+            (if (= (.op n) Constant)
+                (valued! (mut p) Field (.v n))
+                (make! (mut p) Index 0 key -1))]
+      (step! (mut p) base id))
+    :else (reject! (mut p) "expected a field name")))
+
+(defn subscript! [(p (mut Parser)) (base i64)] (-> i64)
+  (if (match! (mut p) 93)
+      (let [iter (plain! (mut p) Iterate)] (step! (mut p) base iter))
+      (let [first (if (= (.token p) 58) -1 (expr! (mut p) 1 true true))
+            slicing (match! (mut p) 58)
+            last (if (and slicing (!= (.token p) 93)) (expr! (mut p) 1 true true) -1)]
+        (expect! (mut p) 93 "expected ']' after subscript")
+        (make! (mut p) (if slicing Slice Index) base first last))))
+
+(defn object-key! [(p (mut Parser))] (-> i64)
+  (cond
+    (= (.token p) Name) (let [v (name! (mut p))] (valued! (mut p) Constant v))
+    (= (.token p) 34) (string! (mut p) Text)
+    (match! (mut p) 40)
+    (let [expr (expr! (mut p) 1 true true)]
+      (expect! (mut p) 41 "expected ')' after key")
+      expr)
+    :else (reject! (mut p) "expected an object key")))
+
+(defn object! [(p (mut Parser))] (-> i64)
+  (block
+    :out
+      (let [(mut pairs) (Vec::new [i64])]
+        (unless (= (.token p) 125)
+          (loop (let [position (.lo p)
+                      variable (match! (mut p) 36)
+                      quoted (= (.token p) 34)
+                      raw
+                        (if variable
+                            (let [name (name! (mut p))] (valued! (mut p) Constant name))
+                            (object-key! (mut p)))
+                      explicit (match! (mut p) 58)
+                      text (.v (node (.code p) raw))
+                      key (if (and variable explicit) (variable! (mut p) text position) raw)
+                      k (node (.code p) key)]
+                  (when (and (= (.op k) Constant) (!= (j/kind (.v k)) j/StringValue))
+                    (return-from :out (reject! (mut p) "object keys must be strings")))
+                  (let [val
+                          (cond
+                            explicit (expr! (mut p) 1 false true)
+                            variable (variable! (mut p) text position)
+                            (= (.op k) Constant) (valued! (mut p) Field text)
+                            quoted (plain! (mut p) Implicit)
+                            :else (return-from :out (reject! (mut p) "expected ':' after object key")))]
+                    (Vec::push! (mut pairs) key)
+                    (Vec::push! (mut pairs) val)))
+            (unless (match! (mut p) 44) (break))))
+        (expect! (mut p) 125 "expected '}'")
+        (let [start (links! (mut p) pairs)]
+          (make! (mut p) Object start (/ (len pairs) 2) -1)))))
+
+;;; Pattern variables are numbered within the binding before any are
+;;; added to the enclosing scope. This keeps the source expression and
+;;; the initial accumulator independent of the new variables.
+(defn capture! [(p (mut Parser)) (names (mut (Vec Value))) (name Value)] (-> i64)
+  (block :out
+    (for i (range (len names))
+      (when (j/equal-text? (.doc p) (get names i) name)
+        (return-from :out (make! (mut p) Variable i -1 -1))))
+    (let [i (len names)]
+      (Vec::push! (mut names) name)
+      (make! (mut p) Variable i -1 -1))))
+
+(defn destructure! [(p (mut Parser)) (names (mut (Vec Value))) (depth i64)] (-> i64)
+  (block :out
+    (when (> (+ (.depth p) depth) MaxNesting)
+      (return-from :out (reject! (mut p) "binding pattern is nested too deeply")))
+    (when (match! (mut p) 36)
+      (let [name (name! (mut p))] (return-from :out (capture! (mut p) (mut names) name))))
+    (let [object (match! (mut p) 123)
+          end (if object 125 93)
+          (mut fields) (Vec::new [i64])]
+      (unless (or object (match! (mut p) 91))
+        (return-from :out (reject! (mut p) "expected a binding pattern")))
+      (loop (let [variable (and object (match! (mut p) 36))
+                  key
+                    (cond
+                      variable (let [name (name! (mut p))] (valued! (mut p) Constant name))
+                      object (object-key! (mut p))
+                      :else -1)]
+              (when variable
+                (let [name (.v (node (.code p) key))
+                      capture (capture! (mut p) (mut names) name)]
+                  (Vec::push! (mut fields) key)
+                  (Vec::push! (mut fields) capture)))
+              (when (or (not variable) (= (.token p) 58))
+                (when object
+                  (let [k (node (.code p) key)]
+                    (when (and (= (.op k) Constant) (!= (j/kind (.v k)) j/StringValue))
+                      (return-from :out (reject! (mut p) "object keys must be strings"))))
+                  (expect! (mut p) 58 "expected ':' in object binding")
+                  (Vec::push! (mut fields) key))
+                (let [value (destructure! (mut p) (mut names) (+ depth 1))]
+                  (Vec::push! (mut fields) value))))
+        (unless (match! (mut p) 44) (break)))
+      (expect! (mut p) end "expected end of binding pattern")
+      (let [start (links! (mut p) fields)]
+        (make! (mut p) (if object Object Array) start (if object (/ (len fields) 2) (len fields)) -1)))))
+
+(defn patterns! [(p (mut Parser)) (names (mut (Vec Value))) (alternatives bool)] (-> i64)
+  (let [(mut variants) (Vec::new [i64])]
+    (loop (Vec::push! (mut variants) (destructure! (mut p) (mut names) 0))
+      (unless (and alternatives (match! (mut p) PatternAlt)) (break)))
+    (let [start (links! (mut p) variants)]
+      (make! (mut p) Patterns start (len variants) (len names)))))
+
+(defn introduce! [(p (mut Parser)) (id i64) (names (ref (Vec Value)))] (-> void)
+  (set! (.slot (Vec::at-mut (mut (.nodes (.code p))) id)) (.next-slot p))
+  (for i (range (len names)) (bind! (mut p) (get names i) Variable)))
+
+(defn label! [(p (mut Parser)) (comma bool)] (-> i64)
+  (expect! (mut p) 36 "expected label name")
+  (let [name (name! (mut p))
+        base (len (.names p))
+        slot (bind! (mut p) name Label)]
+    (expect! (mut p) 124 "expected '|' after label")
+    (let [body (expr! (mut p) 1 comma true)]
+      (j/trim! (mut (.names p)) base)
+      (emit! (mut p) Label body -1 -1 slot name))))
+
+(defn break-label! [(p (mut Parser))] (-> i64)
+  (block :out
+    (expect! (mut p) 36 "expected label name")
+    (let [name (name! (mut p))
+          (mut i) (len (.names p))]
+      (while (> i 0)
+        (set! i (- i 1))
+        (let [binding (get (.names p) i)]
+          (when (and (= (.mode binding) Label) (j/equal-text? (.doc p) (.name binding) name))
+            (return-from :out (emit! (mut p) Break -1 -1 -1 (.id binding) name))))))
+    (reject! (mut p) "undefined label")))
+
+(defn conditional! [(p (mut Parser))] (-> i64)
+  (block
+    :out
+      (let [guard (expr! (mut p) 1 true true)]
+        (unless (take-word! (mut p) "then") (return-from :out (reject! (mut p) "expected then")))
+        (let [yes (expr! (mut p) 1 true true)
+              more (take-word! (mut p) "elif")
+              no
+                (cond
+                  more
+                  (do
+                    (when (> (.depth p) MaxNesting)
+                      (return-from :out (reject! (mut p) "too many nested conditionals")))
+                    (set! (.depth p) (+ (.depth p) 1))
+                    (let [next (conditional! (mut p))]
+                      (set! (.depth p) (- (.depth p) 1))
+                      next))
+                  (take-word! (mut p) "else") (expr! (mut p) 1 true true)
+                  :else 0)]
+          (unless (or more (take-word! (mut p) "end"))
+            (return-from :out (reject! (mut p) "expected end")))
+          (make! (mut p) Conditional guard yes no)))))
+
+(defn fold! [(p (mut Parser)) (op i64)] (-> i64)
+  (block
+    :out
+      (let [seq (expr! (mut p) 1 true false)]
+        (unless (take-word! (mut p) "as")
+          (return-from :out (reject! (mut p) "expected as and a binding pattern")))
+        (let [(mut names) (Vec::new [Value])
+              pattern (patterns! (mut p) (mut names) false)
+              base (len (.names p))]
+          (expect! (mut p) 40 "expected '(' before accumulator")
+          (let [init (expr! (mut p) 1 true true)]
+            (expect! (mut p) 59 "expected ';' after initial value")
+            (introduce! (mut p) pattern names)
+            (let [update (expr! (mut p) 1 true true)
+                  extract (if (and (= op Foreach) (match! (mut p) 59)) (expr! (mut p) 1 true true) 0)]
+              (expect! (mut p) 41 "expected ')' after accumulator")
+              (j/trim! (mut (.names p)) base)
+              (emit! (mut p) op seq init update pattern (j/integer extract))))))))
+
+(defn function! [(p (mut Parser))] (-> void)
+  (let [name (name! (mut p))
+        index (len (.functions (.code p)))
+        scope (len (.names p))]
+    (Vec::push! (mut (.names p))
+                (Binding
+                  :name name
+                  :mode User
+                  :id index
+                  :v (j/nil)))
+    (let [(mut params) (Vec::new [Param])]
+      (when (match! (mut p) 40)
+        (loop (let [var (match! (mut p) 36)
+                    arg (name! (mut p))
+                    id (bind! (mut p) arg (if var Variable Filter))]
+                (Vec::push! (mut params) (Param :id id :variable var)))
+          (unless (match! (mut p) 59) (break)))
+        (expect! (mut p) 41 "expected ')' after parameters"))
+      (Vec::push! (mut (.functions (.code p))) (Function :params params :body -1)))
+    (expect! (mut p) 58 "expected ':' before function body")
+    (let [body (expr! (mut p) 1 true true)]
+      (set! (.body (Vec::at-mut (mut (.functions (.code p))) index)) body))
+    (j/trim! (mut (.names p)) (+ scope 1))
+    (expect! (mut p) 59 "expected ';' after function body")))
+
+(defn definition! [(p (mut Parser)) (comma bool)] (-> i64)
+  (let [scope (len (.names p))]
+    (function! (mut p))
+    (let [result (expr! (mut p) 1 comma true)]
+      (j/trim! (mut (.names p)) scope)
+      result)))
+
+(defn container! [(p (mut Parser)) (array bool)] (-> i64)
+  (set! (.containers p) (+ (.containers p) 1))
+  (cond
+    (> (.containers p) 512) (reject! (mut p) "too many constructors")
+    (not array) (object! (mut p))
+    :else
+    (let [items (if (= (.token p) 93) (plain! (mut p) Empty) (expr! (mut p) 1 true true))]
+      (expect! (mut p) 93 "expected ']'")
+      (make! (mut p) Array items -1 -1))))
+
+(defn primary! [(p (mut Parser)) (comma bool)] (-> i64)
+  (cond
+    (failed? p) 0
+    (= (.token p) 46)
+    (let [at (.pos p)]
+      (next! (mut p))
+      (if (and (= (.lo p) at) (or (= (.token p) Name) (= (.token p) 34)))
+          (field! (mut p) 0)
+          0))
+    (match! (mut p) Recur) (plain! (mut p) Descend)
+    (match! (mut p) 40)
+    (let [expr (expr! (mut p) 1 true true)]
+      (expect! (mut p) 41 "expected ')'")
+      expr)
+    (match! (mut p) 91) (container! (mut p) true)
+    (match! (mut p) 123) (container! (mut p) false)
+    (match! (mut p) 45) (let [id (expr! (mut p) 10 true true)] (make! (mut p) Negate id -1 -1))
+    (= (.token p) Number)
+    (let [v
+            (if (= (Str::byte (.source p) (.lo p)) 46)
+                (let [(mut s) (Str::from "0")]
+                  (io/append! (mut s) (.source p) (.lo p) (.pos p))
+                  (j/save-number! (mut (.doc p)) s 0 (Str::len s)))
+                (j/save-number! (mut (.doc p)) (.source p) (.lo p) (.pos p)))]
+      (next! (mut p))
+      (valued! (mut p) Constant v))
+    (= (.token p) 34) (string! (mut p) Text)
+    (match! (mut p) 36)
+    (let [position (.lo p)
+          name (name! (mut p))]
+      (variable! (mut p) name position))
+    (match! (mut p) 64)
+    (let [name (name! (mut p))
+          op (format-op (j/extract (.doc p) name))]
+      (cond
+        (< op 0) (reject! (mut p) "unknown format")
+        (= (.token p) 34) (string! (mut p) op)
+        :else (plain! (mut p) op)))
+    (take-word! (mut p) "null") (valued! (mut p) Constant (j/nil))
+    (take-word! (mut p) "true") (valued! (mut p) Constant (j/yes true))
+    (take-word! (mut p) "false") (valued! (mut p) Constant (j/yes false))
+    (take-word! (mut p) "if") (conditional! (mut p))
+    (take-word! (mut p) "try")
+    (let [body (expr! (mut p) 10 false true)
+          handler (if (take-word! (mut p) "catch") (expr! (mut p) 10 false true) -1)]
+      (make! (mut p) Try body handler -1))
+    (take-word! (mut p) "reduce") (fold! (mut p) Reduce)
+    (take-word! (mut p) "foreach") (fold! (mut p) Foreach)
+    (take-word! (mut p) "def") (definition! (mut p) comma)
+    (take-word! (mut p) "label") (label! (mut p) comma)
+    (take-word! (mut p) "break") (break-label! (mut p))
+    (= (.token p) Name) (let [name (name! (mut p))] (invoke! (mut p) name))
+    :else (reject! (mut p) "expected a value")))
+
+(defn postfix! [(p (mut Parser)) (comma bool)] (-> i64)
+  (let [(mut base) (primary! (mut p) comma)]
+    (loop (cond
+            (match! (mut p) 46)
+            (set! base (if (match! (mut p) 91) (subscript! (mut p) base) (field! (mut p) base)))
+            (match! (mut p) 91) (set! base (subscript! (mut p) base))
+            (match! (mut p) 63) (set! base (make! (mut p) Try base -1 -1))
+            :else (break)))
+    base))
+
+(defn infix [(p (ref Parser)) (comma bool)] (-> i64)
+  (case (.token p)
+    124 Pipe
+    44 (if comma Comma -1)
+    SlashSlash Alternative
+    43 Plus
+    45 Minus
+    42 Times
+    47 Divide
+    37 Modulo
+    EqEq Equal
+    BangEq Unequal
+    60 Less
+    62 Greater
+    LtEq LessEq
+    GtEq GreaterEq
+    61 Assign
+    PipeEq Update
+    PlusEq Inc
+    MinusEq Dec
+    TimesEq Scale
+    DivEq DivAssign
+    ModEq ModAssign
+    AltEq Default
+    Name (cond (word? p "and") And (word? p "or") Or :else -1)
+    -1))
+
+(defn precedence [(op i64)] (-> i64)
+  (cond
+    (< op 0) 0
+    (= op Pipe) 1
+    (= op Comma) 2
+    (and (>= op Assign) (<= op Default)) 3
+    (= op Alternative) 4
+    (= op Or) 5
+    (= op And) 6
+    (and (>= op Equal) (<= op GreaterEq)) 7
+    (or (= op Plus) (= op Minus)) 8
+    :else 9))
+
+(defn expr! [(p (mut Parser)) (minimum i64) (comma bool) (binding bool)] (-> i64)
+  (block :out
+    (when (> (.depth p) MaxNesting) (return-from :out (reject! (mut p) "query is nested too deeply")))
+    (set! (.depth p) (+ (.depth p) 1))
+    (let [(mut left) (postfix! (mut p) comma)]
+      (loop (when (and binding (<= minimum 2) (take-word! (mut p) "as"))
+              (let [(mut names) (Vec::new [Value])
+                    base (len (.names p))
+                    pattern (patterns! (mut p) (mut names) true)]
+                (expect! (mut p) 124 "expected '|' after binding")
+                (introduce! (mut p) pattern names)
+                (let [body (expr! (mut p) 1 comma true)]
+                  (set! left (emit! (mut p) Bind left body -1 pattern (j/nil))))
+                (j/trim! (mut (.names p)) base))
+              (break))
+        (let [op (infix p comma)
+              prec (precedence op)]
+          (when (< prec minimum) (break))
+          (next! (mut p))
+          (let [right (expr! (mut p) (if (= op Alternative) prec (+ prec 1)) comma binding)]
+            (set! left (make! (mut p) op left right -1)))))
+      (set! (.depth p) (- (.depth p) 1))
+      left)))
+
+;;; Preserve the original syntax tree for path analysis. A long flat
+;;; operator chain also gets its operands in source order, so ordinary
+;;; projection and comma chains do not consume one call frame per step.
+(defn series? [(op i64)] (-> bool)
+  (or (= op Pipe) (= op Comma) (= op And) (= op Or)))
+
+(defn series! [(code (mut Program)) (id i64)] (-> void)
+  (let [op (.op (node code id))
+        (mut i) id
+        (mut count) 1]
+    (while (= (.op (node code i)) op)
+      (set! count (+ count 1))
+      (set! i (.a (node code i))))
+    (when (>= count 16)
+      (let [start (len (.links code))]
+        (Vec::reserve! (mut (.links code)) count)
+        (for k (range count) (Vec::push! (mut (.links code)) 0))
+        (set! i id)
+        (for k (range 1 count)
+          (let [part (node code i)]
+            (set! (mut (.links code)) (- (+ start count) k) (.b part))
+            (set! i (.a part))))
+        (set! (mut (.links code)) start i)
+        (set! (.slot (Vec::at-mut (mut (.nodes code)) id)) start)
+        (set! (.c (Vec::at-mut (mut (.nodes code)) id)) count)))))
+
+(defn compile-series! [(code (mut Program))] (-> void)
+  (when (>= (len (.nodes code)) 16)
+    (let [(mut inner) (Vec::new [bool])]
+      (Vec::reserve! (mut inner) (len (.nodes code)))
+      (for i (range (len (.nodes code)))
+        (Vec::push! (mut inner) false)
+        (let [n (node code i)]
+          (when (and (series? (.op n)) (= (.op (node code (.a n))) (.op n)))
+            (set! (mut inner) (.a n) true))))
+      (for i (range (len inner))
+        (when (and (not (get inner i)) (series? (.op (node code i))))
+          (series! (mut code) i))))))
+
+;;; Metadata admits literals and constant containers only. Parse directly
+;;; into JSON values so loading a library never executes a filter.
+(defn literal-string! [(p (mut Parser))] (-> Value)
+  (block :out
+    (when (= (.token p) 34)
+      (let [id (string! (mut p) Text)
+            expr (node (.code p) id)]
+        (when (and (= (.op expr) Constant) (= (j/kind (.v expr)) j/StringValue))
+          (return-from :out (.v expr)))))
+    (reject! (mut p) "expected a constant string")
+    (j/missing)))
+
+(defn metadata-value! [(p (mut Parser)) (depth i64)] (-> Value)
+  (block :out
+    (when (> depth 64) (reject! (mut p) "module metadata is nested too deeply"))
+    (when (failed? p) (return-from :out (j/missing)))
+    (cond
+      (= (.token p) 34) (literal-string! (mut p))
+      (take-word! (mut p) "null") (j/nil)
+      (take-word! (mut p) "true") (j/yes true)
+      (take-word! (mut p) "false") (j/yes false)
+      (or (= (.token p) Number) (= (.token p) 45))
+      (let [negative (match! (mut p) 45)
+            (mut number) (Str::new)]
+        (unless (= (.token p) Number)
+          (reject! (mut p) "expected a number")
+          (return-from :out (j/missing)))
+        (when negative (Str::push! (mut number) 45))
+        (when (= (Str::byte (.source p) (.lo p)) 46) (Str::push! (mut number) 48))
+        (io/append! (mut number) (.source p) (.lo p) (.pos p))
+        (next! (mut p))
+        (j/save-number! (mut (.doc p)) number 0 (Str::len number)))
+      (match! (mut p) 40)
+      (let [result (metadata-value! (mut p) (+ depth 1))]
+        (expect! (mut p) 41 "expected ')' in metadata")
+        result)
+      (or (= (.token p) 91) (= (.token p) 123))
+      (let [object (= (.token p) 123)
+            end (if object 125 93)
+            (mut b) (j/object (.doc p))]
+        (next! (mut p))
+        (while (and (!= (.token p) end) (not (failed? p)))
+          (if object
+              (let [name (if (= (.token p) Name) (name! (mut p)) (literal-string! (mut p)))]
+                (expect! (mut p) 58 "expected ':' in metadata")
+                (let [value (metadata-value! (mut p) (+ depth 1))]
+                  (unless (failed? p) (j/put! (mut (.doc p)) (mut b) name value))))
+              (let [value (metadata-value! (mut p) (+ depth 1))]
+                (j/push! (mut (.doc p)) value)))
+          (unless (match! (mut p) 44) (break)))
+        (expect! (mut p) end "expected end of metadata")
+        (j/finish! (mut (.doc p)) (if object j/Object j/Array) (.lo b)))
+      :else (do (reject! (mut p) "module metadata must be constant") (j/missing)))))
+
+(defn metadata! [(p (mut Parser)) (required bool)] (-> Value)
+  (let [meta
+          (if (and (not required) (= (.token p) 59))
+              (j/container j/Object 0 0 1)
+              (metadata-value! (mut p) 0))]
+    (unless (= (j/kind meta) j/Object) (reject! (mut p) "module metadata must be an object"))
+    (expect! (mut p) 59 "expected ';' after module directive")
+    meta))
+
+(defn import! [(p (mut Parser)) (parent i64) (deps (mut (Vec Value))) (depth i64)] (-> void)
+  (block :done
+    (let [include (word? p "include")]
+      (next! (mut p))
+      (let [path (literal-string! (mut p))]
+        (unless (or include (take-word! (mut p) "as")) (reject! (mut p) "expected module alias"))
+        (let [data (and (not include) (match! (mut p) 36))
+              prefix (if include (j/nil) (name! (mut p)))
+              meta (metadata! (mut p) false)]
+          (when (failed? p) (return-from :done 0))
+          (let [search (j/named (.doc p) meta "search")
+                dep (lib/dependency! (mut (.doc p)) meta path prefix data)
+                name (j/extract (.doc p) path)
+                index (load! (mut p) parent name search data (+ depth 1))]
+            (when (failed? p) (return-from :done 0))
+            (Vec::push! (mut deps) dep)
+            (if data
+                (let [value (.meta (Vec::at (.libraries p) index))
+                      long (lib/qualified! (mut (.doc p)) prefix prefix)]
+                  (bind-constant! (mut p) prefix value)
+                  (bind-constant! (mut p) long value))
+                (let [library (Vec::at (.libraries p) index)]
+                  (for i (range (len (.exports library)))
+                    (let [item (get (.exports library) i)
+                          key (lib/qualified! (mut (.doc p)) prefix (.name item))]
+                      (Vec::push! (mut (.names p))
+                                  (Binding
+                                    :name key
+                                    :mode User
+                                    :id (.id item)
+                                    :v (j/nil)))))))))))
+    0))
+
+(defn preamble! [(p (mut Parser)) (parent i64) (deps (mut (Vec Value))) (depth i64)] (-> Value)
+  (let [metadata
+          (if (take-word! (mut p) "module") (metadata! (mut p) true) (j/container j/Object 0 0 1))]
+    (while (or (word? p "import") (word? p "include"))
+      (import! (mut p) parent (mut deps) depth))
+    metadata))
+
+;;; Imports have independent lexical scopes. Their definitions are linked
+;;; once by index into the same code vector. Only top-level definitions
+;;; become exports. Imported aliases and local variables stay private.
+(defn library! [(p (mut Parser)) (index i64) (source Str) (depth i64)] (-> Value)
+  (let [token (.token p)
+        lo (.lo p)
+        pos (.pos p)
+        filename (.filename p)
+        previous (replace! (mut (.source p)) source)
+        outer (replace! (mut (.names p)) (Vec::new [Binding]))
+        path (j/string! (mut (.doc p)) (.. (Vec::at (.libraries p) index) file path))
+        (mut deps) (Vec::new [Value])
+        (mut defs) (Vec::new [Value])]
+    (for i (range (.globals p)) (Vec::push! (mut (.names p)) (get outer i)))
+    (set! (.filename p) path)
+    (set! (.pos p) (t/bom (.source p)))
+    (next! (mut p))
+    (let [meta (preamble! (mut p) index (mut deps) depth)]
+      (while (take-word! (mut p) "def")
+        (let [at (len (.names p))]
+          (function! (mut p))
+          (when (failed? p) (break))
+          (let [binding (get (.names p) at)
+                id (.id binding)
+                arity (len (.params (Vec::at (.. p code functions) id)))
+                name (j/extract (.doc p) (.name binding))
+                signature (j/string! (mut (.doc p)) (str-of "{}/{}" name arity))]
+            (Vec::push! (mut defs) signature)
+            (Vec::push! (mut (.exports (Vec::at-mut (mut (.libraries p)) index)))
+                        (lib/Export :name (.name binding) :id id)))))
+      (unless (= (.token p) -1) (reject! (mut p) "expected a module definition"))
+      (set! (.source p) previous)
+      (set! (.names p) outer)
+      (set! (.filename p) filename)
+      (set! (.token p) (if (failed? p) -1 token))
+      (set! (.lo p) lo)
+      (set! (.pos p) pos)
+      (if (failed? p) (j/missing) (lib/metadata! (mut (.doc p)) meta deps defs)))))
+
+(defn load! [(p (mut Parser)) (parent i64) (name (ref Str)) (search Value) (data bool) (depth i64)]
+  (-> i64)
+  (block :out
+    (when (> depth 64) (return-from :out (reject! (mut p) "module imports are nested too deeply")))
+    (match (lib/candidates (.. p code roots) (.libraries p) parent (.doc p) name search data)
+      (Err [reason]
+           (set! (.problem p) reason)
+           (return-from :out (reject! (mut p) "invalid module path")))
+      (Ok [files]
+          (for i (range (len files))
+            (let [file (Vec::at files i)
+                  cached (lib/cached (.libraries p) file)]
+              (when (>= cached 0)
+                (when (.busy (Vec::at (.libraries p) cached)) (reject! (mut p) "cyclic module import"))
+                (return-from :out cached))
+              (match (io/read-all (.path file))
+                (None [] 0)
+                (Some [source]
+                      (let [index (len (.libraries p))
+                            entry
+                              (lib/File
+                                :root (.root file)
+                                :folder (Str::copy (.folder file))
+                                :path (Str::copy (.path file)))]
+                        (Vec::push! (mut (.libraries p)) (lib/empty entry))
+                        (let [meta
+                                (cond
+                                  data (j/external! (mut (.doc p)) source true)
+                                  (t/valid? source 0 (Str::len source))
+                                  (library! (mut p) index source depth)
+                                  :else (j/missing))]
+                          (when (= (j/kind meta) j/Missing)
+                            (unless (failed? p) (reject! (mut p) "invalid JSON or UTF-8"))
+                            (let [report (str-of "{}: {}" (.path file) (.problem p))]
+                              (set! (.problem p) report)))
+                          (set! (.busy (Vec::at-mut (mut (.libraries p)) index)) false)
+                          (set! (.meta (Vec::at-mut (mut (.libraries p)) index)) meta)
+                          (return-from :out index)))))))))
+    (set! (.problem p) (str-of "cannot find module {} in the library path" name))
+    (reject! (mut p) "module not found")))
+
+(defn module-meta! [(code (ref Program)) (d (mut Doc)) (value Value)] (-> (Result Value Str))
+  (block :out
+    (unless (= (j/kind value) j/StringValue)
+      (return-from :out (Err (Str::from "modulemeta requires a module name"))))
+    (let [(mut p) (parser (Str::new))
+          name (j/extract d value)]
+      (plain! (mut p) Identity)
+      (for i (range (len (.roots code)))
+        (Vec::push! (mut (.. p code roots)) (Str::copy (Vec::at (.roots code) i))))
+      (let [index (load! (mut p) -1 name (j/missing) false 1)]
+        (when (failed? p) (return-from :out (Err (Str::copy (.problem p)))))
+        (let [metadata (.meta (Vec::at (.libraries p) index))
+              text (j/stringify (.doc p) metadata)
+              result (j/external! (mut d) text false)]
+          (Ok result))))))
+
+(defn compile! [(p (mut Parser))] (-> bool)
+  ; Node zero is the identity, including implicit input in .[key] and foreach.
+  (plain! (mut p) Identity)
+  (if (t/valid? (.source p) 0 (Str::len (.source p)))
+      (do
+        (set! (.pos p) (t/bom (.source p)))
+        (next! (mut p))
+        (when (or (word? p "module") (word? p "include") (word? p "import"))
+          (set! (.globals p) (len (.names p)))
+          (let [(mut deps) (Vec::new [Value])]
+            (preamble! (mut p) -1 (mut deps) 0)))
+        (let [root (expr! (mut p) 1 true true)]
+          (set! (.root (.code p)) root))
+        (unless (= (.token p) -1) (reject! (mut p) "unexpected token")))
+      (reject! (mut p) "invalid UTF-8"))
+  (unless (failed? p) (compile-series! (mut (.code p))))
+  (not (failed? p)))

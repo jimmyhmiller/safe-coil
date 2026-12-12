@@ -1,0 +1,164 @@
+;;; Shared option and quantity parsing for the tree tools.
+(module race.options)
+
+(export Arg split is? number amount lower)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.core" :use [size nth])
+(import "safe.vec" :use [Vec])
+(import "race.entry" :as ent)
+(import "race.io" :as io)
+
+(defstruct Arg
+  [(opt Str)
+   (value Str :default (Str::new))
+   (has-value bool :default false)
+   (exec bool :default false)])
+
+(defn is? :inline (Always) [(key (ref Str)) (short (slice u8)) (long (slice u8))] (-> bool)
+  (or (io/eq? key short) (io/eq? key long)))
+
+(defn takes? [(option (ref Str)) (short (slice u8)) (long (slice u8))] (-> bool)
+  (block :done
+    (let [n (Str::len option)]
+      (if (= n 2)
+          (for j (range 0 (size short))
+            (when (= (nth short j) (Str::byte option 1)) (return-from :done true)))
+          (let [(mut start) 0]
+            (for j (range 0 (+ (size long) 1))
+              (when (or (= j (size long)) (= (nth long j) 32))
+                (when (= (- n 2) (- j start))
+                  (let [(mut equal) true]
+                    (for k (range 0 (- n 2))
+                      (when (!= (Str::byte option (+ 2 k)) (nth long (+ start k)))
+                        (set! equal false)))
+                    (when equal (return-from :done true))))
+                (set! start (+ j 1)))))))
+    false))
+
+;;; Preserve input order. After -x or -X, arguments through the next ";"
+;;; are passed verbatim, including anything that looks like another flag.
+(defn split [(args (ref (Vec Str))) (short (slice u8)) (long (slice u8)) (commands bool)]
+  (-> (Result (Vec Arg) Str))
+  (block
+    :done
+      (let [n (Vec::len args)
+            (mut out) (Vec::new [Arg])
+            (mut stopped) false
+            (mut i) 0]
+        (while (< i n)
+          (let [s (Vec::at args i)
+                end (Str::len s)]
+            (set! i (+ i 1))
+            (when (or stopped (< end 2) (!= (Str::byte s 0) 45))
+              (Vec::push! (mut out)
+                          (Arg
+                            :opt (Str::new)
+                            :value (clone s)
+                            :has-value true))
+              (continue))
+            (when (io/eq? s "--") (set! stopped true) (continue))
+            (let [long? (= (Str::byte s 1) 45)
+                  (mut pos) 1]
+              (while (< pos end)
+                (let [cut (if long? (io/find-byte s 2 end 61) (+ pos 1))
+                      key
+                        (if long?
+                            (ent/copy-range s 0 cut)
+                            (let [(mut flag) (Str::from "-")]
+                              (Str::push! (mut flag) (Str::byte s pos))
+                              flag))
+                      need (takes? key short long)
+                      exec (and commands (or (is? key "-x" "--exec") (is? key "-X" "--exec-batch")))]
+                  (set! pos cut)
+                  (cond
+                    (and (< pos end) (or long? need))
+                    (let [start (if (= (Str::byte s pos) 61) (+ pos 1) pos)]
+                      (Vec::push! (mut out)
+                                  (Arg
+                                    :opt key
+                                    :value (ent/copy-range s start end)
+                                    :has-value true))
+                      (set! pos end))
+                    need
+                    (do
+                      (when (>= i n)
+                        (return-from :done (Err (str-of "{} needs a value" key))))
+                      (Vec::push! (mut out)
+                                  (Arg
+                                    :opt key
+                                    :value (clone (Vec::at args i))
+                                    :has-value true))
+                      (set! i (+ i 1)))
+                    :else (Vec::push! (mut out) (Arg :opt key)))
+                  (when exec
+                    (while (< i n)
+                      (let [item (Vec::at args i)]
+                        (set! i (+ i 1))
+                        (when (io/eq? item ";") (break))
+                        (Vec::push! (mut out)
+                                    (Arg
+                                      :opt (Str::new)
+                                      :value (clone item)
+                                      :exec true))))))))))
+        (Ok out))))
+
+(defn lower [(s (ref Str))] (-> Str)
+  (let [(mut out) (Str::with-capacity (Str::len s))]
+    (for i (range 0 (Str::len s))
+      (let [c (Str::byte s i)]
+        (Str::push! (mut out) (if (and (>= c 65) (<= c 90)) (| c 32) c))))
+    out))
+
+;;; Unsigned integer with no sign, returning -1 for invalid input.
+(defn number [(s (ref Str))] (-> i64)
+  (if (or (= (Str::len s) 0) (< (Str::byte s 0) 48) (> (Str::byte s 0) 57)) -1 (io/num s -1)))
+
+;;; Units are decimal in fd, binary in du. The optional i explicitly
+;;; requests powers of 1024. Compute fractional units in integer bytes.
+(defn amount [(s (ref Str)) (start i64) (binary bool) (require-unit bool)] (-> i64)
+  (block
+    :done
+      (let [n (Str::len s)
+            (mut i) start
+            (mut fraction) false
+            (mut denominator) 1
+            (mut value) 0]
+        (while (< i n)
+          (let [b (Str::byte s i)]
+            (cond
+              (and binary (not fraction) (= b 46) (> i start)) (set! fraction true)
+              (and (>= b 48) (<= b 57))
+              (do
+                (when (> value 922337203685477579) (return-from :done -1))
+                (set! value (+ (* value 10) (- (cast i64 b) 48)))
+                (when fraction
+                  (when (> denominator 100000000) (return-from :done -1))
+                  (set! denominator (* denominator 10))))
+              :else (break))
+            (set! i (+ i 1))))
+        (when (or (= i start) (and fraction (= denominator 1))) (return-from :done -1))
+        (when (= i n) (return-from :done (if require-unit -1 (/ value denominator))))
+        (let [unit (lower (ent/copy-range s i n))
+              first (Str::byte unit 0)
+              power
+                (cond
+                  (= first 98) 0
+                  (= first 107) 1
+                  (= first 109) 2
+                  (= first 103) 3
+                  (= first 116) 4
+                  (= first 112) 5
+                  :else -1)
+              has-i (and (< (+ i 1) n) (= (Str::byte unit 1) 105))
+              suffix (+ i (if has-i 2 1))
+              factor (if (or binary has-i) 1024 1000)]
+          (when (or (< power 0)
+                    (and (= power 0) (!= (Str::len unit) 1))
+                    (and binary has-i (= suffix n))
+                    (and (!= suffix n) (or (!= (+ suffix 1) n) (!= (Str::byte unit (- suffix i)) 98))))
+            (return-from :done -1))
+          (for k (range 0 power)
+            (when (> value (/ 9223372036854775807 factor)) (return-from :done -1))
+            (set! value (* value factor)))
+          (/ value denominator)))))

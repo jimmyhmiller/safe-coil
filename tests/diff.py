@@ -10,8 +10,9 @@ of a moved value) is set aside: the checker never saw it. For the rest, the
 checker must accept exactly what the model accepts. build/diff/results.txt lists
 every program with both verdicts.
 
-Exit status 1 if the checker accepts a program the model refuses or the compiler
-fails without giving a verdict. COIL names the compiler to use when it is not
+Exit status 1 if the checker accepts a program the model refuses, the compiler
+fails without giving a verdict, or a model-approved hand case fails to reach
+the checker. COIL names the compiler to use when it is not
 the `coil` on PATH.
 """
 import concurrent.futures, os, subprocess, sys
@@ -51,6 +52,7 @@ for line in open(os.path.join(out, "verdicts.txt")):
 table, reasons, unsound, strict, refused, details, reborrow = {}, {}, [], [], {}, [], {}
 closure_kind = {}
 failures = []
+translation_failures = []
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     for name, verdict, why in pool.map(coil, sorted(model)):
         details.append(f"{name} model={model[name]} checker={verdict} {why}")
@@ -66,7 +68,9 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         key = (model[name], verdict)
         table[key] = table.get(key, 0) + 1
         if key == ("accept", "compiler"):
-            refused[why + "  [" + name + "]"] = refused.get(why, 0) + 1
+            refused[name] = why
+            if name.startswith("c"):
+                translation_failures.append(name)
         if key == ("reject", "accept"):
             unsound.append(name)
         if key == ("accept", "reject"):
@@ -89,8 +93,10 @@ if closure_kind:
 open(os.path.join(out, "results.txt"), "w").write("\n".join(details) + "\n")
 if refused:
     print("the compiler refuses what the model accepts:")
-    for why, count in sorted(refused.items())[:40]:
-        print(f"    {why[:210]}")
+    for name, why in sorted(refused.items())[:40]:
+        print(f"    {why[:210]}  [{name}]")
+if translation_failures:
+    print("model-approved hand cases refused by the compiler: " + " ".join(translation_failures))
 if strict:
     print("the checker refuses what the model accepts:")
     for why, count in sorted(reasons.items(), key=lambda kv: -kv[1]):
@@ -102,4 +108,4 @@ if failures:
     print(f"compiler failures without a verdict: {len(failures)}")
     for name, why in failures[:40]:
         print(f"    {name}: {why}")
-sys.exit(1 if unsound or failures else 0)
+sys.exit(1 if unsound or failures or translation_failures else 0)

@@ -9,3 +9,8 @@
 (impl Linear Deal)
 (defn half [(d Deal)] (-> i64) (let [a (.a d)] (commit a)))
 (defn main [] (-> i64) (half (Deal :a (open 1) :b (open 2))))
+
+;; Moving the first field leaves the second obligation in the wrapper.
+(defstruct Both [T] [(left T) (right T)])
+;; expect-safe: a linear `(case.bad-linear-partly-taken.Both T)` is dropped here
+(defn first-only [T] [(w (Both T))] (-> T) (.left w))

@@ -1,0 +1,173 @@
+;;; The ordinary Git index, versions 2, 3 and 4. See gitformat-index.
+;;; Each record updates a single name buffer. Version 4 retains a common
+;;; prefix of the previous path. The tree walk is never used as a fallback.
+(module race.fdindex)
+
+(export Index open next!)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.core" :use [borrow])
+(import "race.io" :as io)
+(import "race.entry" :as ent)
+(import "race.options" :as opt)
+
+(defstruct Index
+  [(data Str)
+   (prefix Str)
+   (version i64)
+   (hash-width i64)
+   (at i64 :default 12)
+   (remaining i64)
+   (name Str :default (Str::new))])
+
+(defn be16 [(s (ref Str)) (at i64)] (-> i64)
+  (+ (* (cast i64 (Str::byte s at)) 256) (cast i64 (Str::byte s (+ 1 at)))))
+
+(defn be32 [(s (ref Str)) (at i64)] (-> i64)
+  (+ (* (be16 s at) 65536) (be16 s (+ at 2))))
+
+(defn git-dir [(path (ref Str)) (parent (ref Str))] (-> (Option Str))
+  (block :done
+    (when (= (ent/kind path true) ent/Folder) (return-from :done (Some (clone path))))
+    (match (io/read-all path)
+      (None [] (None [Str]))
+      (Some [file]
+            (let [end (io/find-byte file 0 (Str::len file) 10)]
+              (when (or (<= end 8) (not (ent/same? file 0 8 "gitdir: ")))
+                (return-from :done (None [Str])))
+              (let [dir (ent/copy-range file 8 end)]
+                (if (= (Str::byte dir 0) 47) (Some dir) (Some (ent/joined parent dir)))))))))
+
+(defn hash-width [(git (ref Str))] (-> i64)
+  (match (io/read-all (str-of "{}/config" git))
+    (None [] 20)
+    (Some [config]
+          (let [lower (opt/lower config)
+                n (Str::len lower)
+                loc (io/find-substr lower 0 n (Str::from "objectformat"))]
+            (if (= loc n)
+                20
+                (let [end (io/find-byte lower loc n 10)]
+                  (if (< (io/find-substr lower loc end (Str::from "sha256")) end) 32 20)))))))
+
+(defn read-index [(git (ref Str)) (prefix Str)] (-> (Result Index Str))
+  (block
+    :done
+      (let [file (str-of "{}/index" git)]
+        (unless (ent/exists? file)
+          (return-from
+            :done
+              (Ok (Index
+                    :data (Str::new)
+                    :prefix prefix
+                    :version 2
+                    :hash-width 20
+                    :remaining 0))))
+        (match (io/read-all file)
+          (None [] (Err (str-of "cannot read {}" file)))
+          (Some [data]
+                (let [n (Str::len data)
+                      hash (hash-width git)]
+                  (when (or (< n (+ 12 hash)) (not (ent/same? data 0 4 "DIRC")))
+                    (return-from :done (Err (str-of "invalid Git index at {}" file))))
+                  (let [v (be32 data 4)
+                        count (be32 data 8)]
+                    (if (or (< v 2) (> v 4))
+                        (Err (str-of "unsupported Git index version {}" v))
+                        (Ok (Index
+                              :data data
+                              :prefix prefix
+                              :version v
+                              :hash-width hash
+                              :remaining count))))))))))
+
+;;; Absolute root without a trailing slash, except "/".
+(defn open [(root (ref Str))] (-> (Result Index Str))
+  (block
+    :done
+      (let [(mut end) (Str::len root)]
+        (loop (let [dir (ent/copy-range root 0 end)
+                    path (ent/joined dir (Str::from ".git"))]
+                (when (ent/exists? path)
+                  (match (git-dir path dir)
+                    (None [] (return-from :done (Err (str-of "cannot read {}" path))))
+                    (Some [git]
+                          (let [(mut prefix)
+                                  (ent/copy-range root
+                                                  (if (and (> end 1) (< end (Str::len root)))
+                                                      (+ end 1)
+                                                      end)
+                                                  (Str::len root))]
+                            (ent/slash! (mut prefix))
+                            (return-from :done (read-index git prefix))))))
+                (when (<= end 1) (break))
+                (let [slash (io/find-last root 0 end 47)]
+                  (set! end (if (= slash 0) 1 slash)))))
+        (Err (str-of "{} is outside a Git work tree" root)))))
+
+(defn normal? [(name (ref Str))] (-> bool)
+  (block :done
+    (let [(mut start) 0
+          n (Str::len name)]
+      (loop (let [end (io/find-byte name start n 47)]
+              (when (or (= start end)
+                        (ent/same? name start end ".")
+                        (ent/same? name start end "..")
+                        (ent/same? name start end ".git"))
+                (return-from :done false))
+              (when (= end n) (break))
+              (set! start (+ 1 end)))))
+    true))
+
+;;; A positive result is a vnode kind, zero means end, -1 means corrupt
+;;; or unsupported. Every variable-width access is bounded by END.
+(defn next! [(index (mut Index))] (-> i64)
+  (block
+    :done
+      (let [s (borrow (.data index))
+            end (- (Str::len s) (.hash-width index))
+            n (Str::len (.prefix index))]
+        (while (> (.remaining index) 0)
+          (let [at (.at index)
+                flags (+ at 40 (.hash-width index))
+                v (.version index)]
+            (when (> (+ flags 2) end) (return-from :done -1))
+            (let [mode (>> (be32 s (+ at 24)) 12)
+                  bits (be16 s flags)
+                  extended (!= (& bits 16384) 0)
+                  (mut p) (+ flags (if extended 4 2))]
+              (when (or (and extended (= v 2)) (>= p end)) (return-from :done -1))
+              (if (= v 4)
+                  (let [(mut remove) 0]
+                    (loop (when (or (>= p end) (> remove 16777216)) (return-from :done -1))
+                      (let [b (cast i64 (Str::byte s p))]
+                        (set! p (+ p 1))
+                        (set! remove (+ (* 128 remove) (& b 127)))
+                        (when (< b 128) (break))
+                        (set! remove (+ remove 1))))
+                    (let [length (Str::len (.name index))]
+                      (when (> remove length) (return-from :done -1))
+                      (io/truncate! (mut (.name index)) (- length remove))))
+                  (io/clear! (mut (.name index))))
+              (let [z (io/find-byte s p end 0)]
+                (when (= z end) (return-from :done -1))
+                (io/append! (mut (.name index)) s p z)
+                (let [length (Str::len (.name index))
+                      declared (& bits 4095)
+                      after (if (= v 4) (+ z 1) (+ at (* 8 (+ 1 (/ (- z at) 8)))))]
+                  (when (or (> after end)
+                            (and (< declared 4095) (!= declared length))
+                            (not (normal? (.name index))))
+                    (return-from :done -1))
+                  (set! (.at index) after)
+                  (set! (.remaining index) (- (.remaining index) 1))
+                  (when (and (> length n)
+                             (= (ent/compare-range (.name index) 0 n (.prefix index) 0 n) 0))
+                    (return-from
+                      :done
+                        (cond
+                          (= mode 8) ent/File
+                          (= mode 10) ent/Link
+                          (= mode 14) ent/Folder
+                          :else -1))))))))
+        0)))

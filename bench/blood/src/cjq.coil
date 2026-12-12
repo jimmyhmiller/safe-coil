@@ -1,0 +1,426 @@
+;;; Streaming JSON queries in checked Coil.
+(module race.cjq)
+(import "race.io" :as io)
+(import "race.jqtext" :as t)
+(import "race.jqtape" :as tape)
+(import "race.jqsyntax" :as q :use [Parser Program])
+(import "race.jqjson" :as j :use [Doc Value])
+(import "race.jqformat" :as format)
+(import "race.jqoutput" :as out :use [Options])
+(import "race.jqrun" :as run :use [Machine])
+(import "race.jqplan" :as plan :use [Plan])
+(import "race.jqreader" :as reader)
+(import "safe.core" :use [replace!])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+
+(defn help [] (-> void)
+  (io/write! 1
+             (Str::from "cjq - streaming JSON queries in safe Coil
+
+Usage: cjq [options] [--] FILTER [FILE...]
+
+  -c, --compact-output  print one compact JSON value per line
+  -r, --raw-output      write strings without quotes
+      --raw-output0     write raw strings and terminate every value with NUL
+  -j, --join-output     write raw strings with no record separator
+  -S, --sort-keys       sort the keys of each output object
+  -s, --slurp           collect input values into an array
+  -R, --raw-input       treat each input line as a string
+  -n, --null-input      run once on null without reading the input
+  -e, --exit-status     return 1 for false or null, 4 for no output
+  -M, --monochrome-output   produce plain text (the default)
+  -C, --color-output    color JSON values using ANSI escapes
+  -a, --ascii-output    escape non-ASCII characters in JSON
+      --tab             indent with tabs
+      --indent N        use N spaces per level (0 through 7)
+      --unbuffered      flush after every output value
+      --stream          yield [path, value] leaves and [path] closing events
+      --stream-errors   also emit malformed input as [message, path]
+      --seq             read and write RS-delimited JSON sequences
+  -f, --from-file FILE  read the query from FILE
+  -L DIR                add a jq and JSON module search directory
+      --arg N V         bind a string to $N
+      --argjson N V     bind a JSON value to $N
+      --rawfile N F     bind the text of file F to $N
+      --slurpfile N F   bind the JSON values of file F as an array to $N
+      --args            bind remaining arguments as strings in $ARGS.positional
+      --jsonargs        bind remaining arguments as JSON in $ARGS.positional
+  -h, --help            show this help
+  -V, --version         print the version
+
+With no FILE, or for a path of -, read standard input.
+")))
+
+(defstruct Arguments
+  [(query Parser)
+   (opt Options)
+   (files (Vec Str))
+   (named (Vec Value))
+   (positional (Vec Value))
+   (filter bool :default false)
+   (mode i64 :default 0)])
+
+(defn arguments [] (-> Arguments)
+  (Arguments
+    :query (q/parser (Str::new))
+    :opt (Options)
+    :files (Vec::new [Str])
+    :named (Vec::new [Value])
+    :positional (Vec::new [Value])))
+
+(defn named! [(args (mut Arguments)) (flag (ref Str)) (key (ref Str)) (s (ref Str))] (-> bool)
+  (block :out
+    (let [name (j/string! (mut (.. args query doc)) key)]
+      (for i (range (/ (len (.named args)) 2))
+        (when (j/equal-text? (.. args query doc) name (get (.named args) (* i 2)))
+          (return-from :out true)))
+      (let [v
+              (cond
+                (io/eq? flag "--arg") (j/string! (mut (.. args query doc)) s)
+                (io/eq? flag "--argjson") (j/external! (mut (.. args query doc)) (Str::copy s) false)
+                :else
+                (match (io/read-all s)
+                  (None [] (return-from :out false))
+                  (Some [data]
+                        (if (io/eq? flag "--rawfile")
+                            (j/string! (mut (.. args query doc)) (format/clean data))
+                            (j/external! (mut (.. args query doc)) data true)))))]
+        (when (= (j/kind v) j/Missing) (return-from :out false))
+        (q/bind-constant! (mut (.query args)) name v)
+        (Vec::push! (mut (.named args)) name)
+        (Vec::push! (mut (.named args)) v)))
+    true))
+
+(defn bind-args! [(args (mut Arguments))] (-> void)
+  (let [names (j/pack! (mut (.. args query doc)) j/Object (.named args) 0 (len (.named args)))
+        values (j/pack! (mut (.. args query doc)) j/Array (.positional args) 0 (len (.positional args)))
+        label (j/literal! (mut (.. args query doc)) "ARGS")
+        a (j/literal! (mut (.. args query doc)) "positional")
+        b (j/literal! (mut (.. args query doc)) "named")
+        base (j/begin (.. args query doc))]
+    (j/push! (mut (.. args query doc)) a)
+    (j/push! (mut (.. args query doc)) values)
+    (j/push! (mut (.. args query doc)) b)
+    (j/push! (mut (.. args query doc)) names)
+    (let [obj (j/finish! (mut (.. args query doc)) j/Object base)]
+      (q/bind-constant! (mut (.query args)) label obj))))
+
+(defn option! [(opt (mut Options)) (flag i64)] (-> i64)
+  (block :out
+    (case flag
+      99 (set! (.compact opt) true)
+      114 (set! (.raw opt) true)
+      106 (do (set! (.raw opt) true) (set! (.join opt) true))
+      83 (set! (.sorted opt) true)
+      115 (set! (.slurp opt) true)
+      82 (set! (.lines opt) true)
+      110 (set! (.null-input opt) true)
+      101 (set! (.status opt) true)
+      77 (set! (.color opt) false)
+      67 (set! (.color opt) true)
+      97 (set! (.ascii opt) true)
+      104 (do (help) (return-from :out 0))
+      86 (do (io/write! 1 (Str::from "cjq 0.1.0\n")) (return-from :out 0))
+      (return-from :out 2))
+    -1))
+
+(defn long-option [(s (ref Str))] (-> i64)
+  (cond
+    (io/eq? s "--compact-output") 99
+    (io/eq? s "--raw-output") 114
+    (io/eq? s "--join-output") 106
+    (io/eq? s "--sort-keys") 83
+    (io/eq? s "--slurp") 115
+    (io/eq? s "--raw-input") 82
+    (io/eq? s "--null-input") 110
+    (io/eq? s "--exit-status") 101
+    (io/eq? s "--monochrome-output") 77
+    (io/eq? s "--color-output") 67
+    (io/eq? s "--ascii-output") 97
+    (io/eq? s "--help") 104
+    (io/eq? s "--version") 86
+    :else -1))
+
+(defn parse-options! [(args (mut Arguments)) (argv (ref (Vec Str)))] (-> i64)
+  (block :out
+    (let [(mut i) 0
+          (mut flags) true]
+      (while (< i (len argv))
+        (let [s (Vec::at argv i)
+              option
+                (and flags
+                     (> (Str::len s) 1)
+                     (= (Str::byte s 0) 45)
+                     (or (q/name-start? (Str::byte s 1)) (= (Str::byte s 1) 45)))]
+          (set! i (+ i 1))
+          (cond
+            (and option (io/eq? s "--")) (set! flags false)
+            (and option (or (io/eq? s "--args") (io/eq? s "--jsonargs")))
+            (set! (.mode args) (if (io/eq? s "--args") 1 2))
+            (and option
+                 (or (io/eq? s "--arg")
+                     (io/eq? s "--argjson")
+                     (io/eq? s "--rawfile")
+                     (io/eq? s "--slurpfile")))
+            (do
+              (when (> (+ i 2) (len argv)) (return-from :out 2))
+              (unless (named! (mut args) s (Vec::at argv i) (Vec::at argv (+ i 1)))
+                (return-from :out 2))
+              (set! i (+ i 2)))
+            (and option (or (t/matches? s 0 "-L") (io/eq? s "--library-path")))
+            (let [separate (or (= (Str::len s) 2) (= (Str::byte s 1) 45))]
+              (when (and separate (>= i (len argv))) (return-from :out 2))
+              (let [root (if separate (Str::copy (Vec::at argv i)) (t/part s 2 (Str::len s)))]
+                (when (= (Str::len root) 0) (return-from :out 2))
+                (Vec::push! (mut (.. args query code roots)) root))
+              (when separate (set! i (+ i 1))))
+            (and option (or (io/eq? s "-f") (io/eq? s "--from-file")))
+            (do
+              (when (or (.filter args) (>= i (len argv))) (return-from :out 2))
+              (match (io/read-all (Vec::at argv i))
+                (None [] (return-from :out 2))
+                (Some [file]
+                      (let [filename (j/string! (mut (.. args query doc)) (Vec::at argv i))]
+                        (set! (.. args query filename) filename)
+                        (set! (.. args query source) file))))
+              (set! (.filter args) true)
+              (set! i (+ i 1)))
+            (and option (io/eq? s "--raw-output0"))
+            (do (set! (.. args opt raw) true) (set! (.. args opt zero) true))
+            (and option (io/eq? s "--unbuffered")) (set! (.. args opt unbuffered) true)
+            (and option (io/eq? s "--tab")) (set! (.. args opt indent) -1)
+            (and option (io/eq? s "--indent"))
+            (do
+              (when (>= i (len argv)) (return-from :out 2))
+              (let [width (Vec::at argv i)]
+                (unless (and (= (Str::len width) 1)
+                             (>= (Str::byte width 0) 48)
+                             (<= (Str::byte width 0) 55))
+                  (return-from :out 2))
+                (set! (.. args opt indent) (- (cast i64 (Str::byte width 0)) 48)))
+              (set! i (+ i 1)))
+            (and option (io/eq? s "--stream")) (set! (.. args opt stream) true)
+            (and option (io/eq? s "--stream-errors"))
+            (do (set! (.. args opt stream) true) (set! (.. args opt stream-errors) true))
+            (and option (io/eq? s "--seq")) (set! (.. args opt sequence) true)
+            (and option (= (Str::byte s 1) 45))
+            (let [result (option! (mut (.opt args)) (long-option s))]
+              (when (>= result 0) (return-from :out result)))
+            option
+            (for c (range 1 (Str::len s))
+              (let [result (option! (mut (.opt args)) (cast i64 (Str::byte s c)))]
+                (when (>= result 0) (return-from :out result))))
+            (not (.filter args))
+            (do (set! (.. args query source) (Str::copy s)) (set! (.filter args) true))
+            (= (.mode args) 0) (Vec::push! (mut (.files args)) (Str::copy s))
+            :else
+            (let [v
+                    (if (= (.mode args) 1)
+                        (j/string! (mut (.. args query doc)) s)
+                        (j/external! (mut (.. args query doc)) (Str::copy s) false))]
+              (when (= (j/kind v) j/Missing) (return-from :out 2))
+              (Vec::push! (mut (.positional args)) v))))))
+    (unless (.filter args) (set! (.. args query source) (Str::from ".")))
+    (when (= (len (.files args)) 0) (Vec::push! (mut (.files args)) (Str::from "-")))
+    (bind-args! (mut args))
+    -1))
+
+(defn raw! [(d (mut Doc)) (lo i64) (hi i64)] (-> Value)
+  (if (t/valid? (.input d) lo hi)
+      (j/from-input lo hi)
+      (let [s (format/clean (t/part (.input d) lo hi))]
+        (j/string! (mut d) s))))
+
+(defn parse-error! [(m (mut Machine))] (-> void)
+  (out/error! (mut (.out m)) 5 (Str::from "parse error: invalid JSON")))
+
+(defn io-error! [(m (mut Machine)) (path (ref Str))] (-> void)
+  (out/error! (mut (.out m)) 2 (str-of "{}: cannot read input" path)))
+
+(defn slurp! [(code (ref Program)) (m (mut Machine)) (files (ref (Vec Str)))] (-> void)
+  (block :out
+    (let [(mut values) (Vec::new [Value])]
+      (for i (range (len files))
+        (let [path (Vec::at files i)
+              lo (Str::len (.. m d input))]
+          (match (io/read-all path)
+            (None [] (io-error! (mut m) path) (return-from :out 0))
+            (Some [s]
+                  (let [bom (t/bom s)]
+                    (if (= lo 0)
+                        (set! (.. m d input) s)
+                        (io/append! (mut (.. m d input)) s 0 (Str::len s)))
+                    (unless (.. m out opt lines)
+                      (let [(mut p) (j/cursor (+ lo bom) false)
+                            (mut repeated) (tape/cache (.d m) (+ lo bom))]
+                        (loop (set! (.pos p) (t/skip (.. m d input) (.pos p)))
+                          (when (>= (.pos p) (Str::len (.. m d input))) (break))
+                          (let [v (tape/next! (mut (.d m)) (mut p) (mut repeated) 0)]
+                            (when (= (j/kind v) j/Missing) (parse-error! (mut m)) (return-from :out 0))
+                            (Vec::push! (mut values) v))))))))))
+      (let [v
+              (if (.. m out opt lines)
+                  (raw! (mut (.d m)) 0 (Str::len (.. m d input)))
+                  (j/pack! (mut (.d m)) j/Array values 0 (len values)))]
+        (run/process! code (mut m) (.root code) v)))
+    0))
+
+(defn raw-chunk! [(code (ref Program)) (m (mut Machine)) (base j/Mark)] (-> void)
+  (let [end (Str::len (.. m d input))
+        (mut i) 0]
+    (while (and (< i end) (not (.. m out failed)))
+      (let [hi (io/find-byte (.. m d input) i end 10)
+            v (raw! (mut (.d m)) i hi)]
+        (run/process! code (mut m) (.root code) v)
+        (j/reset! (mut (.d m)) base)
+        (set! i (+ hi 1))))))
+
+(const chunk-size 131072)
+
+;;; For a container spanning more than one chunk, locate the closing
+;;; delimiter before retrying the parser. This scans each additional byte
+;;; once, even on a huge, pretty-printed document. The parser still validates
+;;; all escapes, bytes and nesting before the record can produce any output.
+(defn balance [(s (ref Str)) (start i64) (depth i64)] (-> i64)
+  (block
+    :out
+      (let [(mut i) start
+            (mut level) depth
+            (mut quoted) false]
+        (while (< i (Str::len s))
+          (let [c (Str::byte s i)]
+            (set! i (+ i 1))
+            (cond
+              (= c 34) (set! quoted (not quoted))
+              quoted
+              (cond
+                (= c 92) (set! i (+ i 1))
+                (< c 32) (return-from :out -1)
+                :else 0)
+              (or (= c 91) (= c 123))
+              (do
+                (set! level (+ level 1))
+                (when (> level j/MaxDepth) (return-from :out -1)))
+              (or (= c 93) (= c 125))
+              (do (set! level (- level 1)) (when (<= level 0) (return-from :out level)))
+              :else 0)))
+        (if quoted -1 level))))
+
+(defn complete-container! [(m (mut Machine))
+                           (f (mut io/Input))
+                           (path (ref Str))
+                           (extra (mut Str))
+                           (start i64)] (-> bool)
+  (block :out
+    (let [(mut depth) (balance (.. m d input) start 0)]
+      (while (> depth 0)
+        (let [n (io/read-size! (mut f) (mut extra) chunk-size)]
+          (when (< n 0) (io-error! (mut m) path) (return-from :out false))
+          (when (= n 0) (break))
+          (set! depth (balance extra 0 depth))
+          (io/append! (mut (.. m d input)) extra 0 n)))
+      (unless (= depth 0) (parse-error! (mut m)) (return-from :out false)))
+    true))
+
+;;; A file is a sequence of JSON values that may share or span lines.
+;;; Chunks end on a newline. Retry only a container spanning several chunks.
+;;; A malformed token or an incomplete last value remains an error.
+(defn stream! [(code (ref Program))
+               (query (mut Plan))
+               (m (mut Machine))
+               (f (mut io/Input))
+               (path (ref Str))] (-> bool)
+  (block :out
+    (let [base (j/mark (.d m))
+          (mut first) true
+          (mut extra) (Str::new)]
+      (loop (let [amount (io/read-size! (mut f) (mut (.. m d input)) chunk-size)]
+              (when (< amount 0) (io-error! (mut m) path) (return-from :out false))
+              (when (= amount 0) (break))
+              (plan/begin-chunk! (mut query) amount))
+        (if (.. m out opt lines)
+            (raw-chunk! code (mut m) base)
+            (let [(mut p) (j/cursor (if first (t/bom (.. m d input)) 0) false)]
+              (loop (when (.. m out failed) (return-from :out false))
+                (set! (.pos p) (t/skip (.. m d input) (.pos p)))
+                (when (>= (.pos p) (Str::len (.. m d input))) (break))
+                (let [stop (plan/fast! code (mut query) (mut m) (.pos p))]
+                  (when (>= stop 0)
+                    (j/reset! (mut (.d m)) base)
+                    (set! (.pos p) stop)
+                    (continue)))
+                (let [start (.pos p)
+                      v (tape/read! (mut (.d m)) (mut p))]
+                  (when (= (j/kind v) j/Missing)
+                    (unless (.short p) (parse-error! (mut m)) (return-from :out false))
+                    (unless (complete-container! (mut m) (mut f) path (mut extra) start)
+                      (return-from :out false))
+                    (j/reset! (mut (.d m)) base)
+                    (set! p (j/cursor start false))
+                    (continue))
+                  (plan/slow! code (mut query) (mut m) v base start (.pos p))
+                  (j/reset! (mut (.d m)) base)
+                  (when (and (= (.mode query) plan/Count) (!= (.. m out error) 0))
+                    (return-from :out false))))))
+        (plan/end-chunk! (mut query) (.. m d input))
+        (set! first false)
+        (when (.. m out failed) (return-from :out false))))
+    true))
+
+(defn pull! [(code (ref Program)) (m (mut Machine)) (files (ref (Vec Str)))] (-> i64)
+  (let [opt (.. m out opt)
+        base (j/mark (.d m))]
+    (for i (range (len files))
+      (Vec::push! (mut (.. m source files)) (Str::copy (Vec::at files i))))
+    (if (.null-input opt)
+        (run/process! code (mut m) (.root code) (j/nil))
+        (loop (match (reader/next! (mut (.source m)) (mut (.d m)) opt)
+                (Err [message]
+                     (let [status (if (.. m source failed) 2 5)]
+                       (out/error! (mut (.out m)) status message))
+                     (break))
+                (Ok [v]
+                    (when (= (j/kind v) j/Missing) (break))
+                    (run/process! code (mut m) (.root code) v)))
+          (when (or (.. m out failed) (.halted m)) (break))
+          (j/reset! (mut (.d m)) base)))
+    (let [status (out/finish! (mut (.out m)))]
+      (if (.halted m) (.exit-code m) status))))
+
+(defn execute! [(code (ref Program)) (query (mut Plan)) (m (mut Machine)) (files (ref (Vec Str)))]
+  (-> i64)
+  (cond
+    (.. m out opt null-input) (run/process! code (mut m) (.root code) (j/nil))
+    (= (.mode query) plan/Slurp) (slurp! code (mut m) files)
+    :else
+    (for i (range (len files))
+      (let [path (Vec::at files i)]
+        (match (io/open-input path)
+          (None [] (io-error! (mut m) path) (break))
+          (Some [file]
+                (let [(mut input) file]
+                  (unless (stream! code (mut query) (mut m) (mut input) path) (break))))))))
+  (unless (.. m out opt null-input) (plan/finish! code (mut query) (mut m)))
+  (out/finish! (mut (.out m))))
+
+(defn main [] (-> i64)
+  (let [(mut args) (arguments)
+        status (parse-options! (mut args) (io/args))]
+    (cond
+      (>= status 0)
+      (do (when (= status 2) (io/write! 2 (Str::from "cjq: usage error, try --help\n"))) status)
+      (not (q/compile! (mut (.query args))))
+      (do (io/write! 2 (str-of "cjq: compile error: {}\n" (.. args query problem))) 3)
+      :else
+      (let [(mut query) (plan/prepare! (mut (.query args)) (.opt args))
+            doc (replace! (mut (.. args query doc)) (j/new))
+            (mut m) (run/machine doc (.opt args))]
+        ; The block reader can deliver a closed JSON value on a pipe
+        ; before its producer writes a newline or closes the descriptor.
+        (if (or (.. args query code pull)
+                (.. args opt stream)
+                (.. args opt sequence)
+                (and (.. args opt unbuffered) (not (.. args opt slurp))))
+            (pull! (.. args query code) (mut m) (.files args))
+            (execute! (.. args query code) (mut query) (mut m) (.files args)))))))

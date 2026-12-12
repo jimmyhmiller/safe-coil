@@ -1,0 +1,184 @@
+;;; Compile the user's patterns once per worker. Plain substrings and
+;;; globs do not require a regex VM. Regexes reuse their compiled state.
+(module race.fdmatch)
+
+(export Matcher compile! selected? allowed-link? excluded? matches!)
+
+(import "safe.core" :use [borrow])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "race.entry" :as ent)
+(import "race.darwin" :as dar)
+(import "race.io" :as io)
+(import "race.glob" :as glob)
+(import "race.fdargs" :use [Options])
+(import "race.regex" :as rx)
+(import "race.regexchars" :use [lower-ascii byte])
+
+(defstruct Test [(kind i64) (index i64) (fold bool) (pattern Str)])
+
+(defstruct Matcher
+  [(tests (Vec Test) :default (Vec::new [Test]))
+   (regexes (Vec rx/Regex) :default (Vec::new [rx/Regex]))
+   (start i64 :default -1)
+   (end i64 :default -1)])
+
+(defn smart? [(pattern (ref Str))] (-> bool)
+  (block :answer
+    (for i (range 0 (Str::len pattern))
+      (let [b (Str::byte pattern i)]
+        (when (and (>= b 65) (<= b 90)) (return-from :answer false))))
+    true))
+
+(defn ordinary? [(pattern (ref Str))] (-> bool)
+  (block :answer
+    (for i (range 0 (Str::len pattern))
+      (let [b (Str::byte pattern i)]
+        (when (or (= b 46)
+                  (= b 92)
+                  (= b 42)
+                  (= b 43)
+                  (= b 63)
+                  (= b 91)
+                  (= b 40)
+                  (= b 41)
+                  (= b 123)
+                  (= b 94)
+                  (= b 36)
+                  (= b 124))
+          (return-from :answer false))))
+    true))
+
+(defn compile! [(m (mut Matcher)) (o (ref Options))] (-> bool)
+  (block :done
+    (for i (range 0 (Vec::len (.patterns o)))
+      (let [s (Vec::at (.patterns o) i)
+            insensitive (or (= (.sensitive o) -1) (and (= (.sensitive o) 0) (smart? s)))
+            kind (cond (.fixed o) 1 (.glob o) 2 (ordinary? s) 1 :else 3)
+            index (Vec::len (.regexes m))]
+        (when (> (Str::len s) 0)
+          (when (= kind 3)
+            (match (rx/compile s insensitive)
+              (None [] (return-from :done false))
+              (Some [re] (Vec::push! (mut (.regexes m)) re))))
+          (Vec::push! (mut (.tests m))
+                      (Test
+                        :kind kind
+                        :index index
+                        :fold insensitive
+                        :pattern (clone s))))))
+    true))
+
+(defn equal-fold? :inline (Always) [(s (ref Str)) (at i64) (needle (ref Str))] (-> bool)
+  (block :answer
+    (for i (range 0 (Str::len needle))
+      (when (!= (lower-ascii (byte s (+ at i))) (lower-ascii (byte needle i)))
+        (return-from :answer false)))
+    true))
+
+(defn literal [(s (ref Str)) (from i64) (end i64) (pat (ref Str)) (fold bool)] (-> i64)
+  (block :answer
+    (unless fold (return-from :answer (io/find-substr s from end pat)))
+    (let [n (Str::len pat)
+          first (lower-ascii (byte pat 0))]
+      (for i (range from (+ 1 (- end n)))
+        (when (and (= first (lower-ascii (byte s i))) (equal-fold? s i pat))
+          (return-from :answer i))))
+    end))
+
+; Store offsets relative to the matched span, whether the name is in
+; a directory record, a tracked path or a complete absolute path.
+(defn matches! [(m (mut Matcher)) (s (ref Str)) (from i64) (end i64)] (-> bool)
+  (block :done
+    (for i (range 0 (Vec::len (.tests m)))
+      (let [test (Vec::at (.tests m) i)
+            pat (borrow (.pattern test))
+            fold (.fold test)
+            hit
+              (cond
+                (= (.kind test) 1)
+                (let [p (literal s from end pat fold)]
+                  (if (= p end) (rx/Match) (rx/Match :start p :end (+ p (Str::len pat)))))
+                (= (.kind test) 2)
+                (if (glob/test? pat s from end fold)
+                    (rx/Match :start from :end end)
+                    (rx/Match))
+                :else
+                (rx/find! (mut (Vec::at-mut (mut (.regexes m)) (.index test)))
+                          s
+                          from
+                          end))]
+        (when (< (.start hit) 0) (return-from :done false))
+        (when (= i 0)
+          (set! (.start m) (- (.start hit) from))
+          (set! (.end m) (- (.end hit) from)))))
+    true))
+
+(defn extension? [(exts (ref (Vec Str))) (s (ref Str)) (base i64) (end i64)] (-> bool)
+  (block :yes
+    (for i (range 0 (Vec::len exts))
+      (let [ext (Vec::at exts i)
+            from (- end (Str::len ext))]
+        (when (and (> from (+ base 1))
+                   (= (Str::byte s (- from 1)) 46)
+                   (equal-fold? s from ext))
+          (return-from :yes true))))
+    false))
+
+(defn excluded? [(patterns (ref (Vec Str))) (s (ref Str)) (root i64) (base i64) (dir bool)] (-> bool)
+  (block :yes
+    (for i (range 0 (Vec::len patterns))
+      (let [p (Vec::at patterns i)
+            n (Str::len p)]
+        (when (> n 0)
+          (let [anchor (= (Str::byte p 0) 47)
+                directory (= (Str::byte p (- n 1)) 47)]
+            (when (or dir (not directory))
+              (let [lo (if anchor 1 0)
+                    hi (if directory (- n 1) n)]
+                (when (< lo hi)
+                  (let [start (if (or anchor (< (io/find-byte p lo hi 47) hi)) root base)
+                        matched
+                          (if (or anchor directory)
+                              (glob/test? (ent/copy-range p lo hi) s start (Str::len s) false)
+                              (glob/test? p s start (Str::len s) false))]
+                    (when matched (return-from :yes true))))))))))
+    false))
+
+; Only symlink targets require a second lookup by path.
+(defn allowed-link? [(o (ref Options)) (s (ref Str))] (-> bool)
+  (if (or (.executable o) (>= (.min-size o) 0) (>= (.max-size o) 0))
+      (let [(mut data) (dar/buffer 4096)
+            target (ent/stat! (mut data) s ent/Details true)]
+        (and (or (not (.executable o)) (!= (& (.mode target) 73) 0))
+             (or (and (< (.min-size o) 0) (< (.max-size o) 0)) (= (.kind target) ent/File))))
+      true))
+
+(defn selected? :inline (Always) [(o (ref Options))
+                                  (s (ref Str))
+                                  (base i64)
+                                  (end i64)
+                                  (depth i64)
+                                  (a (ref ent/Attr))] (-> bool)
+  (let [kind (.kind a)
+        dir (= kind ent/Folder)
+        regular (= kind ent/File)
+        types (.types o)
+        filter-size (or (>= (.min-size o) 0) (>= (.max-size o) 0))]
+    (and (>= depth (.min-depth o))
+         (cond
+           (.executable o)
+           (and (or regular (!= (& types (<< 1 kind)) 0))
+                (or (= kind ent/Link) (!= (& (.mode a) 73) 0)))
+           (.empty o) (or (= (& types 6) 0) (!= (& types (<< 1 kind)) 0))
+           :else (or (= types 0) (!= (& types (<< 1 kind)) 0)))
+         (or (not (.empty o)) (if dir (= (.links a) 0) (and regular (= (.bytes a) 0))))
+         ; A size constraint applies to regular files and links to them.
+         ; Without -L the size is that of the link itself.
+         (or (not filter-size)
+             (and (>= (.bytes a) (.min-size o))
+                  (or regular (= kind ent/Link))
+                  (or (< (.max-size o) 0) (<= (.bytes a) (.max-size o)))))
+         (or (= (.after o) -9223372036854775808) (>= (/ (.modified a) 1000000000) (.after o)))
+         (or (= (.before o) 9223372036854775807) (< (/ (.modified a) 1000000000) (.before o)))
+         (or (= (Vec::len (.extensions o)) 0) (extension? (.extensions o) s base end)))))

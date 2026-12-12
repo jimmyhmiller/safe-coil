@@ -1,0 +1,357 @@
+;;; In-process decoding for cgrep -z. All native states stay at a fixed
+;;; address within frame! and are released there. No pointer or writable
+;;; slice crosses the public interface. The input is immutable and output
+;;; capacity is reserved before every codec call.
+(module race.compression)
+
+(export Decoded decode OK TRUNCATED CORRUPT FAILED)
+
+(import "safe.core" :use [unsafe size nth])
+(import "safe.str" :use [Str StrIn])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+
+(const OK 0)
+
+(const TRUNCATED 1)
+
+(const CORRUPT 2)
+
+(const FAILED 3)
+
+(const MORE 4)
+
+(const PLAIN 0)
+
+(const GZIP 1)
+
+(const BZIP 2)
+
+(const XZ 3)
+
+(const LZ4 4)
+
+(const ZSTD 5)
+
+(const CAPACITY 131072)
+
+(defstruct Decoded [(data Str) (status i64 :default OK)])
+
+(defstruct Progress [(read i64 :default 0) (wrote i64 :default 0) (status i64)])
+
+(defstruct Frame [(offset i64) (status i64)])
+
+;;; LP64 layouts from zlib.h, bzlib.h and lzma/base.h. The library owns
+;;; callback and implementation fields. Zero initialization selects each
+;;; library's standard allocator. The sizes are checked before initialization.
+(defstruct ZStream
+  [(input (ptr u8))
+   (available u32)
+   (received u64)
+   (output (ptr u8))
+   (available-out u32)
+   (sent u64)
+   (message (ptr i8))
+   (state (ptr i8))
+   (alloc (ptr i8))
+   (free (ptr i8))
+   (opaque (ptr i8))
+   (kind i32)
+   (adler u64)
+   (reserved u64)])
+
+(defstruct BStream
+  [(input (ptr u8))
+   (available u32)
+   (in-low u32)
+   (in-high u32)
+   (output (ptr u8))
+   (available-out u32)
+   (out-low u32)
+   (out-high u32)
+   (state (ptr i8))
+   (alloc (ptr i8))
+   (free (ptr i8))
+   (opaque (ptr i8))])
+
+(defstruct XStream
+  [(input (ptr u8))
+   (available u64)
+   (received u64)
+   (output (ptr u8))
+   (available-out u64)
+   (sent u64)
+   (allocator (ptr i8))
+   (internal (ptr i8))
+   (reserved-pointers (array (ptr i8) 4))
+   (seek u64)
+   (reserved-values (array u64 3))
+   (reserved-enums (array i32 2))])
+
+(defstruct Window [(data (ptr u8)) (size u64) (pos u64)])
+
+(defstruct Decoder
+  [(kind i64) (gzip ZStream) (bzip BStream) (xz XStream) (handle (ptr i8))])
+
+(extern zlibVersion :cc (cc/C) [] (-> (ptr i8)))
+
+(extern inflateInit2_ :cc (cc/C) [(ptr ZStream) i32 (ptr i8) i32] (-> i32))
+
+(extern inflate :cc (cc/C) [(ptr ZStream) i32] (-> i32))
+
+(extern inflateEnd :cc (cc/C) [(ptr ZStream)] (-> i32))
+
+(extern BZ2_bzDecompressInit :cc (cc/C) [(ptr BStream) i32 i32] (-> i32))
+
+(extern BZ2_bzDecompress :cc (cc/C) [(ptr BStream)] (-> i32))
+
+(extern BZ2_bzDecompressEnd :cc (cc/C) [(ptr BStream)] (-> i32))
+
+(extern lzma_stream_decoder :cc (cc/C) [(ptr XStream) u64 u32] (-> i32))
+
+(extern lzma_code :cc (cc/C) [(ptr XStream) i32] (-> i32))
+
+(extern lzma_end :cc (cc/C) [(ptr XStream)] (-> void))
+
+(extern LZ4F_createDecompressionContext :cc (cc/C) [(ptr (ptr i8)) u32] (-> u64))
+
+(extern LZ4F_decompress
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr u8) (ptr u64) (ptr u8) (ptr u64) (ptr i8)]
+        (-> u64))
+
+(extern LZ4F_isError :cc (cc/C) [u64] (-> u32))
+
+(extern LZ4F_freeDecompressionContext :cc (cc/C) [(ptr i8)] (-> u64))
+
+(extern ZSTD_createDStream :cc (cc/C) [] (-> (ptr i8)))
+
+(extern ZSTD_initDStream :cc (cc/C) [(ptr i8)] (-> u64))
+
+(extern ZSTD_decompressStream :cc (cc/C) [(ptr i8) (ptr Window) (ptr Window)] (-> u64))
+
+(extern ZSTD_isError :cc (cc/C) [u64] (-> u32))
+
+(extern ZSTD_freeDStream :cc (cc/C) [(ptr i8)] (-> u64))
+
+(defn init! [(d (mut Decoder))] (-> bool)
+  (unsafe (case (.kind d)
+            ; 15 window bits plus 16 requests a gzip wrapper and CRC checking.
+            GZIP
+              (and (= (primitive/sizeof ZStream) 112)
+                   (= (inflateInit2_ (mut (.gzip d)) 31 (zlibVersion) 112) 0))
+            BZIP
+              (and (= (primitive/sizeof BStream) 80)
+                   (= (BZ2_bzDecompressInit (mut (.bzip d)) 0 0) 0))
+            ; LZMA_CONCATENATED also handles the XZ stream padding rules.
+            XZ
+              (and (= (primitive/sizeof XStream) 136)
+                   (= (lzma_stream_decoder (mut (.xz d)) 1073741824 8) 0))
+            LZ4
+              (and (= (LZ4F_isError (LZ4F_createDecompressionContext (mut (.handle d)) 100)) 0)
+                   (!= (primitive/cast i64 (.handle d)) 0))
+            ZSTD
+              (and (= (primitive/sizeof Window) 24)
+                   (do
+                     (set! (.handle d) (ZSTD_createDStream))
+                     (!= (primitive/cast i64 (.handle d)) 0))
+                   (if (= (ZSTD_isError (ZSTD_initDStream (.handle d))) 0)
+                       true
+                       (do (ZSTD_freeDStream (.handle d)) false)))
+            false)))
+
+(defn release! [(d (mut Decoder))] (-> bool)
+  (unsafe (case (.kind d)
+            GZIP (= (inflateEnd (mut (.gzip d))) 0)
+            BZIP (= (BZ2_bzDecompressEnd (mut (.bzip d))) 0)
+            XZ (do (lzma_end (mut (.xz d))) true)
+            LZ4 (= (LZ4F_freeDecompressionContext (.handle d)) 0)
+            ZSTD (= (ZSTD_isError (ZSTD_freeDStream (.handle d))) 0)
+            false)))
+
+;;; All capacities are byte counts. zlib and bzip2 use 32-bit counts, so
+;;; their input windows are explicitly bounded before narrowing.
+(defn step! [(d (mut Decoder)) (input (ptr u8)) (n i64) (output (ptr u8))] (-> Progress)
+  (unsafe (case (.kind d)
+            GZIP
+              (do
+                (set! (.. d gzip input) input)
+                (set! (.. d gzip available) (cast u32 n))
+                (set! (.. d gzip output) output)
+                (set! (.. d gzip available-out) (cast u32 CAPACITY))
+                (let [rc (inflate (mut (.gzip d)) 0)]
+                  (Progress
+                    :read (- n (cast i64 (.. d gzip available)))
+                    :wrote (- CAPACITY (cast i64 (.. d gzip available-out)))
+                    :status
+                      (cond
+                        (= rc 1) OK
+                        (= rc 0) MORE
+                        (and (= rc -5) (= n 0)) TRUNCATED
+                        (= rc -3) CORRUPT
+                        :else FAILED))))
+            BZIP
+              (do
+                (set! (.. d bzip input) input)
+                (set! (.. d bzip available) (cast u32 n))
+                (set! (.. d bzip output) output)
+                (set! (.. d bzip available-out) (cast u32 CAPACITY))
+                (let [rc (BZ2_bzDecompress (mut (.bzip d)))]
+                  (Progress
+                    :read (- n (cast i64 (.. d bzip available)))
+                    :wrote (- CAPACITY (cast i64 (.. d bzip available-out)))
+                    :status (cond (= rc 4) OK (= rc 0) MORE :else CORRUPT))))
+            XZ
+              (do
+                (set! (.. d xz input) input)
+                (set! (.. d xz available) (cast u64 n))
+                (set! (.. d xz output) output)
+                (set! (.. d xz available-out) (cast u64 CAPACITY))
+                ; LZMA_FINISH is required for a concatenated stream.
+                (let [rc (lzma_code (mut (.xz d)) 3)]
+                  (Progress
+                    :read (- n (cast i64 (.. d xz available)))
+                    :wrote (- CAPACITY (cast i64 (.. d xz available-out)))
+                    :status (cond (= rc 1) OK (= rc 0) MORE :else CORRUPT))))
+            LZ4
+              (let [(mut used) (cast u64 n)
+                    (mut written) (cast u64 CAPACITY)
+                    code
+                      (LZ4F_decompress (.handle d)
+                                       output
+                                       (mut written)
+                                       input
+                                       (mut used)
+                                       (primitive/cast (ptr i8) 0))]
+                (if (!= (LZ4F_isError code) 0)
+                    (Progress :status CORRUPT)
+                    (Progress
+                      :read (cast i64 used)
+                      :wrote (cast i64 written)
+                      :status (if (= code 0) OK MORE))))
+            ZSTD
+              (let [(mut src)
+                      (Window
+                        :data input
+                        :size (cast u64 n)
+                        :pos 0)
+                    (mut dest)
+                      (Window
+                        :data output
+                        :size (cast u64 CAPACITY)
+                        :pos 0)
+                    code (ZSTD_decompressStream (.handle d) (mut dest) (mut src))]
+                (if (!= (ZSTD_isError code) 0)
+                    (Progress :status CORRUPT)
+                    (Progress
+                      :read (cast i64 (.pos src))
+                      :wrote (cast i64 (.pos dest))
+                      :status (if (= code 0) OK MORE))))
+            (Progress :status FAILED))))
+
+(defn bytes [(s (ref Str))] (-> (ptr u8))
+  (unsafe (data (.items (.bytes (.in s))))))
+
+(defn pump! [(d (mut Decoder)) (input (ref Str)) (start i64) (out (mut Str))] (-> Frame)
+  (let [n (Str::len input)
+        (mut at) start]
+    (loop (let [written (Str::len out)]
+            (when (or (< at 0) (> at n) (> written (- 4611686018427387903 CAPACITY)))
+              (break (Frame :offset at :status FAILED)))
+            (StrIn::reserve! (mut (.in out)) CAPACITY)
+            (let [left (- n at)
+                  size
+                    (if (and (or (= (.kind d) GZIP) (= (.kind d) BZIP)) (> left 1073741824))
+                        1073741824
+                        left)
+                  step
+                    (unsafe (step! (mut d)
+                                   (primitive/index (bytes input) at)
+                                   size
+                                   (primitive/index (bytes out) written)))]
+              ; Only publish initialized bytes. A codec error or invalid length
+              ; must never expose the unused capacity of the output string.
+              (when (or (< (.read step) 0)
+                        (> (.read step) size)
+                        (< (.wrote step) 0)
+                        (> (.wrote step) CAPACITY))
+                (break (Frame :offset at :status FAILED)))
+              (set! at (+ at (.read step)))
+              (set! (.count (.bytes (.in out))) (+ written (.wrote step)))
+              (when (!= (.status step) MORE)
+                (break (Frame :offset at :status (.status step))))
+              (when (and (= (.read step) 0) (= (.wrote step) 0))
+                (break (Frame :offset at :status (if (= at n) TRUNCATED CORRUPT)))))))))
+
+(defn frame! [(kind i64) (input (ref Str)) (start i64) (out (mut Str))] (-> Frame)
+  (let [(mut d) (unsafe (primitive/zeroed Decoder))]
+    (set! (.kind d) kind)
+    (if (not (init! (mut d)))
+        (Frame :offset start :status FAILED)
+        (let [result (pump! (mut d) input start (mut out))
+              closed (release! (mut d))]
+          (if (and (= (.status result) OK) (or (not closed) (<= (.offset result) start)))
+              (Frame :offset start :status FAILED)
+              result)))))
+
+(defn magic? [(s (ref Str)) (start i64) (count i64) (wanted i64)] (-> bool)
+  (and (>= start 0)
+       (<= start (- (Str::len s) count))
+       (let [(mut bits) 0]
+         (for i (range 0 count)
+           (set! bits (| (<< bits 8) (cast i64 (Str::byte s (+ start i))))))
+         (= bits wanted))))
+
+(defn suffix? [(path (ref Str)) (suffix (slice u8))] (-> bool)
+  (block
+    :yes
+      (let [at (- (Str::len path) (size suffix))]
+        (when (or (<= at 0) (!= (Str::byte path (- at 1)) 46)) (return-from :yes false))
+        (for i (range 0 (size suffix))
+          (let [b (Str::byte path (+ at i))
+                lower (if (and (>= b 65) (<= b 90)) (+ b 32) b)]
+            (when (!= lower (nth suffix i)) (return-from :yes false))))
+        true)))
+
+;;; File magic overrides a misleading or absent filename extension.
+(defn format [(path (ref Str)) (s (ref Str))] (-> i64)
+  (cond
+    (magic? s 0 2 0x1f8b) GZIP
+    (magic? s 0 3 0x425a68) BZIP
+    (magic? s 0 6 0xfd377a585a00) XZ
+    (magic? s 0 4 0x04224d18) LZ4
+    (magic? s 0 4 0x28b52ffd) ZSTD
+    (or (suffix? path "gz") (suffix? path "tgz")) GZIP
+    (or (suffix? path "bz2") (suffix? path "tbz2")) BZIP
+    (or (suffix? path "xz") (suffix? path "txz")) XZ
+    (suffix? path "lz4") LZ4
+    (or (suffix? path "zst") (suffix? path "zstd")) ZSTD
+    :else PLAIN))
+
+(defn decode [(path (ref Str)) (s Str)] (-> Decoded)
+  (block
+    :decoded
+      (let [kind (format path s)
+            n (Str::len s)]
+        (when (= kind PLAIN)
+          (return-from
+            :decoded (Decoded :data s)))
+        (let [(mut out) (Str::new)
+              (mut at) 0
+              (mut status) (if (and (= n 0) (!= kind LZ4)) TRUNCATED OK)]
+          (while (< at n)
+            ; bzip2 permits unrelated trailing data after a complete member.
+            (when (and (= kind BZIP) (> at 0) (not (magic? s at 3 0x425a68))) (break))
+            (let [before (Str::len out)
+                  result (frame! kind s at (mut out))]
+              (set! status (.status result))
+              (when (!= status OK)
+                ; Keep only complete Zstandard frames on a malformed stream.
+                ; Gzip may have yielded a useful prefix before its bad trailer.
+                (when (= kind ZSTD) (set! (.count (.bytes (.in out))) before))
+                (break))
+              (set! at (.offset result))))
+          (if (and (!= status OK) (or (= kind XZ) (= kind BZIP) (= kind LZ4)))
+              (Decoded :data (Str::new) :status FAILED)
+              (Decoded :data out :status status))))))

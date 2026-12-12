@@ -1,0 +1,107 @@
+;;; The shell is used only for awk's explicit command operands. fd's
+;;; -x and -X take a vector of literal arguments, without a shell.
+(module race.process)
+
+(export Pipe open! read-chunk! read-block! emit! close! system! run!)
+
+(import "safe.core" :use [unsafe])
+(import "safe.str" :use [Str StrIn])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.subprocess" :as sp)
+
+(defstruct Pipe [(child sp/Child) (file io/Input) (mode i64) (closed bool)])
+
+;;; Drop both descriptors before waiting so the child sees EOF even if
+;;; the caller closes a pipe early. Child::close is idempotent.
+(defn close! [(p (mut Pipe))] (-> i64)
+  (if (.closed p)
+      -1
+      (do
+        (set! (.closed p) true)
+        (unsafe (sp/Child::close (mut (.child p)))
+                (let [status (sp/Child::wait (mut (.child p)))]
+                  (sp/Child::close (mut (.child p)))
+                  (match status
+                    (Err [_] -1)
+                    (Ok [s]
+                        (match s
+                          (sp/Exited [code] code)
+                          (sp/Signaled [sig] (+ 128 sig))))))))))
+
+(impl Drop Pipe
+  (drop [(p (mut Pipe))] (-> void)
+    (unless (.closed p) (close! (mut p)))
+    0))
+
+;;; mode 0 inherits stdio, 1 reads from the child, 2 writes to it.
+;;; All borrowed strings are valid through spawn. The child state owns
+;;; its descriptors. The line reader holds a non-owning descriptor.
+(defn start! [(argv (ref (Vec Str))) (mode i64)] (-> (Option Pipe))
+  (block
+    :done
+      (let [n (Vec::len argv)]
+        (when (= n 0) (return-from :done (None [Pipe])))
+        (for i (range 0 n)
+          (let [arg (Vec::at argv i)
+                end (Str::len arg)]
+            (when (< (io/find-byte arg 0 end 0) end)
+              (return-from :done (None [Pipe])))))
+        (unsafe (let [(mut child) (primitive/zeroed sp/Child)
+                      program (cast String (StrIn::raw (.in (Vec::at argv 0))))
+                      (mut args) (Vec::new [String])]
+                  (for i (range 1 n)
+                    (Vec::push! (mut args) (cast String (StrIn::raw (.in (Vec::at argv i))))))
+                  (match (sp/Child::spawn (alloc/malloc-allocator)
+                                          (mut child)
+                                          program
+                                          (slice::new [String] (data (.items (.in args))) (- n 1))
+                                          (if (= mode 2) (sp/pipe-stdio) (sp/inherit-stdio))
+                                          (if (= mode 1) (sp/pipe-stdio) (sp/inherit-stdio))
+                                          (sp/inherit-stdio))
+                    (Err [_] (None [Pipe]))
+                    (Ok [_]
+                        (let [fd (if (= mode 1) (.stdout-fd child) (.stdin-fd child))]
+                          (Some (Pipe
+                                  :child child
+                                  :mode mode
+                                  :closed false
+                                  :file
+                                    (io/Input
+                                      :fd (cast i64 fd)
+                                      :owned false
+                                      :pending (Str::new)
+                                      :done false)))))))))))
+
+(defn read-chunk! [(p (mut Pipe)) (s (mut Str))] (-> i64)
+  (if (or (.closed p) (!= (.mode p) 1))
+      -1
+      (io/read-chunk! (mut (.file p)) (mut s))))
+
+(defn read-block! [(p (mut Pipe)) (s (mut Str)) (limit i64)] (-> i64)
+  (if (or (.closed p) (!= (.mode p) 1))
+      -1
+      (io/read-block! (mut (.file p)) (mut s) limit)))
+
+(defn emit! [(p (mut Pipe)) (s (ref Str))] (-> bool)
+  (and (not (.closed p)) (= (.mode p) 2) (io/write! (.fd (.file p)) s)))
+
+(defn shell [(command (ref Str))] (-> (Vec Str))
+  (let [(mut argv) (Vec::new [Str])]
+    (Vec::push! (mut argv) (Str::from "/bin/sh"))
+    (Vec::push! (mut argv) (Str::from "-c"))
+    (Vec::push! (mut argv) (clone command))
+    argv))
+
+(defn run! [(argv (ref (Vec Str)))] (-> i64)
+  (match (start! argv 0)
+    (None [] -1)
+    (Some [active] (let [(mut p) active] (close! (mut p))))))
+
+(defn system! [(command (ref Str))] (-> i64)
+  (run! (shell command)))
+
+(defn open! [(command (ref Str)) (reading bool)] (-> (Option Pipe))
+  (start! (shell command) (if reading 1 2)))

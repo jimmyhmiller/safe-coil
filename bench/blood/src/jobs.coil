@@ -1,0 +1,113 @@
+;;; Workers scan a small batch of sibling directories without taking a
+;;; lock for each one. An active worker owns its local stack, including
+;;; the current directory. The last worker to return an empty stack
+;;; wakes the others when there is no more shared work.
+(module race.jobs)
+
+(export Jobs Local workers)
+
+(import "safe.core" :use [Droppable])
+(import "safe.vec" :use [Vec])
+(import "safe.sync" :use [Arc Mutex Condvar Guard with-lock])
+(import "race.darwin" :as dar)
+
+(defn workers [(requested i64)] (-> i64)
+  (if (> requested 0)
+      requested
+      (let [n (dar/cpus)] (if (> n 16) 16 n))))
+
+(defstruct Local [T] [(stack (Vec T)) (before i64 :default -1)])
+
+(defstruct Work [T] [(tasks (Vec T)) (active i64 :default 0) (done bool :default false)])
+
+(defstruct Shared [T] [(work (Mutex (Work T))) (ready Condvar)])
+
+(defstruct Jobs [T] [(state (Arc (Shared T))) (count i64)])
+
+(defn transfer! [(T Droppable)] [(dest (mut (Vec T))) (src (mut (Vec T))) (n i64)] (-> void)
+  (Vec::reserve! (mut dest) n)
+  (for i (range 0 n)
+    (match (Vec::pop! (mut src))
+      (Some [v] (Vec::push! (mut dest) v))
+      (None [] (panic "directory queue underflow"))))
+  0)
+
+(impl [(T Droppable)] (Jobs T)
+  (start [(first T) (count i64)] (-> (Jobs T))
+    (let [(mut tasks) (Vec::new [T])]
+      (Vec::push! (mut tasks) first)
+      (Jobs
+        :state
+          (Arc::new (Shared
+                      :work (Mutex::new (Work :tasks tasks))
+                      :ready (Condvar::new)))
+        :count count)))
+
+  (clone [(jobs (ref (Jobs T)))] (-> (Jobs T))
+    (Jobs :state (Arc::clone (.state jobs)) :count (.count jobs)))
+
+  (refill! [(jobs (ref (Jobs T))) (local (mut (Local T)))] (-> bool)
+    (let [s (Arc::get (.state jobs))
+          (mut g) (Mutex::lock (.work s))]
+      (when (>= (.before local) 0)
+        (let [w (Guard::get-mut (mut g))]
+          (set! (.active w) (- (.active w) 1))))
+      (loop (let [w (Guard::get-mut (mut g))
+                  n (Vec::len (.tasks w))]
+              (when (.done w) (break false))
+              (when (> n 0)
+                (let [amount (+ 1 (/ (- n 1) (.count jobs)))]
+                  (transfer! (mut (.stack local)) (mut (.tasks w)) (if (> amount 8) 8 amount)))
+                (set! (.active w) (+ (.active w) 1))
+                (break true))
+              (when (= (.active w) 0)
+                (set! (.done w) true)
+                (Condvar::notify-all (.ready s))
+                (break false)))
+        (Guard::wait (mut g) (.ready s)))))
+
+  (share! [(jobs (ref (Jobs T))) (local (mut (Local T))) (n i64)] (-> bool)
+    (let [s (Arc::get (.state jobs))
+          count (.count jobs)
+          wake
+            (with-lock (.work s)
+                       w
+                       (let [available (Vec::len (.tasks w))
+                             ; Fill a shallow queue first. Keep a few siblings
+                             ; close to the worker that already has their parent.
+                             keep (cond (< available count) 1 (> n 12) 8 :else n)]
+                         (cond
+                           (.done w) -1
+                           (> n keep)
+                           (do
+                             (transfer! (mut (.tasks w)) (mut (.stack local)) (- n keep))
+                             (if (= available 0) (- n keep) 0))
+                           :else 0)))]
+      (cond
+        (> wake 1) (Condvar::notify-all (.ready s))
+        (= wake 1) (Condvar::notify-one (.ready s))
+        :else 0)
+      (>= wake 0)))
+
+  ;;; Push discoveries onto the local stack between calls to next!.
+  (next! [(jobs (ref (Jobs T))) (local (mut (Local T)))] (-> (Option T))
+    (let [n (Vec::len (.stack local))]
+      ; Serial traversal descends into siblings in enumeration order.
+      ; Reverse only the children just discovered, above pending uncles.
+      (when (and (= (.count jobs) 1) (>= (.before local) 0))
+        (let [base (.before local)]
+          (for i (range 0 (/ (- n base) 2))
+            (Vec::swap! (mut (.stack local)) (+ base i) (- (- n 1) i)))))
+      (if (cond
+            (= n 0) (Jobs::refill! jobs (mut local))
+            (and (> n 1) (> (.count jobs) 1) (> n (.before local))) (Jobs::share! jobs (mut local) n)
+            :else true)
+          (do
+            (set! (.before local) (- (Vec::len (.stack local)) 1))
+            (Vec::pop! (mut (.stack local))))
+          (None [T]))))
+
+  (cancel! [(jobs (ref (Jobs T)))] (-> void)
+    (let [s (Arc::get (.state jobs))]
+      (with-lock (.work s) w (set! (.done w) true))
+      (Condvar::notify-all (.ready s)))))

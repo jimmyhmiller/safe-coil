@@ -1,0 +1,232 @@
+;;; Byte-exact alternatives compiled to an Aho-Corasick automaton. A state
+;;; is a prefix shared by one or more needles. Failure links lead to its
+;;; longest proper suffix that is also a prefix. Each input byte advances
+;;; once, even when there are many thousands of alternatives.
+(module race.regexset)
+
+(export Dictionary Found compile active? search)
+
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+
+(defstruct State
+  [(head i64 :default -1)
+   (dense i64 :default -1)
+   (fail i64 :default 0)
+   (output i64 :default -1)
+   (depth i64)
+   (first i64)
+   (rank i64 :default -1)])
+
+(defstruct Edge [(symbol i64) (child i64) (next i64)])
+
+(defstruct Dictionary
+  [(states (Vec State) :default (Vec::new [State]))
+   (edges (Vec Edge) :default (Vec::new [Edge]))
+   (table (Vec i64) :default (Vec::new [i64]))
+   (column (Vec i64) :default (Vec::new [i64]))
+   (stride i64 :default 0)
+   (jumps (Vec u32) :default (Vec::new [u32]))])
+
+(defstruct Found [(start i64 :default -1) (end i64 :default -1) (rank i64 :default -1)])
+
+(defn active? [(d (ref Dictionary))] (-> bool)
+  (> (Vec::len (.states d)) 0))
+
+;;; Zero is the root; there is no trie edge back to it. Small fan-outs use
+;;; a compact adjacency list. Promote the busiest states to direct tables.
+(defn next-state :inline (Always) [(d (ref Dictionary)) (state i64) (symbol i64)] (-> i64)
+  (block :found
+    (let [node (Vec::at (.states d) state)
+          index (.dense node)]
+      (when (>= index 0) (return-from :found (get (.table d) (+ index symbol))))
+      (let [(mut i) (.head node)]
+        (while (>= i 0)
+          (let [edge (Vec::at (.edges d) i)]
+            (when (= (.symbol edge) symbol) (return-from :found (.child edge)))
+            (set! i (.next edge))))))
+    0))
+
+(defn promote! [(d (mut Dictionary)) (state i64)] (-> void)
+  (let [offset (Vec::len (.table d))
+        (mut edge) (.head (Vec::at (.states d) state))]
+    (for i (range 0 256) (Vec::push! (mut (.table d)) 0))
+    (while (>= edge 0)
+      (let [e (get (.edges d) edge)]
+        (set! (mut (.table d)) (+ offset (.symbol e)) (.child e))
+        (set! edge (.next e))))
+    (set! (.dense (Vec::at-mut (mut (.states d)) state)) offset)))
+
+(defn insert! [(d (mut Dictionary)) (needle (ref Str)) (rank i64)] (-> void)
+  (let [(mut state) 0]
+    (for i (range 0 (Str::len needle))
+      (let [byte (cast i64 (Str::byte needle i))
+            next (next-state d state byte)]
+        (if (> next 0)
+            (set! state next)
+            (let [id (Vec::len (.states d))
+                  pos (Vec::len (.edges d))
+                  node (get (.states d) state)]
+              (Vec::push! (mut (.states d)) (State :depth (+ i 1) :first rank))
+              (Vec::push! (mut (.edges d))
+                          (Edge
+                            :symbol byte
+                            :child id
+                            :next (.head node)))
+              (set! (.head (Vec::at-mut (mut (.states d)) state)) pos)
+              (when (>= (.dense node) 0)
+                (set! (mut (.table d)) (+ (.dense node) byte) id))
+              (set! state id)))))
+    ; A duplicate never outranks the first occurrence of the same bytes.
+    (let [node (Vec::at-mut (mut (.states d)) state)]
+      (when (< (.rank node) 0)
+        (set! (.rank node) rank)
+        (set! (.output node) state)))))
+
+(defn transition :inline (Always) [(d (ref Dictionary)) (state i64) (symbol i64)] (-> i64)
+  (let [(mut from) state]
+    (loop (let [next (next-state d from symbol)]
+            (when (or (> next 0) (= from 0)) (break next))
+            (set! from (.fail (Vec::at (.states d) from)))))))
+
+;;; Compress the alphabet to bytes actually used by the dictionary. One
+;;; column covers all other symbols. If the full transition table fits
+;;; within 16 MiB, encode each transition as a direct row offset, adding
+;;; the cell count to accepting rows. This eliminates a state lookup per
+;;; byte. Large dictionaries retain the compact failure-link representation.
+(defn accelerate! [(d (mut Dictionary)) (queue (ref (Vec i64)))] (-> void)
+  (let [(mut width) 1
+        n (Vec::len queue)]
+    (for i (range 0 256) (Vec::push! (mut (.column d)) 0))
+    (for i (range 0 (Vec::len (.edges d)))
+      (let [byte (.symbol (Vec::at (.edges d) i))]
+        (when (= (get (.column d) byte) 0)
+          (set! (mut (.column d)) byte width)
+          (set! width (+ width 1)))))
+    (when (<= n (/ 4194304 width))
+      (let [cells (* n width)]
+        (set! (.stride d) width)
+        (Vec::reserve! (mut (.jumps d)) cells)
+        (for i (range 0 cells) (Vec::push! (mut (.jumps d)) 0))
+        (for i (range 0 n)
+          (let [state (get queue i)
+                node (get (.states d) state)
+                row (* state width)
+                fallback (* (.fail node) width)
+                (mut edge) (.head node)]
+            (when (> state 0)
+              (for j (range 0 width)
+                (let [via (get (.jumps d) (+ fallback j))]
+                  (set! (mut (.jumps d)) (+ row j) via))))
+            (while (>= edge 0)
+              (let [e (get (.edges d) edge)
+                    index (+ row (get (.column d) (.symbol e)))
+                    out (.output (Vec::at (.states d) (.child e)))
+                    next (+ (* (.child e) width) (if (>= out 0) cells 0))]
+                (set! (mut (.jumps d)) index (cast u32 next))
+                (set! edge (.next e))))))))))
+
+;;; Breadth first: every target of a failure link is already finalized.
+;;; Only the deepest terminal is needed at a given end position. It starts
+;;; before every shorter terminal suffix, regardless of branch order.
+(defn finalize! [(d (mut Dictionary))] (-> void)
+  (let [(mut queue) (Vec::new [i64])
+        (mut index) 0]
+    (Vec::push! (mut queue) 0)
+    (while (< index (Vec::len queue))
+      (let [state (get queue index)
+            node (get (.states d) state)
+            (mut edge) (.head node)
+            (mut count) 0]
+        (while (>= edge 0)
+          (let [e (get (.edges d) edge)
+                child (.child e)
+                fail (if (= state 0) 0 (transition d (.fail node) (.symbol e)))
+                fallback (.output (Vec::at (.states d) fail))]
+            (let [target (Vec::at-mut (mut (.states d)) child)]
+              (set! (.fail target) fail)
+              (when (< (.output target) 0) (set! (.output target) fallback)))
+            (Vec::push! (mut queue) child)
+            (set! edge (.next e))
+            (set! count (+ count 1))))
+        (when (and (>= count 16) (< (.dense node) 0)) (promote! (mut d) state))
+        (set! index (+ index 1))))
+    (accelerate! (mut d) queue)))
+
+(defn compile [(patterns (ref (Vec Str)))] (-> Dictionary)
+  (let [(mut d) (Dictionary)]
+    (when (> (Vec::len patterns) 0)
+      (Vec::push! (mut (.states d)) (State :depth 0 :first 0))
+      (promote! (mut d) 0)
+      (for i (range 0 (Vec::len patterns))
+        (insert! (mut d) (Vec::at patterns i) i))
+      (finalize! (mut d)))
+    d))
+
+(defstruct Cursor [(state i64) (at i64)])
+
+(defn first-output [(d (ref Dictionary)) (s (ref Str)) (lo i64) (hi i64)] (-> Cursor)
+  (block
+    :found
+      (let [limit (Vec::len (.jumps d))
+            (mut row) 0]
+        (when (or (= limit 0) (>= (.output (Vec::at (.states d) 0)) 0))
+          (return-from
+            :found (Cursor :state 0 :at lo)))
+        (for i (range lo hi)
+          (let [col (get (.column d) (cast i64 (Str::byte s i)))]
+            (set! row (cast i64 (get (.jumps d) (+ row col))))
+            (when (>= row limit)
+              (return-from
+                :found (Cursor :state (/ (- row limit) (.stride d)) :at (+ 1 i))))))
+        (Cursor :state 0 :at hi))))
+
+;;; A match ending first need not start first. Continue until every
+;;; unfinished prefix starts later, or starts at the same byte and cannot
+;;; improve on the branch already selected. Existence checks can stop at
+;;; any hit. POSIX resolves ties by length instead of declaration order.
+(defn scan [(d (ref Dictionary))
+            (s (ref Str))
+            (lo i64)
+            (hi i64)
+            (posix bool)
+            (any bool)] (-> Found)
+  (let [cursor (first-output d s lo hi)
+        (mut state) (.state cursor)
+        (mut at) (.at cursor)
+        (mut best) (Found)]
+    (loop (let [node (Vec::at (.states d) state)
+                out (.output node)]
+            (when (>= out 0)
+              (let [terminal (Vec::at (.states d) out)
+                    start (- at (.depth terminal))
+                    rank (.rank terminal)]
+                (when (or (< (.start best) 0)
+                          (< start (.start best))
+                          (and (= start (.start best)) (or posix (< rank (.rank best)))))
+                  (set! best
+                        (Found
+                          :start start
+                          :end at
+                          :rank rank)))))
+            (when (>= (.start best) 0)
+              (let [first (- at (.depth node))]
+                (when (or any
+                          (> first (.start best))
+                          (and (= first (.start best))
+                               (if posix (< (.head node) 0) (>= (.first node) (.rank best)))))
+                  (break))))
+            (when (>= at hi) (break))
+            (set! state (transition d state (cast i64 (Str::byte s at))))
+            (set! at (+ at 1))))
+    best))
+
+(defn search [(d (ref Dictionary))
+              (s (ref Str))
+              (lo i64)
+              (hi i64)
+              (posix bool)
+              (any bool)] (-> Found)
+  (if (or (not (active? d)) (< lo 0) (< hi lo) (> hi (Str::len s)))
+      (Found)
+      (scan d s lo hi posix any)))

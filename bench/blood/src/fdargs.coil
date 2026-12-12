@@ -1,0 +1,235 @@
+(module race.fdargs)
+
+(export Options parse! fail layout)
+
+(import "safe.core" :use [borrow])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "race.darwin" :as dar)
+(import "race.entry" :as ent)
+(import "race.options" :as opt :use [is?])
+(import "race.fdtime" :as dt)
+(import "race.walk" :use [Search])
+
+(defstruct Options
+  [(search Search :default (Search))
+   (roots (Vec Str) :default (Vec::new [Str]))
+   (patterns (Vec Str) :default (Vec::new [Str]))
+   (extensions (Vec Str) :default (Vec::new [Str]))
+   (exclude (Vec Str) :default (Vec::new [Str]))
+   (command (Vec Str) :default (Vec::new [Str]))
+   (base Str :default (Str::new))
+   (batch bool :default false)
+   (min-depth i64 :default 0)
+   (min-size i64 :default -1)
+   (max-size i64 :default -1)
+   (after i64 :default -9223372036854775808)
+   (before i64 :default 9223372036854775807)
+   (types i64 :default 0)
+   (empty bool :default false)
+   (executable bool :default false)
+   (sensitive i64 :default 0)
+   (fixed bool :default false)
+   (glob bool :default false)
+   (full bool :default false)
+   (absolute bool :default false)
+   (prune bool :default false)
+   (quiet bool :default false)
+   (errors bool :default false)
+   (tracked bool :default false)
+   (strip bool :default false)
+   (max i64 :default 0)
+   (zero bool :default false)
+   (color bool :default false)])
+
+(defn fail [(message (ref Str)) (status i64)] (-> i64)
+  (io/write! 2 (str-of "cfd: {}\n" message))
+  status)
+
+(defn invalid [(key (ref Str)) (value (ref Str))] (-> i64)
+  (fail (str-of "invalid value '{}' for '{}'" value key) 2))
+
+(defn layout [(o (ref Options))] (-> i64)
+  (cond
+    (or (!= (.after o) -9223372036854775808) (!= (.before o) 9223372036854775807)) ent/Times
+    ; Following links and crossing devices only affect a tree walk.
+    ; Requesting metadata for either in index mode would hide paths
+    ; deleted from the work tree but still present in the index.
+    (or (.executable o)
+        (and (not (.tracked o)) (or (.follow (.search o)) (.one-fs (.search o)))))
+    ent/Details
+    ; Only a directory emptiness test needs the child count.
+    (and (.empty o) (!= (& (.types o) 6) 2)) ent/Sizes
+    (or (.empty o) (>= (.min-size o) 0) (>= (.max-size o) 0)) ent/FileSizes
+    :else ent/Names))
+
+(defn kind [(s (ref Str))] (-> i64)
+  (cond
+    (is? s "f" "file") ent/File
+    (or (is? s "d" "directory") (io/eq? s "dir")) ent/Folder
+    (is? s "l" "symlink") ent/Link
+    (is? s "s" "socket") ent/Socket
+    (is? s "p" "pipe") ent/Pipe
+    (is? s "b" "block-device") ent/Block
+    (is? s "c" "char-device") ent/Character
+    :else 0))
+
+(defn bound! [(o (mut Options)) (s (ref Str))] (-> bool)
+  (let [sign (if (> (Str::len s) 0) (Str::byte s 0) (: 0 u8))
+        val (opt/amount s (if (or (= sign 43) (= sign 45)) 1 0) false true)]
+    (when (and (!= sign 45) (> val (.min-size o))) (set! (.min-size o) val))
+    (when (and (!= sign 43) (or (< (.max-size o) 0) (< val (.max-size o))))
+      (set! (.max-size o) val))
+    (>= val 0)))
+
+(defn help [] (-> i64)
+  (io/write! 1
+             (Str::from "cfd [options] [pattern] [path ...]\n  -g, -F, -p          glob, literal substring, or full-path matching\n  -s, -i              case-sensitive or insensitive (default smart case)\n  --and PATTERN       require another pattern too\n  -e EXT, -E GLOB     include an extension or exclude a glob (repeatable)\n  -t TYPE             f,d,l,x,e,s,p,b,c (file,dir,link,executable,empty,...)\n  -H, -I, -u, -L      hidden, no ignores, unrestricted, follow links\n  --no-ignore-vcs     skip Git ignore rules\n  --tracked           read tracked names from the Git index\n  -d N, --min-depth N, --exact-depth N, --prune, --one-file-system\n  -S [+|-]SIZE        size bounds (b,k,m,g,t,ki,mi,gi,ti)\n  --changed-within WHEN, --changed-before WHEN (duration or ISO date)\n  -C DIR, -a          base directory or absolute paths\n  -j N                worker count, 0 for automatic\n  -0, -q, -1, --max-results N, --show-errors, --color WHEN\n  --strip-cwd-prefix[=auto|always|never]\n  -x CMD, -X CMD      run once per hit or once for all ({} {/} {//} {.} {/.})\n  -l                  list details using ls -l -h\n  -h, -V              show this help or version\n"))
+  0)
+
+;;; -1 continues into the search. Other values are final process statuses.
+(defn interpret! [(o (mut Options)) (args (ref (Vec opt/Arg)))] (-> i64)
+  (block
+    :done
+      (let [(mut named) false
+            (mut strip) 0
+            (mut specified) false
+            (mut exact) false
+            (mut limits) false
+            (mut exec) false
+            now (dar/unix-seconds)]
+        (for i (range 0 (Vec::len args))
+          (let [a (Vec::at args i)
+                key (borrow (.opt a))
+                value (borrow (.value a))]
+            (cond
+              (.exec a) (Vec::push! (mut (.command o)) (clone value))
+              (= (Str::len key) 0)
+              (if named
+                  (Vec::push! (mut (.roots o)) (clone value))
+                  (do
+                    (set! named true)
+                    (Vec::insert! (mut (.patterns o)) 0 (clone value))))
+              (is? key "-h" "--help") (return-from :done (help))
+              (is? key "-V" "--version") (do (println "cfd 0.1.0") (return-from :done 0))
+              (is? key "-H" "--hidden") (set! (.hidden (.search o)) true)
+              (is? key "-I" "--no-ignore") (set! (.ignore (.search o)) false)
+              (io/eq? key "--no-ignore-vcs") (set! (.no-ignore-vcs (.search o)) true)
+              (is? key "-u" "--unrestricted")
+              (do (set! (.hidden (.search o)) true) (set! (.ignore (.search o)) false))
+              (is? key "-L" "--follow") (set! (.follow (.search o)) true)
+              (io/eq? key "--no-follow") (set! (.follow (.search o)) false)
+              (io/eq? key "--tracked") (set! (.tracked o) true)
+              (io/eq? key "--prune") (set! (.prune o) true)
+              (io/eq? key "--one-file-system") (set! (.one-fs (.search o)) true)
+              (is? key "-F" "--fixed-strings") (set! (.fixed o) true)
+              (is? key "-g" "--glob") (set! (.glob o) true)
+              (is? key "-p" "--full-path") (set! (.full o) true)
+              (is? key "-a" "--absolute-path") (set! (.absolute o) true)
+              (is? key "-i" "--ignore-case") (set! (.sensitive o) -1)
+              (is? key "-s" "--case-sensitive") (set! (.sensitive o) 1)
+              (is? key "-0" "--print0") (set! (.zero o) true)
+              (or (is? key "-q" "--quiet") (io/eq? key "--has-results")) (set! (.quiet o) true)
+              (io/eq? key "--show-errors") (set! (.errors o) true)
+              (io/eq? key "-1") (set! (.max o) 1)
+              (io/eq? key "--strip-cwd-prefix")
+              (do
+                (set! specified true)
+                (cond
+                  (or (not (.has-value a)) (io/eq? value "always")) (set! strip 1)
+                  (io/eq? value "never") (set! strip -1)
+                  (io/eq? value "auto") (set! strip 0)
+                  :else (return-from :done (invalid key value))))
+              (is? key "-c" "--color")
+              (cond
+                (io/eq? value "never") (set! (.color o) false)
+                (io/eq? value "always") (set! (.color o) true)
+                (io/eq? value "auto") (set! (.color o) (io/is-tty? 1))
+                :else (return-from :done (invalid key value)))
+              (is? key "-e" "--extension")
+              (let [lo (if (and (> (Str::len value) 0) (= (Str::byte value 0) 46)) 1 0)]
+                (when (= lo (Str::len value)) (return-from :done (invalid key value)))
+                (Vec::push! (mut (.extensions o))
+                            (opt/lower (ent/copy-range value lo (Str::len value)))))
+              (is? key "-E" "--exclude") (Vec::push! (mut (.exclude o)) (clone value))
+              (is? key "-C" "--base-directory") (set! (.base o) (clone value))
+              (io/eq? key "--and") (Vec::push! (mut (.patterns o)) (clone value))
+              (is? key "-t" "--type")
+              (cond
+                (is? value "e" "empty") (set! (.empty o) true)
+                (is? value "x" "executable") (set! (.executable o) true)
+                :else
+                (let [k (kind value)]
+                  (when (= k 0) (return-from :done (invalid key value)))
+                  (set! (.types o) (| (.types o) (<< 1 k)))))
+              (is? key "-S" "--size")
+              (unless (bound! (mut o) value) (return-from :done (invalid key value)))
+              (or (io/eq? key "--changed-within") (io/eq? key "--changed-before"))
+              (match (dt/parse value now)
+                (None [] (return-from :done (fail (str-of "invalid date or duration '{}'" value) 1)))
+                (Some [t]
+                      (if (io/eq? key "--changed-within") (set! (.after o) t) (set! (.before o) t))))
+              (or (is? key "-j" "--threads")
+                  (is? key "-d" "--max-depth")
+                  (io/eq? key "--min-depth")
+                  (io/eq? key "--exact-depth")
+                  (io/eq? key "--max-results"))
+              (let [n (opt/number value)]
+                (when (< n 0) (return-from :done (invalid key value)))
+                (cond
+                  (is? key "-j" "--threads")
+                  (do
+                    (when (> n 256) (return-from :done (invalid key value)))
+                    (set! (.jobs (.search o)) n))
+                  (io/eq? key "--max-results") (set! (.max o) n)
+                  (io/eq? key "--exact-depth")
+                  (do
+                    (set! exact true)
+                    (set! (.min-depth o) n)
+                    (set! (.depth (.search o)) n))
+                  :else
+                  (do
+                    (set! limits true)
+                    (if (io/eq? key "--min-depth")
+                        (set! (.min-depth o) n)
+                        (set! (.depth (.search o)) n)))))
+              (or (is? key "-x" "--exec")
+                  (is? key "-X" "--exec-batch")
+                  (is? key "-l" "--list-details"))
+              (do
+                (when exec (return-from :done (fail (Str::from "multiple execution modes") 2)))
+                (set! exec true)
+                (set! (.batch o) (not (is? key "-x" "--exec")))
+                (if (is? key "-l" "--list-details")
+                    (do
+                      (Vec::push! (mut (.command o)) (Str::from "ls"))
+                      (Vec::push! (mut (.command o)) (Str::from "-l"))
+                      (Vec::push! (mut (.command o)) (Str::from "-h"))
+                      (Vec::push! (mut (.command o)) (Str::from "--")))
+                    (Vec::push! (mut (.command o)) (clone value))))
+              :else (return-from :done (fail (str-of "unknown option '{}'" key) 2)))))
+        (when (and exact limits) (return-from :done (fail (Str::from "conflicting depth options") 2)))
+        (when (and exec (or (.quiet o) (> (.max o) 0)))
+          (return-from :done (fail (Str::from "cannot combine execution with a result limit") 2)))
+        (when (and specified (> (Vec::len (.roots o)) 0))
+          (return-from :done (fail (Str::from "--strip-cwd-prefix conflicts with explicit paths") 2)))
+        (set! (.strip o)
+              (or (= strip 1) (and (= strip 0) (= (Vec::len (.roots o)) 0) (not exec) (not (.zero o)))))
+        (when (= (Vec::len (.roots o)) 0) (Vec::push! (mut (.roots o)) (Str::from ".")))
+        (unless (.full o)
+          (for i (range 0 (Vec::len (.patterns o)))
+            (let [pat (Vec::at (.patterns o) i)
+                  end (Str::len pat)]
+              (when (< (io/find-byte pat 0 end 47) end)
+                (return-from :done (fail (Str::from "a pattern with / needs --full-path") 1))))))
+        -1)))
+
+(defn parse! [(o (mut Options)) (args (ref (Vec Str)))] (-> i64)
+  (set! (.color o) (io/is-tty? 1))
+  (match (opt/split args
+                    "etdECSxXjc"
+                    "extension type max-depth min-depth exact-depth exclude base-directory and size changed-within changed-before exec exec-batch threads max-results color"
+                    true)
+    (Err [e] (fail e 2))
+    (Ok [fields] (interpret! (mut o) fields))))

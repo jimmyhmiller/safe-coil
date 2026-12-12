@@ -1,0 +1,682 @@
+;;; Existence-only execution plans for common regular-expression graphs.
+;;; They are derived from instructions, never from pattern spellings. When
+;;; captures, spans, anchors or overlapping branches matter, use the VM.
+(module race.regexfast)
+
+(export Plan analyze active? test?)
+
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "race.regexchars" :as c :use [BYTES FOLD Charset])
+(import "race.regexparse" :use [Program Instruction ACCEPT CHAR CLASS SPLIT SAVE BOUNDARY BACKREF LOOK])
+(import "race.io" :as io)
+(import "race.bytebits" :use [bitmap])
+(import "coil.simd" :as v)
+(import "coil.primitive" :as primitive)
+(import "race.regexliteral" :as literal :use [Probe])
+
+(const RUN 1)
+
+(const REFERENCE 2)
+
+(const SEPARATED 3)
+
+(const WORDS 4)
+
+(defstruct Plan
+  [(kind i64 :default 0)
+   (first i64 :default 0)
+   (second i64 :default 0)
+   (minimum i64 :default 0)
+   (maximum i64 :default 0)
+   (before Str :default (Str::new))
+   (after Str :default (Str::new))
+   (probe Probe :default (Probe))
+   (tables Str :default (Str::new))
+   (boundary bool :default false)
+   (anchored bool :default false)])
+
+(defn active? [(plan (ref Plan))] (-> bool)
+  (!= (.kind plan) 0))
+
+(defstruct Repeat [(first i64) (minimum i64) (maximum i64) (end i64)])
+
+(defn same-class? [(p (ref Program)) (pc i64) (id i64)] (-> bool)
+  (let [ins (Vec::at (.code p) pc)]
+    (and (= (.op ins) CLASS) (= (.arg ins) id))))
+
+;;; Collapse a mandatory run followed by a chain of optional repetitions or
+;;; a single unbounded loop. A different split or assertion remains visible
+;;; to the caller and will disqualify an otherwise similar expression.
+(defn repetition [(p (ref Program)) (start i64)] (-> Repeat)
+  (let [id (.arg (Vec::at (.code p) start))
+        (mut pc) start
+        (mut minimum) 0
+        (mut maximum) 0
+        (mut exit) -1]
+    (while (same-class? p pc id)
+      (set! minimum (+ minimum 1))
+      (set! pc (.next (Vec::at (.code p) pc))))
+    (set! maximum minimum)
+    (while (= (.op (Vec::at (.code p) pc)) SPLIT)
+      (let [split (Vec::at (.code p) pc)
+            next (.next split)
+            alt (.arg split)
+            greedy (same-class? p next id)
+            body (if greedy next alt)
+            skip (if greedy alt next)]
+        (when (or (not (same-class? p body id)) (and (>= exit 0) (!= exit skip))) (break))
+        (set! exit skip)
+        (let [after (.next (Vec::at (.code p) body))]
+          (when (= after pc)
+            (set! maximum -1)
+            (set! pc exit)
+            (break))
+          (set! maximum (+ maximum 1))
+          (set! pc after))))
+    (Repeat
+      :first start
+      :minimum minimum
+      :maximum maximum
+      :end (if (and (>= exit 0) (!= pc exit)) -1 pc))))
+
+(defn literal! [(p (ref Program)) (start i64) (s (mut Str))] (-> i64)
+  (let [(mut pc) start]
+    (loop (let [inst (Vec::at (.code p) pc)]
+            (when (or (!= (.op inst) CHAR)
+                      (!= (& (.flags inst) FOLD) 0)
+                      (>= (.arg inst) 128))
+              (break))
+            (Str::push! (mut s) (cast u8 (.arg inst)))
+            (set! pc (.next inst))))
+    pc))
+
+(defn run-plan [(p (ref Program))] (-> Plan)
+  (block
+    :result
+      (let [(mut prefix) (Str::new)
+            (mut suffix) (Str::new)
+            head (Vec::at (.code p) (.entry p))
+            (mut pc) (.entry p)]
+        (if (and (= (.op head) LOOK) (= (.flags head) 2))
+            (do  ; A positive literal lookbehind can be included when checking
+              ; existence in the whole line, which always starts at FROM.
+              (unless (= (literal! p (.arg head) (mut prefix)) 0) (return-from :result (Plan)))
+              (set! pc (.next head)))
+            (set! pc (literal! p pc (mut prefix))))
+        (when (!= (.op (Vec::at (.code p) pc)) CLASS) (return-from :result (Plan)))
+        (let [run (repetition p pc)]
+          (when (< (.end run) 0) (return-from :result (Plan)))
+          (let [end (Vec::at (.code p) (.end run))
+                look (and (= (.op end) LOOK) (= (.flags end) 0) (= (.next end) 0))
+                last (literal! p (if look (.arg end) (.end run)) (mut suffix))]
+            (unless (= last 0) (return-from :result (Plan)))
+            (let [at-hit (and (> (Str::len prefix) 0) (Str::eq? prefix (.required p)))]
+              (Plan
+                :kind RUN
+                :first pc
+                :minimum (.minimum run)
+                :maximum (.maximum run)
+                :before prefix
+                :after suffix
+                :anchored at-hit)))))))
+
+(defn single? [(p (ref Program)) (pc i64) (kind i64) (neg bool)] (-> bool)
+  (let [inst (Vec::at (.code p) pc)
+        set (Vec::at (.. p classes sets) (.arg inst))]
+    (and (not (.neg set))
+         (= (.limit set) (+ (.first set) 1))
+         (let [item (Vec::at (.. p classes members) (.first set))]
+           (and (= (.neg item) neg) (= (.kind item) kind))))))
+
+(defn ascii-only? [(p (ref Program)) (pc i64)] (-> bool)
+  (block
+    :ascii
+      (let [inst (Vec::at (.code p) pc)
+            set (Vec::at (.. p classes sets) (.arg inst))]
+        (when (or (.neg set) (!= (& (.flags inst) FOLD) 0)) (return-from :ascii false))
+        (for i (range (.first set) (.limit set))
+          (let [item (Vec::at (.. p classes members) i)]
+            (when (or (.neg item) (!= (.kind item) c/K-LITERAL) (>= (.hi item) 128))
+              (return-from :ascii false))))
+        true)))
+
+(defn separates? [(p (ref Program)) (pc i64) (s (ref Str))] (-> bool)
+  (block
+    :gap
+      (let [set (Vec::at (.. p classes sets) (.arg (Vec::at (.code p) pc)))]
+        (for i (range 0 (Str::len s))
+          (unless (member? set (c/byte s i)) (return-from :gap true)))
+        false)))
+
+;;; Recognize a captured class run followed by a nonempty literal or another
+;;; class run and then a reference to the same capture, optionally followed
+;;; by a word boundary. No captures are exposed by this existence-only plan.
+(defn reference-plan [(p (ref Program))] (-> Plan)
+  (block
+    :result
+      (let [open (Vec::at (.code p) (.entry p))
+            (mut separator) (Str::new)
+            (mut second) -1]
+        (unless (and (= (.op open) SAVE) (= (.op (Vec::at (.code p) (.next open))) CLASS))
+          (return-from :result (Plan)))
+        (let [left (repetition p (.next open))]
+          (when (or (< (.end left) 0) (!= (.minimum left) 1) (!= (.maximum left) -1))
+            (return-from :result (Plan)))
+          (let [close (Vec::at (.code p) (.end left))
+                (mut pc) (.next close)]
+            (unless (and (= (.op close) SAVE) (= (.arg close) (+ 1 (.arg open))))
+              (return-from :result (Plan)))
+            (if (= (.op (Vec::at (.code p) pc)) CLASS)
+                (let [gap (repetition p pc)]
+                  (when (or (< (.end gap) 0) (!= (.minimum gap) 1) (!= (.maximum gap) -1))
+                    (return-from :result (Plan)))
+                  (let [a (Vec::at (.. p classes sets) (.arg (Vec::at (.code p) (.first left))))
+                        b (Vec::at (.. p classes sets) (.arg (Vec::at (.code p) pc)))]
+                    (when (or (!= (& (.low a) (.low b)) 0) (!= (& (.high a) (.high b)) 0))
+                      (return-from :result (Plan))))
+                  (set! second pc)
+                  (set! pc (.end gap)))
+                (do
+                  (set! pc (literal! p pc (mut separator)))
+                  (when (= (Str::len separator) 0) (return-from :result (Plan)))))
+            (let [ref (Vec::at (.code p) pc)
+                  tail (Vec::at (.code p) (.next ref))]
+              (unless (and (= (.op ref) BACKREF)
+                           (= (* 2 (.arg ref)) (.arg open))
+                           (= (& (.flags ref) FOLD) 0)
+                           (or (= (.op tail) ACCEPT)
+                               (and (= (.op tail) BOUNDARY) (= (.arg tail) 0) (= (.next tail) 0))))
+                (return-from :result (Plan)))
+              ; Except for the word-boundary plan, the separator has
+              ; to break a captured run. Otherwise many overlapping split
+              ; points can exhaust the backtracking budget, and should be
+              ; handled by the bounded interpreter.
+              (let [start (.first left)
+                    word (single? p start c/K-WORD-CHAR false)
+                    at-hit (and (> (Str::len separator) 0) (Str::eq? separator (.required p)))
+                    kind
+                      (cond
+                        (< second 0) (if (separates? p start separator) REFERENCE 0)
+                        (and (= (.op tail) BOUNDARY) word) WORDS
+                        (or (ascii-only? p start)
+                            (ascii-only? p second)
+                            (and word
+                                 (or (single? p second c/K-WORD-CHAR true)
+                                     (single? p second c/K-SPACE-CHAR false))))
+                        SEPARATED
+                        :else 0)]
+                (when (= kind 0) (return-from :result (Plan)))
+                (Plan
+                  :kind kind
+                  :first (.first left)
+                  :second second
+                  :before separator
+                  :boundary (= (.op tail) BOUNDARY)
+                  :anchored at-hit))))))))
+
+(defn table! [(out (mut Str)) (p (ref Program)) (pc i64)] (-> void)
+  ; Transpose ASCII membership to a lookup by the low nibble. The high
+  ; nibble chooses one of eight bits in the returned byte.
+  (let [set (Vec::at (.. p classes sets) (.arg (Vec::at (.code p) pc)))]
+    (for low (range 0 16)
+      (let [(mut bits) 0]
+        (for high (range 0 8)
+          (when (member? set (+ (* high 16) low))
+            (set! bits (| bits (<< 1 high)))))
+        (Str::push! (mut out) (cast u8 bits))))))
+
+(defn analyze [(p (ref Program))] (-> Plan)
+  (let [(mut plan)
+          (cond
+            (.mixed p) (Plan)
+            (= (.op (Vec::at (.code p) (.entry p))) SAVE) (reference-plan p)
+            :else (run-plan p))]
+    (set! (.probe plan) (literal/prepare (.before plan)))
+    (when (or (= (.kind plan) WORDS)
+              (and (= (.kind plan) RUN) (= (Str::len (.before plan)) 0) (= (Str::len (.after plan)) 0)))
+      (let [(mut tables) (Str::with-capacity 32)]
+        (table! (mut tables) p (.first plan))
+        (when (= (.kind plan) WORDS) (table! (mut tables) p (.second plan)))
+        (set! (.tables plan) tables)))
+    plan))
+
+(defn member? :inline (Always) [(set (ref Charset)) (ch i64)] (-> bool)
+  (if (< ch 64)
+      (!= (& (.low set) (<< 1 ch)) 0)
+      (!= (& (.high set) (<< 1 (- ch 64))) 0)))
+
+(defn includes? :inline (Always) [(p (ref Program))
+                                  (inst (ref Instruction))
+                                  (set (ref Charset))
+                                  (ch i64)] (-> bool)
+  (if (< ch 128) (member? set ch) (c/accepts? (.classes p) (.arg inst) ch (.flags inst))))
+
+(defn equal-at? :inline (Always) [(s (ref Str)) (at i64) (hi i64) (target (ref Str))] (-> bool)
+  (block :equal
+    (when (> (Str::len target) (- hi at)) (return-from :equal false))
+    (for i (range 0 (Str::len target))
+      (when (!= (Str::byte s (+ at i)) (Str::byte target i)) (return-from :equal false)))
+    true))
+
+(defn classify :inline (Always) [(x0 (vec u8 16))
+                                 (x1 (vec u8 16))
+                                 (x2 (vec u8 16))
+                                 (x3 (vec u8 16))
+                                 (table (vec u8 16))
+                                 (n i64)] (-> u64)
+  (let [rows (v/vbitcast [u8 16 u64 2] (v/vsplat [u64 2] 0x8040201008040201))]
+    (& (v/bits-low n)
+       (bitmap (v/byte-nibble-class? x0 table rows)
+               (v/byte-nibble-class? x1 table rows)
+               (v/byte-nibble-class? x2 table rows)
+               (v/byte-nibble-class? x3 table rows)))))
+
+;;; A bit survives a shift-and-intersection only if both the old run and
+;;; its shifted copy were present. Double the verified width at each step,
+;;; shortening the last shift to cover exactly the requested minimum.
+(defn run-bits? [(bits u64) (minimum i64)] (-> bool)
+  (let [(mut hits) bits
+        (mut width) 1]
+    (while (and (!= hits 0) (< width minimum))
+      (let [shift (if (<= (+ width width) minimum) width (- minimum width))]
+        (set! hits (& hits (>> hits (cast u64 shift))))
+        (set! width (+ width shift))))
+    (!= hits 0)))
+
+(defn consecutive? [(plan (ref Plan))
+                    (p (ref Program))
+                    (inst (ref Instruction))
+                    (set (ref Charset))
+                    (s (ref Str))
+                    (lo i64)
+                    (hi i64)
+                    (minimum i64)] (-> bool)
+  (block
+    :result
+      (let [n (- hi lo)
+            (mut base) lo
+            (mut unicode) false]
+        (when (< n minimum) (return-from :result false))
+        ; Overlap successive blocks by minimum - 1 bytes, so a run that
+        ; straddles the boundary is checked in full on the next iteration.
+        ; For long repeats, skip whole rejected windows in the scalar loop
+        ; instead of revisiting more than half the block.
+        (when (and (>= n 16) (or (<= n 64) (<= minimum 32)) (<= (+ lo 64) (Str::len s)))
+          (loop (let [x0 (io/bytes16 s base)
+                      x1 (io/bytes16 s (+ base 16))
+                      x2 (io/bytes16 s (+ base 32))
+                      x3 (io/bytes16 s (+ base 48))
+                      high (v/vor (v/vor x0 x1) (v/vor x2 x3))]
+                  (when (v/mask-any? (v/v>= high (v/vsplat [u8 16] 128))) (break))
+                  (let [bits (classify x0 x1 x2 x3 (io/bytes16 (.tables plan) 0) (- hi base))]
+                    (when (run-bits? bits minimum) (return-from :result true))))
+            (when (>= (+ base 64) hi) (return-from :result false))
+            (set! base (- (+ base 65) minimum))
+            (when (> (+ base 64) hi) (set! base (- hi 64)))))
+        ; Probe the final character first. A rejected ASCII byte rules out
+        ; every window containing it. Fall back to full scalar decoding if
+        ; a candidate touches a multibyte sequence.
+        (while (<= (+ base minimum) hi)
+          (let [(mut i) (+ base minimum -1)]
+            (loop (let [v (c/byte s i)]
+                    (when (>= v 128) (set! unicode true) (break))
+                    (unless (member? set v) (set! base (+ i 1)) (break))
+                    (when (= i base) (return-from :result true))
+                    (set! i (- i 1)))))
+          (when unicode (break)))
+        (when unicode
+          (let [(mut run) 0
+                (mut i) base]
+            (while (< i hi)
+              (let [ch (c/rune s i hi (.flags p))]
+                (set! run (if (includes? p inst set ch) (+ run 1) 0))
+                (when (>= run minimum) (return-from :result true))
+                (set! i (+ i (c/width ch (.flags p))))))))
+        false)))
+
+;;; Keep a verified run [base,pos) while considering overlapping prefixes.
+;;; A bounded repeat can leave part of that run available to the next start.
+;;; A failed class byte rules out *every* remaining start within the run,
+;;; since all reachable suffix positions have already been tried. With no
+;;; prefix we may always move the start forward to satisfy a finite bound.
+(defn run? [(plan (ref Plan))
+            (p (ref Program))
+            (s (ref Str))
+            (lo i64)
+            (hi i64)
+            (hit i64)] (-> bool)
+  (block
+    :result
+      (let [inst (Vec::at (.code p) (.first plan))
+            set (Vec::at (.. p classes sets) (.arg inst))
+            flags (.flags p)
+            n (Str::len (.before plan))
+            m (Str::len (.after plan))
+            min (.minimum plan)
+            max (if (= n 0) -1 (.maximum plan))
+            (mut at) lo
+            (mut base) lo
+            (mut pos) lo
+            (mut count) 0]
+        (when (and (= n 0) (= m 0))
+          (return-from :result (consecutive? plan p inst set s lo hi min)))
+        (while (<= (+ at n min m) hi)
+          (when (> n 0)
+            (set! at
+                  (if (and (= at lo) (.anchored plan) (>= hit lo))
+                      hit
+                      (literal/find s at hi (.before plan) (.probe plan))))
+            (when (>= at hi) (return-from :result false)))
+          (let [start (+ at n)]
+            (if (>= start pos)
+                (do (set! base start) (set! pos start) (set! count 0))
+                (while (< base start)
+                  (set! base (+ base (c/width (c/rune s base pos flags) flags)))
+                  (set! count (- count 1)))))
+          (while (and (< pos hi) (or (< max 0) (< count max)))
+            (let [ch (c/rune s pos hi flags)]
+              (unless (includes? p inst set ch) (break))
+              (set! count (+ count 1))
+              (set! pos (+ pos (c/width ch flags)))
+              (when (and (>= count min)
+                         (or (= m 0)
+                             (and (< pos hi)
+                                  (= (Str::byte s pos) (Str::byte (.after plan) 0))
+                                  (or (= m 1) (equal-at? s pos hi (.after plan))))))
+                (return-from :result true))))
+          (when (>= pos hi) (break))
+          (set! at
+                (if (= count max)
+                    (+ at 1)
+                    (+ (- pos n) (c/width (c/rune s pos hi flags) flags)))))
+        false)))
+
+(defn same? [(s (ref Str)) (a i64) (b i64) (len i64)] (-> bool)
+  (block :equal
+    (let [(mut i) 0]
+      (while (<= (+ i 8) len)
+        (when (!= (io/word s (+ a i)) (io/word s (+ b i))) (return-from :equal false))
+        (set! i (+ i 8)))
+      (while (< i len)
+        (when (!= (Str::byte s (+ a i)) (Str::byte s (+ b i))) (return-from :equal false))
+        (set! i (+ i 1))))
+    true))
+
+(defn boundary? [(s (ref Str)) (from i64) (at i64) (to i64) (flags i64)] (-> bool)
+  (!= (c/word? (c/rune s (c/previous s from at flags) at flags) flags)
+      (c/word? (c/rune s at to flags) flags)))
+
+(defn advance [(s (ref Str)) (base i64) (links (ref (Vec i64))) (count i64) (ch i64)] (-> i64)
+  (let [(mut j) count]
+    (while (and (> j 0) (!= (c/byte s (+ base j)) ch))
+      (set! j (get links (- j 1))))
+    (if (= (c/byte s (+ base j)) ch) (+ j 1) j)))
+
+;;; Many long, nearly equal candidates could make direct comparisons take
+;;; quadratic time at one separator. Instead, stream the left run through
+;;; the Knuth-Morris-Pratt automaton for the right prefix. Extend its table
+;;; only as bytes actually match. Every shorter valid overlap lies on the
+;;; final failure chain. A full UTF-8 byte match also preserves both scalar
+;;; boundaries because the left run consists of complete matching scalars.
+(defn overlap? [(plan (ref Plan))
+                (p (ref Program))
+                (s (ref Str))
+                (lo i64)
+                (hi i64)
+                (left i64)
+                (right i64)
+                (start i64)] (-> bool)
+  (block
+    :result
+      (let [inst (Vec::at (.code p) (.first plan))
+            set (Vec::at (.. p classes sets) (.arg inst))
+            flags (.flags p)
+            (mut begin) start
+            (mut count) 0
+            (mut links) (Vec::new [i64])]
+        (while (> begin lo)
+          (let [prev (c/previous s lo begin flags)]
+            (when (or (> (- left prev) (- hi right))
+                      (not (includes? p inst set (c/rune s prev left flags))))
+              (break))
+            (set! begin prev)))
+        (for i (range begin left)
+          (let [ch (c/byte s i)]
+            (set! count (advance s right links count ch))
+            (when (> count (Vec::len links))
+              (let [next (if (= count 1) 0 (advance s right links (get links (- count 2)) ch))]
+                (Vec::push! (mut links) next)))))
+        (while (> count 0)
+          (when (or (not (.boundary plan)) (boundary? s right (+ right count) hi flags))
+            (return-from :result true))
+          (set! count (get links (- count 1))))
+        false)))
+
+;;; Every possible start of the left capture is a suffix of the adjacent
+;;; class run. Test those suffixes against the right prefix. No scan needs
+;;; to restart from the beginning of the line after a failed reference.
+(defn twins? [(plan (ref Plan))
+              (p (ref Program))
+              (s (ref Str))
+              (lo i64)
+              (hi i64)
+              (left i64)
+              (right i64)] (-> bool)
+  (block :result
+    (when (or (<= left lo) (>= right hi)) (return-from :result false))
+    (let [inst (Vec::at (.code p) (.first plan))
+          set (Vec::at (.. p classes sets) (.arg inst))
+          flags (.flags p)
+          first (Str::byte s right)
+          last (Str::byte s (- left 1))
+          (mut start) left
+          (mut budget) 4096]
+      (while (> start lo)
+        (set! start (c/previous s lo start flags))
+        (let [n (- left start)
+              end (+ right n)]
+          (when (or (> end hi) (not (includes? p inst set (c/rune s start left flags))))
+            (return-from :result false))
+          (when (and (= first (Str::byte s start))
+                     (= last (Str::byte s (- end 1)))
+                     (or (not (.boundary plan)) (boundary? s right end hi flags)))
+            (when (same? s start right n) (return-from :result true))
+            (set! budget (- budget n))
+            (when (< budget 0)
+              (return-from :result (overlap? plan p s lo hi left right start))))))
+      false)))
+
+(defn reference? [(plan (ref Plan))
+                  (p (ref Program))
+                  (s (ref Str))
+                  (lo i64)
+                  (hi i64)
+                  (hit i64)] (-> bool)
+  (block
+    :result
+      (let [n (Str::len (.before plan))
+            (mut at)
+              (if (and (.anchored plan) (>= hit lo))
+                  hit
+                  (literal/find s lo hi (.before plan) (.probe plan)))]
+        (while (< at (- hi n))
+          (when (twins? plan p s lo hi at (+ at n)) (return-from :result true))
+          (set! at (literal/find s (+ at 1) hi (.before plan) (.probe plan))))
+        false)))
+
+(defn separated? [(plan (ref Plan)) (p (ref Program)) (s (ref Str)) (lo i64) (hi i64)] (-> bool)
+  (block
+    :result
+      (let [a (Vec::at (.code p) (.first plan))
+            b (Vec::at (.code p) (.second plan))
+            left-set (Vec::at (.. p classes sets) (.arg a))
+            gap-set (Vec::at (.. p classes sets) (.arg b))
+            flags (.flags p)
+            (mut i) lo
+            (mut prev) false]
+        (while (< i hi)
+          (let [ch (c/rune s i hi flags)
+                next (+ i (c/width ch flags))]
+            (if (and prev (includes? p b gap-set ch))
+                ; The two classes are disjoint. The entire intervening
+                ; run must be consumed before the reference can begin.
+                (let [(mut end) next]
+                  (while (< end hi)
+                    (let [v (c/rune s end hi flags)]
+                      (unless (includes? p b gap-set v) (break))
+                      (set! end (+ end (c/width v flags)))))
+                  (when (twins? plan p s lo hi i end) (return-from :result true))
+                  (set! prev false)
+                  (set! i end))
+                (do
+                  (set! prev (includes? p a left-set ch))
+                  (set! i next)))))
+        false)))
+
+(defn suffix-equal? :inline (Always) [(s (ref Str)) (a i64) (b i64) (lo i64) (hi i64)] (-> bool)
+  (let [n (- hi lo)]
+    (and (>= a 0)
+         (<= n (- b a))
+         (= (Str::byte s (- hi 1)) (Str::byte s (- b 1)))
+         (= (Str::byte s lo) (Str::byte s (- b n)))
+         (same? s (- b n) lo n))))
+
+(defn prior-end [(s (ref Str)) (lo i64) (before i64) (last u8)] (-> i64)
+  (if (>= lo before)
+      -1
+      (let [at (io/find-last s (- lo 1) (- before 1) last)]
+        (if (= at (- before 1)) -1 (+ at 1)))))
+
+;;; The trailing boundary fixes the right end of the backreference at
+;;; the end of a word. A non-ASCII scalar can belong to both classes, so
+;;; several starts inside that word may follow a valid gap. Keep the
+;;; earliest possible gap start and the last matching left endpoint.
+;;; Equality with the right word proves membership of the whole capture.
+(defn words? [(plan (ref Plan)) (p (ref Program)) (s (ref Str)) (lo i64) (hi i64)] (-> bool)
+  (block
+    :result
+      (let [a (Vec::at (.code p) (.first plan))
+            b (Vec::at (.code p) (.second plan))
+            word (Vec::at (.. p classes sets) (.arg a))
+            gap (Vec::at (.. p classes sets) (.arg b))
+            flags (.flags p)
+            (mut i) lo
+            (mut first) -1]
+        (while (< i hi)
+          (let [ch (c/rune s i hi flags)
+                next (+ i (c/width ch flags))]
+            (if (not (includes? p a word ch))
+                (do
+                  (if (includes? p b gap ch)
+                      (when (< first 0) (set! first i))
+                      (set! first -1))
+                  (set! i next))
+                (let [(mut end) next]
+                  (while (< end hi)
+                    (let [v (c/rune s end hi flags)]
+                      (unless (includes? p a word v) (break))
+                      (set! end (+ end (c/width v flags)))))
+                  (let [last (Str::byte s (- end 1))
+                        (mut latest)
+                          (if (< first 0)
+                              -1
+                              (prior-end s (if (> first lo) first (+ lo 1)) i last))]
+                    (while (< i end)
+                      (let [v (c/rune s i end flags)
+                            limit (+ lo (- end i))
+                            lower (if (> first limit) first limit)
+                            (mut left) latest]
+                        (while (>= left lower)
+                          (when (suffix-equal? s lo left i end) (return-from :result true))
+                          (set! left (prior-end s lower left last)))
+                        (if (includes? p b gap v)
+                            (do
+                              (when (< first 0) (set! first i))
+                              (when (and (> i lo) (= (Str::byte s (- i 1)) last))
+                                (set! latest i)))
+                            (do (set! first -1) (set! latest -1)))
+                        (set! i (+ i (c/width v flags))))))))))
+        false)))
+
+(defn ascii-end [(p (ref Program)) (pc i64) (s (ref Str)) (from i64) (to i64)] (-> i64)
+  (block
+    :end
+      (let [set (Vec::at (.. p classes sets) (.arg (Vec::at (.code p) pc)))
+            (mut i) from]
+        (while (< i to)
+          (let [ch (c/byte s i)]
+            (when (>= ch 128) (return-from :end -1))
+            (unless (member? set ch) (break)))
+          (set! i (+ i 1)))
+        i)))
+
+;;; Shift the word bitmap by one to locate the first possible gap byte
+;;; after each word. Count adjacent set bits to obtain the full second
+;;; word. A matching suffix has identical word bytes, so it needs no
+;;; reverse traversal, even when it extends into the preceding block.
+(defn packed-words? [(plan (ref Plan))
+                     (p (ref Program))
+                     (s (ref Str))
+                     (lo i64)
+                     (hi i64)] (-> bool)
+  (block :result
+    (let [(mut base) lo
+          (mut carry) (: 0 u64)]
+      (when (< (- hi lo) 3) (return-from :result false))
+      (when (or (< (- hi lo) 16) (> (+ lo 64) (Str::len s)))
+        (return-from :result (words? plan p s lo hi)))
+      (while (< base hi)
+        ; Mask off subsequent records and shift away an overlapping
+        ; prefix if this is the final short block of the input buffer.
+        (let [pos (if (<= (+ base 64) (Str::len s)) base (- hi 64))
+              shift (cast u64 (- base pos))
+              x0 (io/bytes16 s pos)
+              x1 (io/bytes16 s (+ pos 16))
+              x2 (io/bytes16 s (+ pos 32))
+              x3 (io/bytes16 s (+ pos 48))
+              high (v/vor (v/vor x0 x1) (v/vor x2 x3))]
+          (when (v/mask-any? (v/v>= high (v/vsplat [u8 16] 128)))
+            (return-from :result (words? plan p s lo hi)))
+          (let [word (>> (classify x0 x1 x2 x3 (io/bytes16 (.tables plan) 0) (- hi pos)) shift)
+                gap (>> (classify x0 x1 x2 x3 (io/bytes16 (.tables plan) 16) (- hi pos)) shift)
+                (mut candidates) (& gap (| (<< word 1) carry))]
+            (set! carry (>> word 63))
+            (while (!= candidates 0)
+              (let [begin (primitive/ctz candidates)
+                    end
+                      (if (= gap 0xffffffffffffffff)
+                          (: 64 u64)
+                          (+ begin (primitive/ctz (^ (>> gap begin) 0xffffffffffffffff))))
+                    (mut right) (+ base (cast i64 end))
+                    (mut stop)
+                      (if (= end 64)
+                          right
+                          (+ right (cast i64 (primitive/ctz (^ (>> word end) 0xffffffffffffffff)))))]
+                ; Only the last candidate of a block can continue across
+                ; its boundary. Complete that run before deciding whether
+                ; a word boundary follows the reference.
+                (when (and (= stop (+ base 64)) (< stop hi))
+                  (when (= right stop)
+                    (set! right (ascii-end p (.second plan) s right hi))
+                    (when (< right 0) (return-from :result (words? plan p s lo hi))))
+                  (set! stop (ascii-end p (.first plan) s right hi))
+                  (when (< stop 0) (return-from :result (words? plan p s lo hi))))
+                (when (and (> stop right) (suffix-equal? s lo (+ base (cast i64 begin)) right stop))
+                  (return-from :result true)))
+              (set! candidates (& candidates (- candidates 1))))))
+        (set! base (+ base 64))))
+    false))
+
+(defn test? [(plan (ref Plan))
+             (p (ref Program))
+             (s (ref Str))
+             (lo i64)
+             (hi i64)
+             (hit i64)] (-> bool)
+  (case (.kind plan)
+    RUN (run? plan p s lo hi hit)
+    REFERENCE (reference? plan p s lo hi hit)
+    SEPARATED (separated? plan p s lo hi)
+    WORDS (packed-words? plan p s lo hi)
+    (panic "a regex execution plan is required")))

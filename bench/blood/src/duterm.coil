@@ -1,0 +1,139 @@
+;;; macOS arm64 terminal adapter for cdu. All system calls operate on
+;;; fixed-size local objects or the two terminal descriptors. Only owned
+;;; terminal state, bounded dimensions and individual bytes cross this API.
+(module race.duterm)
+
+(export Terminal Size open size read Idle End Interrupt)
+
+(import "safe.core" :use [unsafe])
+(import "safe.str" :use [Str])
+(import "race.io" :as io)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as libc)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+
+;;; Darwin sys/termios.h has four unsigned-long flags, NCCS=20 bytes of
+;;; control characters (VMIN=16, VTIME=17), then two aligned speed_t fields.
+(defstruct Termios
+  [(input u64)
+   (output u64)
+   (control u64)
+   (local u64)
+   (chars (array u8 16))
+   (min u8)
+   (timeout u8)
+   (last u16)
+   (ispeed u64)
+   (ospeed u64)])
+
+(defstruct Window [(rows u16) (cols u16) (x u16) (y u16)])
+
+(defstruct Pollfd [(fd i32) (events i16) (ready i16)])
+
+(extern tcgetattr :cc (cc/C) [i32 (ptr Termios)] (-> i32))
+
+(extern cfmakeraw :cc (cc/C) [(ptr Termios)] (-> void))
+
+(extern tcsetattr :cc (cc/C) [i32 i32 (ptr Termios)] (-> i32))
+
+(extern ioctl :cc (cc/C) [i32 u64 ...] (-> i32))
+
+(extern poll :cc (cc/C) [(ptr Pollfd) u32 i32] (-> i32))
+
+(extern pthread_sigmask :cc (cc/C) [i32 (ptr u32) (ptr u32)] (-> i32))
+
+(extern sigpending :cc (cc/C) [(ptr u32)] (-> i32))
+
+;;; Block HUP, INT, QUIT, PIPE, TERM and TSTP before switching modes.
+;;; Threads started in this scope inherit the mask. An external interrupt
+;;; stays pending until the owner restores the tty and the original mask.
+;;; Keyboard Ctrl-C arrives as a byte while ISIG is disabled.
+(const Signals 0x25007)
+
+(defstruct Terminal [(saved Termios) (mask u32)])
+
+(defstruct Size [(width i64) (height i64)])
+
+(const Idle -1)
+
+(const End -2)
+
+(const Interrupt -3)
+
+(defn restore! [(saved Termios) (mask u32)] (-> void)
+  (unsafe (let [(mut original) saved
+                (mut before) mask]
+            (while (and (!= (tcsetattr 0 0 (mut original)) 0) (= (os/errno) 4)) 0)
+            (pthread_sigmask 3 (mut before) (p/cast (ptr u32) 0))
+            0)))
+
+(defn leave! [] (-> void)
+  (io/write! 1 (Str::from "\x1b;[0m\x1b;[?2004l\x1b;[?25h\x1b;[?1049l"))
+  0)
+
+(impl Drop Terminal
+  (drop [(tty (mut Terminal))] (-> void)
+    (leave!)
+    (restore! (.saved tty) (.mask tty))))
+
+(defn open [] (-> (Option Terminal))
+  (block :out
+    (unless (and (io/is-tty? 0) (io/is-tty? 1)) (return-from :out (None [Terminal])))
+    (unsafe (let [(mut saved) (p/zeroed Termios)
+                  (mut mask) (cast u32 Signals)
+                  (mut before) (cast u32 0)]
+              (when (or (!= (tcgetattr 0 (mut saved)) 0)
+                        (!= (pthread_sigmask 1 (mut mask) (mut before)) 0))
+                (return-from :out (None [Terminal])))
+              (let [(mut raw) saved]
+                (cfmakeraw (mut raw))
+                (set! (.min raw) 1)
+                (set! (.timeout raw) 0)
+                (unless (= (tcsetattr 0 0 (mut raw)) 0)
+                  (restore! saved before)
+                  (return-from :out (None [Terminal])))
+                (unless (io/write! 1 (Str::from "\x1b;[?1049h\x1b;[?25l\x1b;[?2004h\x1b;[2J"))
+                  (leave!)
+                  (restore! saved before)
+                  (return-from :out (None [Terminal]))))
+              (Some (Terminal :saved saved :mask before))))))
+
+(defn dimension [(n u16) (fallback i64) (limit i64)] (-> i64)
+  (let [x (cast i64 n)]
+    (cond (= x 0) fallback (> x limit) limit :else x)))
+
+(defn size [(tty (ref Terminal))] (-> Size)
+  ; TIOCGWINSZ = _IOR('t', 104, struct winsize). A zeroed pty reports 0x0.
+  (unsafe (let [(mut w) (p/zeroed Window)]
+            (ioctl 1 0x40087468 (mut w))
+            (Size :width (dimension (.cols w) 80 512) :height (dimension (.rows w) 24 256)))))
+
+(defn interrupted? [] (-> bool)
+  (unsafe (let [(mut pending) (cast u32 0)]
+            (and (= (sigpending (mut pending)) 0) (!= (& pending (cast u32 Signals)) 0)))))
+
+;;; The poll timeout also gives a bound on latency for a resize or a
+;;; pending signal. A successful read initializes exactly one byte.
+(defn read [(tty (ref Terminal)) (timeout i64)] (-> i64)
+  (unsafe (let [(mut descriptor)
+                  (Pollfd
+                    :fd 0
+                    :events 1
+                    :ready 0)
+                wait (cond (< timeout 0) 0 (> timeout 100) 100 :else timeout)]
+            (cond
+              (interrupted?) Interrupt
+              :else
+              (let [n (poll (mut descriptor) 1 (cast i32 wait))]
+                (cond
+                  (interrupted?) Interrupt
+                  (or (= n 0) (and (< n 0) (= (os/errno) 4))) Idle
+                  (or (< n 0) (= (& (.ready descriptor) 1) 0)) End
+                  :else
+                  (let [(mut b) (cast i8 0)
+                        got (libc/read 0 (mut b) 1)]
+                    (cond
+                      (= got 1) (cast i64 (cast u8 b))
+                      (and (< got 0) (= (os/errno) 4)) Idle
+                      :else End))))))))

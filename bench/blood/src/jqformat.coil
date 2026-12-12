@@ -1,0 +1,258 @@
+;;; jq string formats. The formatter receives values, so the same implementation
+;;; handles @format on its own and interpolation in @format "...".
+(module race.jqformat)
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "race.jqsyntax" :as q)
+(import "safe.str" :use [Str str-of])
+(import "safe.core" :use [nth])
+
+(defn clean [(s (ref Str))] (-> Str)
+  (let [(mut out) (Str::new)
+        (mut i) 0]
+    (while (< i (Str::len s))
+      (let [x (t/scalar s i (Str::len s))]
+        (t/put-scalar! (mut out) x)
+        (set! i (+ i (t/width x)))))
+    out))
+
+(defn html! [(out (mut Str)) (s (ref Str))] (-> void)
+  (for i (range (Str::len s))
+    (let [c (Str::byte s i)]
+      (case (cast i64 c)
+        38 (Str::push-text! (mut out) "&amp;")
+        60 (Str::push-text! (mut out) "&lt;")
+        62 (Str::push-text! (mut out) "&gt;")
+        34 (Str::push-text! (mut out) "&quot;")
+        39 (Str::push-text! (mut out) "&apos;")
+        (Str::push! (mut out) c)))))
+
+(defn uri! [(out (mut Str)) (s (ref Str))] (-> void)
+  (for i (range (Str::len s))
+    (let [c (Str::byte s i)]
+      (if (or (q/name-start? c) (t/digit? c) (= c 45) (= c 46) (= c 126))
+          (Str::push! (mut out) c)
+          (do
+            (Str::push! (mut out) 37)
+            (Str::push! (mut out) (nth "0123456789ABCDEF" (/ (cast i64 c) 16)))
+            (Str::push! (mut out) (nth "0123456789ABCDEF" (% (cast i64 c) 16))))))))
+
+(defn unuri! [(out (mut Str)) (s (ref Str))] (-> bool)
+  (block :out
+    (let [(mut i) 0]
+      (while (< i (Str::len s))
+        (let [c (Str::byte s i)]
+          (if (= c 37)
+              (do
+                (when (> (+ i 3) (Str::len s)) (return-from :out false))
+                (let [a (t/hex-value (Str::byte s (+ i 1)))
+                      b (t/hex-value (Str::byte s (+ i 2)))]
+                  (when (or (< a 0) (< b 0)) (return-from :out false))
+                  (Str::push! (mut out) (cast u8 (+ (* 16 a) b))))
+                (set! i (+ i 3)))
+              (do (Str::push! (mut out) c) (set! i (+ i 1)))))))
+    true))
+
+(defn digit64! [(out (mut Str)) (v i64)] (-> void)
+  (Str::push! (mut out)
+              (nth "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (% v 64))))
+
+(defn base64! [(out (mut Str)) (s (ref Str))] (-> void)
+  (let [(mut i) 0
+        n (Str::len s)]
+    (while (< i n)
+      (let [a (cast i64 (Str::byte s i))
+            b (if (< (+ i 1) n) (cast i64 (Str::byte s (+ i 1))) 0)
+            c (if (< (+ i 2) n) (cast i64 (Str::byte s (+ i 2))) 0)
+            v (+ (* 65536 a) (* 256 b) c)]
+        (digit64! (mut out) (/ v 262144))
+        (digit64! (mut out) (/ v 4096))
+        (if (< (+ i 1) n) (digit64! (mut out) (/ v 64)) (Str::push! (mut out) 61))
+        (if (< (+ i 2) n) (digit64! (mut out) v) (Str::push! (mut out) 61))
+        (set! i (+ i 3))))))
+
+(defn decode64 [(b i64)] (-> i64)
+  (cond
+    (and (>= b 65) (<= b 90)) (- b 65)
+    (and (>= b 97) (<= b 122)) (- b 71)
+    (and (>= b 48) (<= b 57)) (+ b 4)
+    (= b 43) 62
+    (= b 47) 63
+    :else -1))
+
+(defn unbase64! [(out (mut Str)) (s (ref Str))] (-> i64)
+  (block :out
+    (let [(mut v) 0
+          (mut count) 0]
+      (for i (range (Str::len s))
+        (let [b (cast i64 (Str::byte s i))]
+          (when (= b 61) (break))
+          (let [x (decode64 b)]
+            (when (< x 0) (return-from :out -1))
+            (set! v (+ (* v 64) x))
+            (set! count (+ count 1))
+            (when (= count 4)
+              (Str::push! (mut out) (cast u8 (/ v 65536)))
+              (Str::push! (mut out) (cast u8 (% (/ v 256) 256)))
+              (Str::push! (mut out) (cast u8 (% v 256)))
+              (set! v 0)
+              (set! count 0)))))
+      (case count
+        1 (return-from :out -2)
+        2 (Str::push! (mut out) (cast u8 (/ v 16)))
+        3
+          (do
+            (Str::push! (mut out) (cast u8 (/ v 1024)))
+            (Str::push! (mut out) (cast u8 (% (/ v 4) 256))))
+        0))
+    0))
+
+(defn cell! [(d (ref Doc)) (out (mut Str)) (op i64) (v Value)] (-> void)
+  (cond
+    (= (j/kind v) j/StringValue)
+    (do
+      (when (= op q/CSV) (Str::push! (mut out) 34))
+      (when (= op q/Shell) (Str::push! (mut out) 39))
+      (for i (range (j/start v) (j/end v))
+        (let [c (Str::byte (j/text d v) i)]
+          (cond
+            (and (= op q/CSV) (= c 34)) (Str::push-text! (mut out) "\"\"")
+            (and (= op q/Shell) (= c 39)) (Str::push-text! (mut out) "'\\''")
+            (and (= op q/TSV) (= c 9)) (Str::push-text! (mut out) "\\t")
+            (and (= op q/TSV) (= c 10)) (Str::push-text! (mut out) "\\n")
+            (and (= op q/TSV) (= c 13)) (Str::push-text! (mut out) "\\r")
+            (and (= op q/TSV) (= c 92)) (Str::push-text! (mut out) "\\\\")
+            :else (Str::push! (mut out) c))))
+      (when (= op q/CSV) (Str::push! (mut out) 34))
+      (when (= op q/Shell) (Str::push! (mut out) 39)))
+    (or (= op q/Shell) (!= (j/kind v) j/Null)) (j/render! d v (mut out) true false 0)
+    :else 0))
+
+(defn row! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (block
+    :out
+      (let [(mut out) (Str::new)
+            array (= (j/kind v) j/Array)
+            sep (cond (= op q/CSV) 44 (= op q/TSV) 9 :else 32)]
+        (unless (or array (= op q/Shell))
+          (return-from :out (Err (str-of "{} cannot be csv-formatted, only array" (j/article v)))))
+        (for i (range (if array (j/n v) 1))
+          (let [x (if array (j/item d v i) v)]
+            (when (j/container? x)
+              (when (= op q/Shell)
+                (return-from :out (Err (str-of "{} can not be escaped for shell" (j/article x)))))
+              (let [name (Str::from (if (= op q/CSV) "csv" "tsv"))]
+                (return-from :out (Err (str-of "{} is not valid in a {} row" (j/article x) name)))))
+            (when (> i 0) (Str::push! (mut out) (cast u8 sep)))
+            (cell! d (mut out) op x)))
+        (Ok (j/string! (mut d) out)))))
+
+(defn format! [(d (mut Doc)) (op i64) (v Value)] (-> (Result Value Str))
+  (block :out
+    (when (or (= op q/CSV) (= op q/TSV) (= op q/Shell))
+      (return-from :out (row! (mut d) op v)))
+    (when (and (= op q/Text) (= (j/kind v) j/StringValue)) (return-from :out (Ok v)))
+    (let [s (if (= op q/JSON) (j/stringify d v) (j/display d v))
+          (mut out) (Str::new)]
+      (case op
+        q/HTML (html! (mut out) s)
+        q/URI (uri! (mut out) s)
+        q/UnURI
+          (unless (and (unuri! (mut out) s) (t/valid? out 0 (Str::len out)))
+            (return-from :out (Err (Str::from "string is not valid percent-encoded text"))))
+        q/Base64 (base64! (mut out) s)
+        q/UnBase64
+          (let [status (unbase64! (mut out) s)]
+            (when (= status -2) (return-from :out (Err (Str::from "trailing base64 byte found"))))
+            (when (= status -1) (return-from :out (Err (Str::from "string is not valid base64 data")))))
+        (return-from :out (Ok (j/string! (mut d) s))))
+      (when (and (= op q/UnBase64) (not (t/valid? out 0 (Str::len out))))
+        (return-from :out (Ok (j/string! (mut d) (clean out)))))
+      (Ok (j/string! (mut d) out)))))
+
+;;; Proleptic Gregorian calendar. Divide down for dates before the Unix epoch.
+(defn floor-div [(x i64) (y i64)] (-> i64)
+  (- (/ x y) (if (< (% x y) 0) 1 0)))
+
+(defn year-start [(year i64)] (-> i64)
+  (let [y (- year 1)]
+    (- (+ (* 365 y) (floor-div y 4) (floor-div y 400)) (floor-div y 100) 719162)))
+
+(defn month-days [(year i64) (month i64)] (-> i64)
+  (cond
+    (= month 2) (if (and (= (% year 4) 0) (or (!= (% year 100) 0) (= (% year 400) 0))) 29 28)
+    (or (= month 4) (= month 6) (= month 9) (= month 11)) 30
+    :else 31))
+
+(defn date-part [(s (ref Str)) (lo i64) (hi i64)] (-> i64)
+  (block
+    :out
+      (let [(mut n) 0]
+        (for i (range lo hi)
+          (let [c (Str::byte s i)]
+            (unless (t/digit? c) (return-from :out -1))
+            (set! n (+ (* n 10) (- (cast i64 c) 48)))))
+        n)))
+
+(defn from-date [(d (ref Doc)) (v Value)] (-> (Result Value Str))
+  (block :out
+    (unless (= (j/kind v) j/StringValue)
+      (return-from :out (Err (str-of "{} is not a date string" (j/article v)))))
+    (let [s (j/extract d v)]
+      (when (and (= (Str::len s) 20)
+                 (= (Str::byte s 4) 45)
+                 (= (Str::byte s 7) 45)
+                 (= (Str::byte s 10) 84)
+                 (= (Str::byte s 13) 58)
+                 (= (Str::byte s 16) 58)
+                 (= (Str::byte s 19) 90))
+        (let [year (date-part s 0 4)
+              month (date-part s 5 7)
+              day (date-part s 8 10)
+              hour (date-part s 11 13)
+              minute (date-part s 14 16)
+              second (date-part s 17 19)]
+          (when (and (>= year 0)
+                     (>= month 1)
+                     (<= month 12)
+                     (>= day 1)
+                     (<= day 31)
+                     (>= hour 0)
+                     (< hour 24)
+                     (>= minute 0)
+                     (< minute 60)
+                     (>= second 0)
+                     (<= second 60))
+            (let [(mut days) (+ (year-start year) day -1)]
+              (for m (range 1 month) (set! days (+ days (month-days year m))))
+              (return-from :out (Ok (j/integer (+ (* days 86400) (* hour 3600) (* minute 60) second))))))))
+      (Err (str-of "date \"{}\" does not match \"%Y-%m-%dT%H:%M:%SZ\"" s)))))
+
+(defn to-date! [(d (mut Doc)) (v Value)] (-> (Result Value Str))
+  (block :out
+    (unless (j/numeric? v)
+      (return-from :out (Err (str-of "{} is not a number of seconds" (j/article v)))))
+    (let [seconds (j/index-of-number d v)
+          days (floor-div seconds 86400)
+          (mut year) 0
+          (mut hi) 10000
+          (mut m) 1]
+      (when (or (< days (year-start 0)) (>= days (year-start hi)))
+        (return-from :out (Err (Str::from "date outside the supported calendar"))))
+      (while (> hi (+ year 1))
+        (let [mid (/ (+ year hi) 2)]
+          (if (> (year-start mid) days) (set! hi mid) (set! year mid))))
+      (let [(mut offset) (- days (year-start year))
+            secs (- seconds (* days 86400))]
+        (while (>= offset (month-days year m))
+          (set! offset (- offset (month-days year m)))
+          (set! m (+ m 1)))
+        (let [text
+                (str-of "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z"
+                        year
+                        m
+                        (+ offset 1)
+                        (/ secs 3600)
+                        (% (/ secs 60) 60)
+                        (% secs 60))]
+          (Ok (j/string! (mut d) text)))))))

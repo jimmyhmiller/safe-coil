@@ -1,0 +1,442 @@
+;;; Compile the user's complete set of patterns once per search worker.
+;;; An exact literal or literal alternation can skip directly between lines.
+;;; Other expressions may prove a necessary substring and skip whole runs of
+;;; lines that lack it. Only the VM decides whether those candidates match.
+(module race.grepmatch)
+
+(export Query
+        compile-query
+        share
+        next!
+        reset!
+        candidate!
+        skip?
+        exact?
+        planned?
+        test!
+        encoding-offset
+        wide?
+        decode
+        utf8-text
+        replacement!)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "race.grepargs" :as args :use [Options AUTO RAW UTF8 UTF16 UTF16LE UTF16BE CP1252])
+(import "race.regex" :as rx :use [Regex Match])
+(import "race.regexchars" :as c)
+(import "race.regexparse" :use [Program CHAR CLASS name-id smart-upper])
+(import "race.regexliteral" :as literal :use [Probe])
+(import "race.regexfast" :as fast :use [Plan])
+(import "race.io" :as io)
+
+(defstruct Query
+  [(re Regex)
+   (plan Plan)
+   (probes (Vec Probe) :default (Vec::new [Probe]))
+   (empty bool)
+   (cross bool)
+   ; One lookahead per branch avoids repeatedly scanning the same suffix for
+   ; rare alternatives while another branch matches frequently.
+   (next (Vec i64) :default (Vec::new [i64]))])
+
+(defn has-upper? [(pattern (ref Str)) (fixed bool) (perl bool)] (-> bool)
+  (block :case
+    (unless (or fixed perl)
+      (match (smart-upper pattern)
+        (Some [answer] (return-from :case answer))
+        (None [] 0)))
+    (let [(mut i) 0
+          n (Str::len pattern)]
+      (while (< i n)
+        (let [ch (c/rune pattern i n 0)]
+          (when (c/upper? ch)
+            (return-from :case true))
+          (set! i (+ i (c/width ch 0)))
+          (when (and (not fixed) (= ch #\\) (< i n))
+            (set! i (+ i (c/width (c/rune pattern i n 0) 0))))))
+      false)))
+
+(defn meta? [(ch u8)] (-> bool)
+  (or (= ch #\.)
+      (= ch #\*)
+      (= ch #\+)
+      (= ch #\?)
+      (= ch #\|)
+      (= ch #\()
+      (= ch #\))
+      (= ch #\[)
+      (= ch #\])
+      (= ch #\{)
+      (= ch #\})
+      (= ch #\\)
+      (= ch #\^)
+      (= ch #\$)))
+
+(defn append-pattern! [(out (mut Str)) (s (ref Str)) (fixed bool)] (-> void)
+  (if fixed
+      (for i (range 0 (Str::len s))
+        (let [ch (Str::byte s i)]
+          (when (meta? ch) (Str::push! (mut out) #\\))
+          (Str::push! (mut out) ch)))
+      (io/append! (mut out) s 0 (Str::len s))))
+
+(defn terminator? [(o (ref Options)) (value i64)] (-> bool)
+  (or (= value (cast i64 (.term o))) (and (.crlf o) (= value 13))))
+
+;;; Positive class literals are subject to the same record restriction
+;;; as standalone literals. A broad property or range covering a separator
+;;; implicitly still works on the record contents.
+(defn prohibited? [(p (ref Program)) (index i64) (o (ref Options))] (-> bool)
+  (block :result
+    (let [set (Vec::at (.. p classes sets) index)]
+      (when (.neg set) (return-from :result false))
+      (for i (range (.first set) (.limit set))
+        (let [member (Vec::at (.. p classes members) i)]
+          (when (or (and (= (.kind member) c/K-LITERAL)
+                         (or (terminator? o (.lo member)) (terminator? o (.hi member))))
+                    (and (= (.kind member) c/K-NESTED) (prohibited? p (.lo member) o)))
+            (return-from :result true)))))
+    false))
+
+(defn plain? [(patterns (ref (Vec Str)))] (-> bool)
+  (block :result
+    (for i (range 0 (Vec::len patterns))
+      (let [s (Vec::at patterns i)]
+        (for j (range 0 (Str::len s))
+          (when (meta? (Str::byte s j)) (return-from :result false)))))
+    true))
+
+;;; Null-delimited records remain isolated even when -U allows embedded
+;;; newlines. The extended dialect accepts a NUL atom, but it cannot
+;;; consume the separator between records.
+(defn disallow-term? [(o (ref Options))] (-> bool)
+  (if (= (.term o) 0) (not (or (.pcre o) (.hybrid o))) (not (.multi o))))
+
+(defn dictionary-query [(o (ref Options))] (-> (Option Query))
+  (block
+    :result
+      (let [(mut cross) (.pcre o)]
+        (for i (range 0 (Vec::len (.patterns o)))
+          (let [s (Vec::at (.patterns o) i)
+                n (Str::len s)]
+            (when (or (< (io/find-byte s 0 n (.term o)) n)
+                      (and (.crlf o) (< (io/find-byte s 0 n 13) n)))
+              (when (disallow-term? o)
+                (args/error! (Str::from "a pattern cannot contain the record terminator"))
+                (return-from :result (None [Query])))
+              (set! cross true))))
+        (match (rx/compile-literals (.patterns o))
+          (None [] (None [Query]))
+          (Some [re]
+                (Some (Query
+                        :re re
+                        :plan (Plan)
+                        :empty false
+                        :cross (and cross (!= (.term o) 0)))))))))
+
+;;; Hybrid mode gives lookaround and braced property syntax the extended
+;;; dialect even when both parsers could accept the expression. In particular,
+;;; an unqualified script has different semantics in the two dialects.
+(defn extended? [(s (ref Str))] (-> bool)
+  (block :yes
+    (let [(mut i) 0
+          (mut inside) false
+          n (Str::len s)]
+      (while (< i n)
+        (let [a (Str::byte s i)]
+          (set! i (+ i 1))
+          (cond
+            (= a #\\)
+            (when (< i n)
+              (let [b (Str::byte s i)]
+                (set! i (+ i 1))
+                (when (and (not inside)
+                           (< i n)
+                           (= (Str::byte s i) #\{)
+                           (or (= b #\p) (= b #\P) (= b #\b) (= b #\B)))
+                  (return-from :yes true))))
+            (= a #\[) (set! inside true)
+            (= a #\]) (set! inside false)
+            (and (not inside) (= a #\() (< (+ i 1) n) (= (Str::byte s i) #\?))
+            (let [b (Str::byte s (+ i 1))]
+              (when (or (= b #\!) (= b #\=)) (return-from :yes true)))
+            :else 0))))
+    false))
+
+(defn compile-source [(o (ref Options)) (source (ref Str)) (fold bool)] (-> (Option Regex))
+  (block
+    :compiled
+      (let [multi (.multi o)
+            dotall (and multi (.dotall o))
+            ascii (.ascii o)
+            word (.word o)
+            line (.line o)
+            crlf (.crlf o)]
+        (when (and (.hybrid o) (not (extended? source)))
+          (match (rx/compile-grep source fold multi dotall ascii false word line crlf)
+            (None [] 0)
+            (Some [re] (return-from :compiled (Some re)))))
+        (rx/compile-grep source fold multi dotall ascii (or (.pcre o) (.hybrid o)) word line crlf))))
+
+(defn compile-query [(o (ref Options))] (-> (Option Query))
+  (block
+    :result
+      (let [n (Vec::len (.patterns o))
+            (mut fold) (!= (.case-mode o) 0)
+            (mut source) (Str::new)]
+        (when (and (>= n rx/threshold)
+                   (not fold)
+                   (not (.word o))
+                   (not (.line o))
+                   (or (.fixed o) (plain? (.patterns o))))
+          (return-from :result (dictionary-query o)))
+        (for i (range 0 n)
+          (let [pat (Vec::at (.patterns o) i)]
+            (when (and (= (.case-mode o) 2) (has-upper? pat (.fixed o) (.pcre o))) (set! fold false))
+            (when (> i 0) (Str::push! (mut source) #\|))
+            ; Scope inline flags when joining separately supplied expressions.
+            (let [group
+                    (and (> n 1)
+                         (not (.fixed o))
+                         (< (io/find-byte pat 0 (Str::len pat) #\() (Str::len pat)))]
+              (when group (Str::push-text! (mut source) "(?:"))
+              (append-pattern! (mut source) pat (.fixed o))
+              (when group (Str::push! (mut source) #\))))))
+        (match (compile-source o source fold)
+          (None []
+                (args/error! (str-of "invalid regular expression '{}' (use -P for lookaround or backreferences)"
+                                     source))
+                (None [Query]))
+          (Some [re]
+                (when (disallow-term? o)
+                  (for i (range 0 (Vec::len (.. re program code)))
+                    (let [inst (Vec::at (.. re program code) i)]
+                      (when (or (and (= (.op inst) CHAR) (terminator? o (.arg inst)))
+                                (and (= (.op inst) CLASS) (prohibited? (.program re) (.arg inst) o)))
+                        (args/error! (Str::from "a pattern cannot contain the record terminator"))
+                        (return-from :result (None [Query]))))))
+                (let [plan (fast/analyze (.program re))
+                      (mut cross) (!= (& (.. re program flags) c/PERL) 0)]
+                  (when (and (.multi o) (not cross))
+                    (for i (range 0 (Vec::len (.. re program code)))
+                      (let [inst (Vec::at (.. re program code) i)]
+                        (when (or (rx/consumes? (.program re) inst (cast i64 (.term o)))
+                                  (and (.crlf o) (rx/consumes? (.program re) inst 13)))
+                          (set! cross true)
+                          (break)))))
+                  (let [(mut q)
+                          (Query
+                            :re re
+                            :plan plan
+                            :empty (= n 0)
+                            :cross (and cross (!= (.term o) 0)))]
+                    (unless (rx/dictionary? (.re q))
+                      (for i (range 0 (Vec::len (rx/literals (.re q))))
+                        (Vec::push! (mut (.next q)) -1)
+                        (Vec::push! (mut (.probes q))
+                                    (literal/prepare (Vec::at (rx/literals (.re q)) i)))))
+                    (Some q))))))))
+
+(defn share [(q (ref Query))] (-> (Option Query))
+  (match (rx/clone-literals (.re q))
+    (None [] (None [Query]))
+    (Some [re]
+          (Some (Query
+                  :re re
+                  :plan (Plan)
+                  :empty false
+                  :cross (.cross q))))))
+
+(defn reset! [(q (mut Query))] (-> void)
+  (for i (range 0 (Vec::len (.next q))) (set! (mut (.next q)) i -1)))
+
+(defn exact? [(q (ref Query))] (-> bool)
+  (or (rx/literal? (.re q)) (rx/dictionary? (.re q)) (> (Vec::len (.next q)) 0)))
+
+(defn skip? [(q (ref Query))] (-> bool)
+  (or (.empty q)
+      (rx/dictionary? (.re q))
+      (> (Str::len (rx/required (.re q))) 0)
+      (> (Vec::len (.next q)) 0)))
+
+(defn candidate! [(q (mut Query)) (s (ref Str)) (from i64) (to i64)] (-> i64)
+  (cond
+    (.empty q) to
+    (rx/dictionary? (.re q)) (rx/dictionary-hit (.re q) s from to)
+    (= (Vec::len (.next q)) 0)
+    (literal/find s from to (rx/required (.re q)) (.. q re program required-probe))
+    :else
+    (let [(mut best) to]
+      (for i (range 0 (Vec::len (.next q)))
+        (let [(mut pos) (get (.next q) i)]
+          (when (< pos from)
+            (set! pos
+                  (literal/find s from to (Vec::at (rx/literals (.re q)) i) (Vec::at (.probes q) i)))
+            (set! (mut (.next q)) i pos))
+          (when (< pos best) (set! best pos))))
+      best)))
+
+(defn planned? [(q (ref Query))] (-> bool)
+  (fast/active? (.plan q)))
+
+(defn test! [(q (mut Query)) (s (ref Str)) (lo i64) (hi i64) (hit i64)] (-> bool)
+  (if (planned? q)
+      (fast/test? (.plan q) (.. q re program) s lo hi hit)
+      (>= (.start (next! (mut q) s lo hi lo)) 0)))
+
+(defn next! [(q (mut Query)) (s (ref Str)) (from i64) (to i64) (at i64)] (-> Match)
+  (if (.empty q) (Match) (rx/search! (mut (.re q)) s from to at)))
+
+;;; Replacement interpolation is done while the VM's captures still belong
+;;; to this match. Group 0 includes the span following any PCRE reset (\K).
+(defn name-char? [(ch i64)] (-> bool)
+  (or (c/alpha? ch) (c/digit? ch) (= ch 95)))
+
+(defn group [(re (ref Regex)) (s (ref Str)) (lo i64) (hi i64)] (-> i64)
+  (let [name (args/part s lo hi)
+        n (io/num name -1)]
+    (if (>= n 0) n (name-id (.program re) name))))
+
+(defn replacement! [(buf (mut Str)) (s (ref Str)) (re (ref Regex)) (text (ref Str))] (-> void)
+  (let [n (Str::len s)
+        (mut i) 0]
+    (while (< i n)
+      (let [ch (Str::byte s i)]
+        (set! i (+ i 1))
+        (cond
+          (or (!= ch #\$) (= i n)) (Str::push! (mut buf) ch)
+          (= (Str::byte s i) #\$) (do (Str::push! (mut buf) #\$) (set! i (+ i 1)))
+          :else
+          (let [braces (= (Str::byte s i) #\{)
+                lo (if braces (+ i 1) i)
+                (mut end) lo]
+            (if braces
+                (set! end (io/find-byte s lo n #\}))
+                (while (and (< end n) (name-char? (c/byte s end))) (set! end (+ end 1))))
+            (if (or (= end lo) (and braces (= end n)))
+                (Str::push! (mut buf) #\$)
+                (let [id (group re s lo end)
+                      span (rx/capture re id)]
+                  (when (>= (.start span) 0)
+                    (io/append! (mut buf) text (.start span) (.end span)))
+                  (set! i (if braces (+ end 1) end))))))))))
+
+;;; Input encodings ----------------------------------------------------------
+
+(defn bom [(s (ref Str))] (-> i64)
+  (cond
+    (< (Str::len s) 2) RAW
+    (and (= (Str::byte s 0) 255) (= (Str::byte s 1) 254)) UTF16LE
+    (and (= (Str::byte s 0) 254) (= (Str::byte s 1) 255)) UTF16BE
+    (and (>= (Str::len s) 3)
+         (= (Str::byte s 0) 239)
+         (= (Str::byte s 1) 187)
+         (= (Str::byte s 2) 191))
+    UTF8
+    :else RAW))
+
+(defn encoding-offset [(s (ref Str)) (enc i64)] (-> i64)
+  (if (and (or (= enc AUTO) (= enc UTF8) (= enc CP1252)) (= (bom s) UTF8)) 3 0))
+
+(defn wide? [(s (ref Str)) (enc i64)] (-> bool)
+  (or (>= enc UTF16) (and (!= enc RAW) (>= (bom s) UTF16LE))))
+
+(defn short-at [(s (ref Str)) (i i64) (le bool)] (-> i64)
+  (let [a (c/byte s i)
+        b (c/byte s (+ i 1))]
+    (if le (+ a (* b 256)) (+ b (* a 256)))))
+
+(defn cp1252 [(b i64)] (-> i64)
+  (case b
+    128 0x20ac
+    130 0x201a
+    131 0x0192
+    132 0x201e
+    133 0x2026
+    134 0x2020
+    135 0x2021
+    136 0x02c6
+    137 0x2030
+    138 0x0160
+    139 0x2039
+    140 0x0152
+    142 0x017d
+    145 0x2018
+    146 0x2019
+    147 0x201c
+    148 0x201d
+    149 0x2022
+    150 0x2013
+    151 0x2014
+    152 0x02dc
+    153 0x2122
+    154 0x0161
+    155 0x203a
+    156 0x0153
+    158 0x017e
+    159 0x0178
+    b))
+
+(defn decode [(s (ref Str)) (enc i64)] (-> Str)
+  (let [n (Str::len s)
+        mark (bom s)
+        wide (or (= mark UTF16BE) (= mark UTF16LE))
+        (mut out) (Str::with-capacity n)]
+    (if (and (= enc CP1252) (not wide))
+        (for i (range (encoding-offset s enc) n)
+          (c/append-rune! (mut out) (cp1252 (c/byte s i))))
+        ; A UTF-16 BOM takes precedence over an explicit encoding label.
+        (let [le (if wide (= mark UTF16LE) (!= enc UTF16BE))
+              (mut i) (if wide 2 0)]
+          (while (< (+ i 1) n)
+            (let [ch (short-at s i le)]
+              (set! i (+ i 2))
+              (cond
+                (and (c/between? ch 0xd800 0xdbff)
+                     (< (+ i 1) n)
+                     (c/between? (short-at s i le) 0xdc00 0xdfff))
+                (let [other (short-at s i le)]
+                  (c/append-rune! (mut out) (+ 0x10000 (* (- ch 0xd800) 1024) (- other 0xdc00)))
+                  (set! i (+ i 2)))
+                (c/between? ch 0xd800 0xdfff) (c/append-rune! (mut out) 0xfffd)
+                :else (c/append-rune! (mut out) ch))))
+          (when (< i n) (c/append-rune! (mut out) 0xfffd))))
+    out))
+
+;;; A malformed byte sequence consumes the longest prefix that could
+;;; still start a legal scalar. Do not absorb a following valid character
+;;; or combine an overlong encoding into a single replacement.
+(defn malformed-width [(s (ref Str)) (at i64) (n i64)] (-> i64)
+  (let [lead (c/byte s at)]
+    (if (or (< lead 224) (> lead 244) (>= (+ at 1) n))
+        1
+        (let [second (c/byte s (+ at 1))
+              low (case lead 224 160 240 144 128)
+              high (case lead 237 159 244 143 191)]
+          (cond
+            (not (c/between? second low high)) 1
+            (and (>= lead 240)
+                 (< (+ at 2) n)
+                 (c/between? (c/byte s (+ at 2)) 128 191))
+            3
+            :else 2)))))
+
+;;; Auto and raw modes preserve malformed bytes. An explicit UTF-8 decoder
+;;; substitutes U+FFFD. Stream chunks end between complete input records.
+(defn utf8-text [(s (ref Str)) (from i64)] (-> Str)
+  (let [n (Str::len s)
+        (mut out) (Str::with-capacity (- n from))
+        (mut i) from
+        (mut start) from]
+    (while (< i n)
+      (let [ch (c/rune s i n 0)]
+        (if (<= ch 0x10ffff)
+            (set! i (+ i (c/width ch 0)))
+            (do
+              (io/append! (mut out) s start i)
+              (c/append-rune! (mut out) 0xfffd)
+              (set! i (+ i (malformed-width s i n)))
+              (set! start i)))))
+    (io/append! (mut out) s start n)
+    out))

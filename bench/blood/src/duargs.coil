@@ -1,0 +1,237 @@
+;;; Command line for disk usage, ranked views and ncdu interchange.
+(module race.duargs)
+
+(export Options
+        parse!
+        traditional?
+        totals-only?
+        workers
+        fail
+        BySize
+        ByName
+        ByCount
+        Activity
+        begin!
+        progress!)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.core" :use [borrow])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "safe.sync" :use [Mutex with-lock])
+(import "race.darwin" :as dar)
+(import "race.jobs" :as jobs)
+(import "race.options" :as opt :use [is?])
+
+(const BySize 0)
+
+(const ByName 1)
+
+(const ByCount 2)
+
+;;; Only interactive runs allocate these counters. Each scan worker
+;;; updates a separate slot. Never hold its lock across a filesystem call.
+(defstruct Activity
+  [(path Str :default (Str::new))
+   (since i64 :default 0)
+   (files i64 :default 0)
+   (dirs i64 :default 0)
+   (bytes i64 :default 0)
+   (errors i64 :default 0)
+   (cancel bool :default false)
+   (done bool :default false)])
+
+(defstruct Options
+  [(roots (Vec Str) :default (Vec::new [Str]))
+   (exclude (Vec Str) :default (Vec::new [Str]))
+   (source Str :default (Str::new))
+   (target Str :default (Str::new))
+   (top i64 :default -1)
+   (depth i64 :default -1)
+   (sort i64 :default BySize)
+   (jobs i64 :default 0)
+   (threshold i64 :default 0)
+   (block-size i64 :default 0)
+   (json bool :default false)
+   (flat bool :default false)
+   (tree bool :default false)
+   (by-ext bool :default false)
+   (apparent bool :default false)
+   (paths bool :default false)
+   (zero bool :default false)
+   (si bool :default false)
+   (caches bool :default false)
+   (kernfs bool :default false)
+   (one-fs bool :default false)
+   (follow bool :default false)
+   (links bool :default false)
+   (summary bool :default false)
+   (total bool :default false)
+   (human bool :default false)
+   (activity (Vec (Mutex Activity)) :default (Vec::new [(Mutex Activity)]))
+   (tty bool :default false)
+   (read-only bool :default false)
+   (only-ext bool :default false)
+   (lca bool :default false)])
+
+(defn begin! [(o (ref Options)) (worker i64) (path (ref Str))] (-> bool)
+  (with-lock (Vec::at (.activity o) worker)
+             a
+             (io/clear! (mut (.path a)))
+             (io/append! (mut (.path a)) path 0 (Str::len path))
+             (set! (.since a) (dar/now-ns))
+             (not (.cancel a))))
+
+(defn progress! [(o (ref Options))
+                 (worker i64)
+                 (files i64)
+                 (dirs i64)
+                 (bytes i64)
+                 (errors i64)] (-> void)
+  (with-lock (Vec::at (.activity o) worker)
+             a
+             (set! (.files a) files)
+             (set! (.dirs a) dirs)
+             (set! (.bytes a) bytes)
+             (set! (.errors a) errors)
+             (set! (.since a) 0))
+  0)
+
+(defn fail [(message (ref Str))] (-> i64)
+  (io/write! 2 (str-of "cdu: {}\n" message))
+  2)
+
+(defn invalid [(key (ref Str)) (value (ref Str))] (-> i64)
+  (fail (str-of "invalid value '{}' for '{}'" value key)))
+
+(defn help [] (-> i64)
+  (io/write! 1
+             (Str::from "cdu [options] [paths ...]\n  --top N, --sort size|name|count   limit and order ranked rows\n  --json, --flat, --tree, --by-ext  summary, combined, tree, or extensions\n  -d, --max-depth N                 limit display depth\n  -t, --threshold, --min-bytes SIZE minimum size (e.g. 10M or 1.5GiB)\n  -a, --apparent                    logical sizes instead of allocated space\n  --paths-only, -0                  ranked paths, newline or NUL separated\n  -j, --threads N                   scan in parallel (0 = automatic)\n  -E, --exclude GLOB                skip matching entries (repeatable)\n  --exclude-caches, --exclude-kernfs, -x, --one-file-system\n  -o, --export-json FILE            write ncdu JSON v1 (- for stdout)\n  -f, --import-file FILE            read ncdu JSON v1 (- for stdin)\n  --no-tui                          print the summary on a terminal\n  -r, --read-only                   browse without deletion (the default)\n  -s, --summarize, -c, --total      per-operand totals or a grand total\n  -L, --dereference, -l, --count-links\n  --hardlink-charge path|lca        charge the first path or common ancestor\n  -b, -k, -m                        apparent bytes, KiB, or MiB\n  -h, --human-readable, --si        human sizes or decimal units\n  -V, --version, --help\n\nOn a terminal, use j/k to move, Enter to open, ? for help, q to quit.\n"))
+  0)
+
+(defn traditional? [(o (ref Options))] (-> bool)
+  (and (not (or (.json o) (.paths o)))
+       (= (Str::len (.target o)) 0)
+       (or (.summary o) (.total o) (> (.block-size o) 0))))
+
+(defn totals-only? [(o (ref Options))] (-> bool)
+  (and (.summary o) (traditional? o)))
+
+;;; Concurrent bulk scans ask APFS for file identifiers, link counts
+;;; and sizes. Limit contention between readers unless explicitly tuned.
+(defn workers [(o (ref Options))] (-> i64)
+  (let [n (jobs/workers (.jobs o))]
+    (if (and (= (.jobs o) 0) (> n 4)) 4 n)))
+
+(defn interpret! [(o (mut Options)) (fields (ref (Vec opt/Arg)))] (-> i64)
+  (block
+    :done
+      (let [(mut terminal) (and (io/is-tty? 0) (io/is-tty? 1))]
+        (for i (range 0 (Vec::len fields))
+          (let [a (Vec::at fields i)
+                key (borrow (.opt a))
+                v (borrow (.value a))]
+            (cond
+              (= (Str::len key) 0)
+              (let [(mut name) (clone v)]
+                (while (and (> (Str::len name) 1) (= (Str::byte name (- (Str::len name) 1)) 47))
+                  (io/truncate! (mut name) (- (Str::len name) 1)))
+                (Vec::push! (mut (.roots o)) name))
+              (io/eq? key "--help") (return-from :done (help))
+              (is? key "-V" "--version") (do (println "cdu 0.1.0") (return-from :done 0))
+              (io/eq? key "--json") (set! (.json o) true)
+              (io/eq? key "--flat") (set! (.flat o) true)
+              (io/eq? key "--tree") (set! (.tree o) true)
+              (io/eq? key "--by-ext") (set! (.by-ext o) true)
+              (io/eq? key "--paths-only") (set! (.paths o) true)
+              (is? key "-0" "--print0") (do (set! (.zero o) true) (set! (.paths o) true))
+              (io/eq? key "--si") (set! (.si o) true)
+              (io/eq? key "--exclude-caches") (set! (.caches o) true)
+              (io/eq? key "--exclude-kernfs") (set! (.kernfs o) true)
+              (is? key "-a" "--apparent") (set! (.apparent o) true)
+              (is? key "-x" "--one-file-system") (set! (.one-fs o) true)
+              (is? key "-L" "--dereference") (set! (.follow o) true)
+              (is? key "-l" "--count-links") (set! (.links o) true)
+              (io/eq? key "--hardlink-charge")
+              (cond
+                (io/eq? v "path") (set! (.lca o) false)
+                (io/eq? v "lca") (set! (.lca o) true)
+                :else (return-from :done (invalid key v)))
+              (is? key "-s" "--summarize") (set! (.summary o) true)
+              (is? key "-c" "--total") (set! (.total o) true)
+              (is? key "-h" "--human-readable") (set! (.human o) true)
+              (is? key "-r" "--read-only") (set! (.read-only o) true)
+              (io/eq? key "--no-tui") (set! terminal false)
+              (is? key "-E" "--exclude") (Vec::push! (mut (.exclude o)) (clone v))
+              (is? key "-o" "--export-json") (set! (.target o) (clone v))
+              (is? key "-f" "--import-file") (set! (.source o) (clone v))
+              (or (is? key "-k" "-m") (io/eq? key "-b"))
+              (let [size (cond (io/eq? key "-k") 1024 (io/eq? key "-m") 1048576 :else 1)]
+                (when (and (> (.block-size o) 0) (!= (.block-size o) size))
+                  (return-from :done (fail (Str::from "use only one of -b, -k, -m"))))
+                (when (= size 1) (set! (.apparent o) true))
+                (set! (.block-size o) size))
+              (io/eq? key "--sort")
+              (cond
+                (io/eq? v "size") (set! (.sort o) BySize)
+                (io/eq? v "name") (set! (.sort o) ByName)
+                (io/eq? v "count") (set! (.sort o) ByCount)
+                :else (return-from :done (invalid key v)))
+              (or (is? key "-t" "--threshold") (io/eq? key "--min-bytes"))
+              (let [n (opt/amount v 0 true false)]
+                (when (< n 0) (return-from :done (invalid key v)))
+                (set! terminal false)
+                (set! (.threshold o) n))
+              (or (is? key "-j" "--threads") (is? key "-d" "--max-depth") (io/eq? key "--top"))
+              (let [n (opt/number v)]
+                (when (< n 0) (return-from :done (invalid key v)))
+                (cond
+                  (is? key "-j" "--threads")
+                  (do
+                    (when (> n 256) (return-from :done (invalid key v)))
+                    (set! (.jobs o) n))
+                  (io/eq? key "--top") (set! (.top o) n)
+                  :else (set! (.depth o) n)))
+              :else (return-from :done (fail (str-of "unknown option '{}'" key))))))
+        (when (and (> (Str::len (.source o)) 0) (> (Vec::len (.roots o)) 0))
+          (return-from :done (fail (Str::from "an imported scan replaces the input paths"))))
+        (when (= (Vec::len (.roots o)) 0) (Vec::push! (mut (.roots o)) (Str::from ".")))
+        (set! (.only-ext o)
+              (and (.by-ext o)
+                   (not (or (.json o) (.flat o) (.paths o) (.tree o)))
+                   (< (.top o) 0)
+                   (< (.depth o) 0)
+                   (= (.threshold o) 0)))
+        ; Explicit limits request a report, including a zero threshold.
+        ; Importing from stdin consumes the same descriptor as the keyboard.
+        (set! (.tty o)
+              (and terminal
+                   (< (.top o) 0)
+                   (< (.depth o) 0)
+                   (not (io/eq? (.source o) "-"))
+                   (not (or (.json o)
+                            (.paths o)
+                            (.tree o)
+                            (.by-ext o)
+                            (.flat o)
+                            (.human o)
+                            (traditional? o)))
+                   (= (Str::len (.target o)) 0)
+                   (= (Vec::len (.roots o)) 1)))
+        (when (.tty o)
+          (for i (range 0 (workers o))
+            (Vec::push! (mut (.activity o)) (Mutex::new (Activity)))))
+        (when (< (.top o) 0)
+          (set! (.top o)
+                (if (and (not (.json o)) (or (.paths o) (.tree o) (.tty o)))
+                    9223372036854775807
+                    20)))
+        -1)))
+
+(defn parse! [(o (mut Options)) (args (ref (Vec Str)))] (-> i64)
+  (match (opt/split args
+                    "djEoft"
+                    "top max-depth min-bytes threads exclude export-json import-file threshold sort hardlink-charge"
+                    false)
+    (Err [e] (fail e))
+    (Ok [fields] (interpret! (mut o) fields))))

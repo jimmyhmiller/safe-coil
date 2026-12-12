@@ -1,0 +1,172 @@
+;;; Pure jq and JSON libraries. Only search paths supplied by -L are
+;;; considered. A dependency may prepend subdirectories of its containing
+;;; library root, but never an absolute path or a path above that root.
+(module race.jqlibrary)
+(import "race.io" :as io)
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+
+(defstruct File [(root i64) (folder Str) (path Str)])
+
+(defstruct Export [(name Value) (id i64)])
+
+(defstruct Library [(file File) (exports (Vec Export)) (meta Value) (busy bool :default true)])
+
+(defn empty [(file File)] (-> Library)
+  (Library
+    :file file
+    :exports (Vec::new [Export])
+    :meta (j/missing)))
+
+(defn same? [(a (ref Str)) (b (ref Str))] (-> bool)
+  (and (= (Str::len a) (Str::len b)) (t/same? a 0 b 0 (Str::len a))))
+
+(defn cached [(libs (ref (Vec Library))) (file (ref File))] (-> i64)
+  (block :out
+    (for i (range (len libs))
+      (when (same? (.. (Vec::at libs i) file path) (.path file))
+        (return-from :out i)))
+    -1))
+
+;;; The import identifier is a slash-separated sequence. Forbid empty,
+;;; dot, parent and repeated consecutive components (foo/foo is ambiguous).
+(defn valid? [(name (ref Str))] (-> bool)
+  (block :out
+    (let [end (Str::len name)
+          (mut start) 0
+          (mut previous) -1]
+      (when (< (io/find-byte name 0 end 0) end) (return-from :out false))
+      (loop (let [stop (io/find-byte name start end 47)
+                  n (- stop start)]
+              (when (or (= n 0)
+                        (and (= n 1) (= (Str::byte name start) 46))
+                        (and (= n 2) (t/matches? name start ".."))
+                        (and (>= previous 0)
+                             (= (+ previous n 1) start)
+                             (t/same? name start name previous n)))
+                (return-from :out false))
+              (when (= stop end) (break))
+              (set! previous start)
+              (set! start (+ stop 1)))))
+    true))
+
+;;; Folders are relative to a root and include a trailing slash when nonempty.
+(defn relative [(folder (ref Str)) (search (ref Str))] (-> (Option Str))
+  (block
+    :out
+      (let [end (Str::len search)
+            (mut result) (Str::copy folder)
+            (mut at) 0]
+        (when (or (and (> end 0) (= (Str::byte search 0) 47)) (< (io/find-byte search 0 end 0) end))
+          (return-from :out (None [Str])))
+        (while (< at end)
+          (let [stop (io/find-byte search at end 47)
+                n (- stop at)]
+            (cond
+              (or (= n 0) (and (= n 1) (= (Str::byte search at) 46))) 0
+              (and (= n 2) (t/matches? search at ".."))
+              (let [length (- (Str::len result) 1)]
+                (when (< length 0) (return-from :out (None [Str])))
+                (let [last (io/find-last result 0 length 47)]
+                  (io/truncate! (mut result) (if (= last length) 0 (+ last 1)))))
+              :else (do (io/append! (mut result) search at stop) (Str::push! (mut result) 47)))
+            (set! at (+ stop 1))))
+        (Some result))))
+
+(defn add! [(files (mut (Vec File)))
+            (roots (ref (Vec Str)))
+            (index i64)
+            (base (ref Str))
+            (name (ref Str))
+            (data bool)] (-> void)
+  (let [root (Vec::at roots index)
+        end (Str::len name)
+        slash (io/find-last name 0 end 47)
+        start (if (= slash end) 0 (+ slash 1))
+        (mut folder) (Str::copy base)]
+    (assert (> (Str::len root) 0))
+    (io/append! (mut folder) name 0 start)
+    (for n (range 2)
+      (let [(mut path) (Str::copy root)]
+        (when (!= (Str::byte path (- (Str::len path) 1)) 47)
+          (Str::push! (mut path) 47))
+        (Str::append! (mut path) folder)
+        (io/append! (mut path) name start end)
+        (Str::push-text! (mut path) (if data ".json" ".jq"))
+        (Vec::push! (mut files)
+                    (File
+                      :root index
+                      :folder (Str::copy folder)
+                      :path path)))
+      (io/append! (mut folder) name start end)
+      (Str::push! (mut folder) 47))))
+
+(defn candidates [(roots (ref (Vec Str)))
+                  (libs (ref (Vec Library)))
+                  (parent i64)
+                  (d (ref Doc))
+                  (name (ref Str))
+                  (search Value)
+                  (data bool)] (-> (Result (Vec File) Str))
+  (block :out
+    (unless (valid? name) (return-from :out (Err (Str::from "invalid module name"))))
+    (let [(mut files) (Vec::new [File])
+          size (case (j/kind search) j/Array (j/n search) j/Missing 0 1)]
+      (for i (range size)
+        (let [item (if (= (j/kind search) j/Array) (j/item d search i) search)]
+          (when (or (= (j/kind item) j/Null) (and (= (j/kind item) j/StringValue) (= (j/n item) 0)))
+            (return-from :out (Ok files)))
+          (unless (= (j/kind item) j/StringValue)
+            (return-from :out (Err (Str::from "expected a string module search path"))))
+          (let [path (j/extract d item)
+                folder (if (< parent 0) (Str::new) (Str::copy (.. (Vec::at libs parent) file folder)))]
+            (match (relative folder path)
+              (None []
+                    (return-from :out (Err (Str::from "module search path leaves its library root"))))
+              (Some [base]
+                    (if (< parent 0)
+                        (for root (range (len roots)) (add! (mut files) roots root base name data))
+                        (add! (mut files) roots (.. (Vec::at libs parent) file root) base name data)))))))
+      (for root (range (len roots))
+        (when (= (Str::len (Vec::at roots root)) 0) (break))
+        (add! (mut files) roots root (Str::new) name data))
+      (Ok files))))
+
+(defn qualified! [(d (mut Doc)) (prefix Value) (name Value)] (-> Value)
+  (if (= (j/kind prefix) j/Null)
+      name
+      (let [(mut text) (j/extract d prefix)]
+        (Str::push-text! (mut text) "::")
+        (Str::append! (mut text) (j/extract d name))
+        (j/string! (mut d) text))))
+
+(defn extend [(d (mut Doc)) (v Value)] (-> j/Builder)
+  (let [(mut b) (j/object d)]
+    (for i (range (j/n v))
+      (let [k (j/key d v i)
+            item (j/child d v i)]
+        (j/put! (mut d) (mut b) k item)))
+    b))
+
+(defn dependency! [(d (mut Doc)) (meta Value) (name Value) (prefix Value) (data bool)] (-> Value)
+  (let [(mut b) (extend (mut d) meta)
+        as-key (j/literal! (mut d) "as")
+        data-key (j/literal! (mut d) "is_data")
+        path-key (j/literal! (mut d) "relpath")]
+    (j/put! (mut d) (mut b) as-key prefix)
+    (j/put! (mut d) (mut b) data-key (j/yes data))
+    (j/put! (mut d) (mut b) path-key name)
+    (j/finish! (mut d) j/Object (.lo b))))
+
+(defn metadata! [(d (mut Doc)) (meta Value) (dependencies (ref (Vec Value))) (names (ref (Vec Value)))]
+  (-> Value)
+  (let [(mut b) (extend (mut d) meta)
+        deps-key (j/literal! (mut d) "deps")
+        defs-key (j/literal! (mut d) "defs")
+        deps (j/pack! (mut d) j/Array dependencies 0 (len dependencies))
+        defs (j/pack! (mut d) j/Array names 0 (len names))]
+    (j/put! (mut d) (mut b) deps-key deps)
+    (j/put! (mut d) (mut b) defs-key defs)
+    (j/finish! (mut d) j/Object (.lo b))))

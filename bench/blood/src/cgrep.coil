@@ -1,0 +1,83 @@
+;;; Recursive line-oriented search. See cgrep.md for syntax and examples.
+(module race.cgrep)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "race.darwin" :as os)
+(import "race.walk" :as walk :use [Search])
+(import "race.grepargs" :as args :use [Options FILES])
+(import "race.grepfilters" :as filters :use [Filters])
+(import "race.grepmatch" :as search)
+(import "race.grepwalk" :as streaming)
+(import "race.grepcollect" :use [collect])
+(import "race.greprun" :as run)
+
+(defn search-options [(o (ref Options)) (f (ref Filters))] (-> Search)
+  (Search
+    :hidden (.hidden o)
+    :hidden-files (or (.glob-positive f) (.type-positive f))
+    :override-files (.glob-positive f)
+    :ignore (.ignore o)
+    :follow (.follow o)
+    :depth (.depth o)
+    :max-size (.max-size o)
+    :sort (.sort o)
+    :reverse (.reverse o)
+    :jobs (if (> (.jobs o) 128) 128 (.jobs o))
+    :one-fs (.one-fs o)
+    :no-ignore-dot (not (.ignore-dot o))
+    :no-ignore-vcs (not (.ignore-vcs o))
+    :no-ignore-exclude (not (.ignore-exclude o))
+    :no-ignore-global (not (.ignore-global o))
+    :no-ignore-parent (not (.ignore-parent o))
+    :no-require-git (not (.require-git o))
+    :ignore-case (.ignore-fold o)))
+
+(defn execute [(options Options) (f Filters) (started i64)] (-> i64)
+  (block
+    :status
+      (let [(mut o) options
+            n (Vec::len (.paths o))]
+        (when (and (<= n 1) (or (= (.sort o) 0) (and (.quiet o) (not (.stats o)))))
+          (let [implicit (= n 0)
+                root
+                  (cond
+                    (not implicit) (Str::copy (Vec::at (.paths o) 0))
+                    (and (!= (.mode o) FILES) (not (.pattern-stdin o)) (io/stdin-data?)) (Str::from "-")
+                    :else (Str::from "."))]
+            (when (and (not (io/eq? root "-")) (walk/is-dir? root))
+              (when (= (.names o) -1) (set! (.names o) 1))
+              (let [plan (search-options o f)]
+                (return-from :status (streaming/stream! o f root implicit plan started))))))
+        (if (= (.mode o) FILES)
+            (let [targets (collect o f (search-options o f))] (run/files! o targets))
+            (match (search/compile-query o)
+              (None [] 2)
+              (Some [query]
+                    (let [targets (collect o f (search-options o f))]
+                      ; A terminal numbers file results by default. A filter of
+                      ; standard input keeps its original lines unless requested.
+                      (when (and (.number o)
+                                 (not (.numbered o))
+                                 (not (.column o))
+                                 (= (Vec::len (.items targets)) 1)
+                                 (io/eq? (.path (Vec::at (.items targets) 0)) "-"))
+                        (set! (.number o) false))
+                      (when (= (.names o) -1)
+                        (set! (.names o) (if (or (.directory targets) (> (Vec::len (.paths o)) 1)) 1 0)))
+                      (run/run! o targets query started))))))))
+
+(defn main [] (-> i64)
+  (let [started (os/now-ns)]
+    (match (args/parse (io/args))
+      (None [] 2)
+      (Some [o]
+            (cond
+              (.show-help o) (do (args/help) 0)
+              (.version o) (do (println "cgrep 0.1.0") 0)
+              (.list-types o) (if (filters/list! o) 0 2)
+              (and (= (.limit o) 0) (!= (.mode o) FILES)) 1
+              :else
+              (match (filters/compile-filters o)
+                (None [] 2)
+                (Some [f] (execute o f started))))))))

@@ -1,0 +1,162 @@
+;;; Path globs for fd filters, grep filters and ignore files.
+(module race.glob)
+
+(export matches? test?)
+
+(import "safe.str" :use [Str])
+(import "race.io" :as io)
+(import "race.regexchars" :use [byte rune width lower-ascii])
+
+(defn folded :inline (Always) [(c i64) (fold bool)] (-> i64)
+  (if fold (lower-ascii c) c))
+
+(defn advance :inline (Always) [(s (ref Str)) (at i64) (end i64)] (-> i64)
+  (+ at (width (rune s at end 0) 0)))
+
+;;; Return the index following a matched class, -1 for a mismatch, or
+;;; 0 if the opening bracket stands for itself. A leading ] is literal.
+(defn bracket [(s (ref Str)) (from i64) (end i64) (c i64) (fold bool)] (-> i64)
+  (block :done
+    (when (>= from end) (return-from :done 0))
+    (let [neg (or (= (byte s from) 33) (= (byte s from) 94))
+          start (if neg (+ from 1) from)
+          (mut found) false
+          (mut i) start]
+      (while (< i end)
+        (when (and (> i start) (= (byte s i) 93))
+          (return-from :done (if (!= neg found) (+ i 1) -1)))
+        (when (and (= (byte s i) 92) (< (+ i 1) end)) (set! i (+ i 1)))
+        (let [lo (folded (rune s i end 0) fold)]
+          (set! i (advance s i end))
+          (if (and (< (+ i 1) end) (= (byte s i) 45) (!= (byte s (+ i 1)) 93))
+              (do
+                (set! i (+ i 1))
+                (when (and (= (byte s i) 92) (< (+ i 1) end)) (set! i (+ i 1)))
+                (when (and (>= c lo) (<= c (folded (rune s i end 0) fold)))
+                  (set! found true))
+                (set! i (advance s i end)))
+              (when (= c lo) (set! found true)))))
+      0)))
+
+;;; Keep at most two retry points. The last * can eat one more character
+;;; in this component, and the last ** can reach another component.
+(defn plain? [(pat (ref Str)) (s (ref Str)) (from i64) (to i64) (fold bool)] (-> bool)
+  (let [end (Str::len pat)
+        (mut p) 0
+        (mut i) from
+        (mut star) -1
+        (mut retry) from
+        (mut deep) -1
+        (mut next) from
+        (mut dirs) false]
+    (loop (when (and (= p end) (= i to)) (break true))
+      (when (< p end)
+        (let [ch (byte pat p)]
+          (when (= ch 42)
+            (let [first p]
+              (while (and (< p end) (= (byte pat p) 42)) (set! p (+ p 1)))
+              (if (and (>= (- p first) 2)
+                       (or (= first 0) (= (byte pat (- first 1)) 47))
+                       (or (= p end) (= (byte pat p) 47)))
+                  (do
+                    (set! dirs (< p end))
+                    (when dirs (set! p (+ p 1)))
+                    (set! star -1)
+                    (set! deep p)
+                    (set! next i))
+                  (do (set! star p) (set! retry i))))
+            (continue))
+          (when (< i to)
+            (let [c (rune s i to 0)
+                  f (folded c fold)]
+              (when (and (= ch 63) (!= c 47))
+                (set! p (+ p 1))
+                (set! i (+ i (width c 0)))
+                (continue))
+              (when (= ch 91)
+                (let [after (bracket pat (+ p 1) end f fold)]
+                  (when (and (> after 0) (!= c 47))
+                    (set! p after)
+                    (set! i (+ i (width c 0)))
+                    (continue))
+                  (when (!= after 0) (set! p end))))
+              (when (< p end)
+                (let [pos (if (and (= ch 92) (< (+ p 1) end)) (+ p 1) p)
+                      lit (rune pat pos end 0)]
+                  (when (= f (folded lit fold))
+                    (set! p (+ pos (width lit 0)))
+                    (set! i (+ i (width c 0)))
+                    (continue))))))))
+      (when (and (>= star 0) (< retry to) (!= (byte s retry) 47))
+        (set! retry (advance s retry to))
+        (set! i retry)
+        (set! p star)
+        (continue))
+      (when (or (< deep 0) (>= next to)) (break false))
+      (if dirs
+          (let [slash (io/find-byte s next to #\/)]
+            (when (= slash to) (break false))
+            (set! next (+ slash 1)))
+          (set! next (advance s next to)))
+      (set! star -1)
+      (set! i next)
+      (set! p deep))))
+
+;;; Ignore escaped separators and separators inside a nested group.
+(defn separator [(s (ref Str)) (from i64) (to i64) (open bool) (comma bool)] (-> i64)
+  (let [(mut i) from
+        (mut level) 0
+        (mut in-class) false]
+    (loop (when (>= i to) (break to))
+      (let [ch (byte s i)]
+        (cond
+          (= ch 92) (set! i (+ i 1))
+          (= ch 91) (set! in-class true)
+          (= ch 93) (set! in-class false)
+          in-class 0
+          (= ch 123) (if open (break i) (set! level (+ level 1)))
+          (and (not open) (= ch 125)) (if (= level 0) (break i) (set! level (- level 1)))
+          (and comma (= ch 44) (= level 0)) (break i)))
+      (set! i (+ i 1)))))
+
+;;; Expand one alternative at a time. Bound nesting and total trials for
+;;; adversarial products such as {a,b}{c,d}... in user-supplied patterns.
+(defn alternatives? [(pat (ref Str))
+                     (s (ref Str))
+                     (from i64)
+                     (to i64)
+                     (fold bool)
+                     (depth i64)
+                     (remaining (mut i64))] (-> bool)
+  (block :done
+    (let [n (Str::len pat)
+          open (separator pat 0 n true false)]
+      (when (= open n) (return-from :done (plain? pat s from to fold)))
+      (let [close (separator pat (+ open 1) n false false)
+            (mut pos) (+ open 1)]
+        (when (or (= close n) (= (separator pat pos close false true) close))
+          (return-from :done (plain? pat s from to fold)))
+        (while (<= pos close)
+          (when (or (>= depth 64) (<= remaining 0)) (return-from :done false))
+          (set! remaining (- remaining 1))
+          (let [end (separator pat pos close false true)
+                (mut part) (Str::with-capacity n)]
+            (io/append! (mut part) pat 0 open)
+            (io/append! (mut part) pat pos end)
+            (io/append! (mut part) pat (+ close 1) n)
+            (when (alternatives? part s from to fold (+ depth 1) (mut remaining))
+              (return-from :done true))
+            (set! pos (+ end 1))))))
+    false))
+
+(defn test? [(pat (ref Str)) (s (ref Str)) (from i64) (to i64) (fold bool)] (-> bool)
+  (and (>= from 0)
+       (<= from to)
+       (<= to (Str::len s))
+       (let [n (Str::len pat)]
+         (if (= (io/find-byte pat 0 n 123) n)
+             (plain? pat s from to fold)
+             (let [(mut trials) 65536] (alternatives? pat s from to fold 0 (mut trials)))))))
+
+(defn matches? [(pat (ref Str)) (s (ref Str)) (fold bool)] (-> bool)
+  (test? pat s 0 (Str::len s) fold))

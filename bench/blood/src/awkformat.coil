@@ -1,0 +1,376 @@
+;;; printf formatting, including exact decimal rounding of a binary64 value.
+;;; A conversion has no access to a C variadic argument list. Format operands,
+;;; including dynamic widths and precisions, are ordinary AWK values.
+(module race.awkformat)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "coil.math" :as math)
+(import "race.awktext" :as tx)
+(import "race.io" :as io)
+
+(const max-width 1048576)
+
+(const star -2)
+
+(defstruct Spec
+  [(left bool)
+   (plus bool)
+   (space bool)
+   (zero bool)
+   (alt bool)
+   (width i64)
+   (prec i64)
+   (verb i64)
+   (end i64)])
+
+(defn plain [(verb i64) (prec i64)] (-> Spec)
+  (Spec
+    :left false
+    :plus false
+    :space false
+    :zero false
+    :alt false
+    :width 0
+    :prec prec
+    :verb verb
+    :end 0))
+
+(defn spec [(s (ref Str)) (start i64)] (-> Spec)
+  (let [(mut f) (plain 0 -1)
+        (mut i) start]
+    (loop (case (tx/byte-at s i)
+            45 (set! (.left f) true)
+            43 (set! (.plus f) true)
+            32 (set! (.space f) true)
+            35 (set! (.alt f) true)
+            48 (set! (.zero f) true)
+            (break))
+      (set! i (+ i 1)))
+    (if (= (tx/byte-at s i) 42)
+        (do (set! (.width f) star) (set! i (+ i 1)))
+        (while (tx/digit? (tx/byte-at s i))
+          (when (<= (.width f) max-width)
+            (set! (.width f) (+ (* (.width f) 10) (- (tx/byte-at s i) 48))))
+          (set! i (+ i 1))))
+    (when (= (tx/byte-at s i) 46)
+      (set! i (+ i 1))
+      (set! (.prec f) 0)
+      (if (= (tx/byte-at s i) 42)
+          (do (set! (.prec f) star) (set! i (+ i 1)))
+          (while (tx/digit? (tx/byte-at s i))
+            (when (<= (.prec f) max-width)
+              (set! (.prec f) (+ (* (.prec f) 10) (- (tx/byte-at s i) 48))))
+            (set! i (+ i 1)))))
+    (while (case (tx/byte-at s i) 104 true 108 true 76 true 106 true 122 true 116 true false)
+      (set! i (+ i 1)))
+    (set! (.verb f) (tx/byte-at s i))
+    (set! (.end f) (+ 1 i))
+    f))
+
+(defn repeat-byte! [(s (mut Str)) (ch u8) (n i64)] (-> void)
+  (for i (range 0 n) (Str::push! (mut s) ch)))
+
+(defn add-text! [(s (mut Str)) (v (ref Str)) (f Spec) (utf bool)] (-> void)
+  (let [limit (if (< (.prec f) 0) (Str::len v) (tx/char-index v 0 (.prec f) utf))
+        pad (if (> (.width f) 0) (- (.width f) (tx/char-count v 0 limit utf)) 0)]
+    (unless (.left f) (repeat-byte! (mut s) 32 pad))
+    (io/append! (mut s) v 0 limit)
+    (when (.left f) (repeat-byte! (mut s) 32 pad))))
+
+(defn digit-char [(n i64) (upper bool)] (-> u8)
+  (cast u8 (if (< n 10) (+ 48 n) (+ (if upper 55 87) n))))
+
+(defn unsigned! [(s (mut Str)) (x u64) (base u64) (upper bool)] (-> void)
+  (when (>= x base) (unsigned! (mut s) (/ x base) base upper))
+  (Str::push! (mut s) (digit-char (cast i64 (% x base)) upper)))
+
+(defn exponent! [(s (mut Str)) (exponent i64) (upper bool) (hex bool)] (-> void)
+  (let [n (if (< exponent 0) (- exponent) exponent)]
+    (Str::push! (mut s) (if hex (if upper 80 112) (if upper 69 101)))
+    (Str::push! (mut s) (if (< exponent 0) 45 43))
+    (when (and (< n 10) (not hex)) (Str::push! (mut s) 48))
+    (Str::push-int! (mut s) n)))
+
+(defstruct Binary [(mant i64) (power i64)])
+
+;;; x = mantissa * 2^(power-52). Divide by an exact power of two, handling
+;;; subnormals explicitly. log2 may round up at the end of a binade.
+(defn binary [(x f64)] (-> Binary)
+  (if (= x 0.0)
+      (Binary :mant 0 :power 0)
+      (let [(mut e) (math/max -1022 (math/min 1023 (cast i64 (math/floor (math/log2 x)))))
+            (mut m) (/ x (math/exp2 (cast f64 e)))]
+        (when (and (< m 1.0) (> e -1022)) (set! e (- e 1)) (set! m (* m 2.0)))
+        (when (>= m 2.0) (set! e (+ e 1)) (set! m (/ m 2.0)))
+        (Binary :mant (cast i64 (* m 4503599627370496.0)) :power e))))
+
+(const limb-base 1000000000)
+
+(defn multiply! [(a (mut (Vec i64))) (by i64)] (-> void)
+  (let [(mut carry) 0]
+    (for i (range 0 (len a))
+      (let [t (+ carry (* (get a i) by))]
+        (set! (mut a) i (% t limb-base))
+        (set! carry (/ t limb-base))))
+    (when (> carry 0) (Vec::push! (mut a) carry))))
+
+(defstruct Digits [(s Str) (point i64)])
+
+;;; A negative binary exponent multiplies the mantissa by a power of five
+;;; and moves the decimal point left. No rounded intermediate decimal.
+(defn exact [(x f64)] (-> Digits)
+  (if (= x 0.0)
+      (Digits :s (Str::from "0") :point 1)
+      (let [bin (binary x)
+            (mut m) (.mant bin)
+            (mut e) (- (.power bin) 52)
+            (mut a) (Vec::new [i64])
+            (mut digits) (Str::new)]
+        (while (and (< e 0) (= (& m 1) 0)) (set! m (/ m 2)) (set! e (+ e 1)))
+        (Vec::push! (mut a) (% m limb-base))
+        (when (>= m limb-base) (Vec::push! (mut a) (/ m limb-base)))
+        (let [(mut power) (if (< e 0) (- e) e)
+              batch (if (< e 0) 12 29)
+              factor (if (< e 0) 244140625 536870912)
+              (mut rest) 1]
+          (while (>= power batch)
+            (multiply! (mut a) factor)
+            (set! power (- power batch)))
+          (for i (range 0 power) (set! rest (* rest (if (< e 0) 5 2))))
+          (when (> rest 1) (multiply! (mut a) rest)))
+        (Str::push-int! (mut digits) (get a (- (len a) 1)))
+        (for i (range 1 (len a))
+          (let [limb (get a (- (len a) (+ i 1)))
+                (mut d) 100000000]
+            (while (and (> d 1) (< limb d)) (Str::push! (mut digits) 48) (set! d (/ d 10)))
+            (Str::push-int! (mut digits) limb)))
+        (let [pt (+ (Str::len digits) (math/min e 0))]
+          (Digits :s digits :point pt)))))
+
+(defn round-up? [(s (ref Str)) (cut i64)] (-> bool)
+  (block :answer
+    (when (< cut 0) (return-from :answer false))
+    (let [d (Str::byte s cut)]
+      (unless (= d 53) (return-from :answer (> d 53)))
+      (for i (range (+ cut 1) (Str::len s))
+        (unless (= (Str::byte s i) 48) (return-from :answer true)))
+      (and (> cut 0) (= (& (Str::byte s (- cut 1)) 1) 1)))))
+
+(defn round! [(digits (mut Digits)) (cut i64)] (-> void)
+  (when (< cut (Str::len (.s digits)))
+    (if (round-up? (.s digits) cut)
+        (let [(mut i) cut]
+          (while (and (> i 0) (= (Str::byte (.s digits) (- i 1)) 57)) (set! i (- i 1)))
+          (if (= i 0)
+              (do (set! (.s digits) (Str::from "1")) (set! (.point digits) (+ (.point digits) 1)))
+              (let [d (Str::byte (.s digits) (- i 1))]
+                (io/truncate! (mut (.s digits)) (- i 1))
+                (Str::push! (mut (.s digits)) (+ d 1)))))
+        (if (<= cut 0)
+            (do (set! (.s digits) (Str::from "0")) (set! (.point digits) 1))
+            (io/truncate! (mut (.s digits)) cut)))))
+
+(defn fixed-digits! [(s (mut Str)) (digits (ref Str)) (point i64) (places i64) (alt bool)] (-> void)
+  (let [n (Str::len digits)]
+    (if (<= point 0)
+        (Str::push! (mut s) 48)
+        (do
+          (io/append! (mut s) digits 0 (math/min point n))
+          (repeat-byte! (mut s) 48 (- point n))))
+    (when (or (> places 0) alt) (Str::push! (mut s) 46))
+    (when (> places 0)
+      (let [before (math/min places (math/max (- point) 0))
+            start (math/max point 0)
+            count (math/min (- places before) (math/max 0 (- n start)))]
+        (repeat-byte! (mut s) 48 before)
+        (when (> count 0) (io/append! (mut s) digits start (+ start count)))
+        (repeat-byte! (mut s) 48 (- places before count))))))
+
+;;; When a fixed-point result is small, one multiply and the exact residual
+;;; at a halfway boundary give the same rounded integer as the limb path.
+(defn short-fixed! [(s (mut Str)) (x f64) (p i64) (alt bool)] (-> bool)
+  (block :ok
+    (when (> p 15) (return-from :ok false))
+    (let [(mut scale) 1]
+      (for i (range 0 p) (set! scale (* scale 10)))
+      (let [z (* x (cast f64 scale))]
+        (when (>= z 4503599627370496.0) (return-from :ok false))
+        (let [lo (math/floor z)
+              (mut rounded) (math/round-even z)]
+          (when (= (- z lo) 0.5)
+            (let [res (math/mul-add x (cast f64 scale) (- z))]
+              (when (> res 0.0) (set! rounded (+ lo 1.0)))
+              (when (< res 0.0) (set! rounded lo))))
+          (let [n (cast i64 rounded)
+                (mut power) scale]
+            (Str::push-int! (mut s) (/ n scale))
+            (when (or (> p 0) alt) (Str::push! (mut s) 46))
+            (while (> power 1)
+              (set! power (/ power 10))
+              (Str::push! (mut s) (cast u8 (+ 48 (% (/ n power) 10)))))
+            true))))))
+
+(defn decimal! [(s (mut Str)) (x f64) (f Spec)] (-> void)
+  (let [verb (| (.verb f) 32)
+        general (= verb 103)
+        p (if (< (.prec f) 0) 6 (if general (math/max 1 (.prec f)) (.prec f)))]
+    (unless (and (= verb 102) (short-fixed! (mut s) x p (.alt f)))
+      (let [(mut digits) (exact x)]
+        (round! (mut digits) (case verb 102 (+ (.point digits) p) 101 (+ p 1) p))
+        (let [exponent (- (.point digits) 1)
+              sci (or (= verb 101) (and general (or (< exponent -4) (>= exponent p))))
+              point (if sci 1 (.point digits))
+              (mut places) (if general (math/max (- p point) 0) p)]
+          (when (and general (not (.alt f)))
+            (let [(mut last) (Str::len (.s digits))]
+              (while (and (> last 1) (= (Str::byte (.s digits) (- last 1)) 48))
+                (set! last (- last 1)))
+              (set! places (math/max (- last point) 0))))
+          (fixed-digits! (mut s) (.s digits) point places (.alt f))
+          (when sci (exponent! (mut s) exponent (< (.verb f) 97) false)))))))
+
+(defn hex-float! [(s (mut Str)) (x f64) (f Spec)] (-> void)
+  (let [bin (binary x)
+        upper (= (.verb f) 65)
+        (mut mant) (.mant bin)
+        (mut e) (.power bin)
+        (mut n) (if (< (.prec f) 0) 13 (math/min 13 (.prec f)))]
+    (when (< n 13)
+      (let [power (math/exp2 (cast f64 (* 4 (- 13 n))))]
+        (set! mant (cast i64 (math/round-even (/ (cast f64 mant) power))))))
+    (when (< (.prec f) 0)
+      (while (and (> n 0) (= (% mant 16) 0))
+        (set! n (- n 1))
+        (set! mant (/ mant 16))))
+    (let [(mut by) 1]
+      (for j (range 0 n) (set! by (* by 16)))
+      (when (= mant (* by 2))
+        (set! mant by)
+        (set! e (+ e 1)))
+      (Str::push! (mut s) (digit-char (/ mant by) upper))
+      (when (or (> n 0) (.alt f)) (Str::push! (mut s) 46))
+      (while (> by 1)
+        (set! by (/ by 16))
+        (Str::push! (mut s) (digit-char (% (/ mant by) 16) upper))))
+    (repeat-byte! (mut s) 48 (- (.prec f) n))
+    (exponent! (mut s) e upper true)))
+
+(defn numeric-verb? [(v i64)] (-> bool)
+  ; Only the floating-point conversions and hexadecimal integers
+  ; permit an uppercase verb. %D, %I, %U and %O are invalid.
+  (case v
+    100 true
+    105 true
+    111 true
+    117 true
+    (case (| v 32) 97 true 101 true 102 true 103 true 120 true false)))
+
+(defn finite? [(x f64)] (-> bool)
+  (= (- x x) 0.0))
+
+;;; Positive values in [2^63,2^64) remain exactly representable as
+;;; unsigned integers. Convert only after checking the target range.
+(defn integer-digits [(x f64) (signed bool) (negative bool)] (-> u64)
+  (cond
+    (not (finite? x)) 0
+    (>= x 18446744073709551616.0) (if signed 0x7fffffffffffffff 0xffffffffffffffff)
+    (>= x 0.0) (cast u64 x)
+    (< x -9223372036854775808.0) (if signed 0x8000000000000000 0)
+    negative (cast u64 (- x))
+    :else (cast u64 (cast i64 x))))
+
+(defn add-number! [(s (mut Str)) (x f64) (f Spec)] (-> void)
+  (let [v (| (.verb f) 32)
+        upper (< (.verb f) 97)
+        integer (or (= v 100) (= v 105) (= v 111) (= v 117) (= v 120))
+        signed (or (not integer) (= v 100) (= v 105))
+        neg (and signed (if integer (and (finite? x) (<= x -1.0)) (< (math/copysign 1.0 x) 0.0)))
+        sign (cond neg 45 (and signed (.plus f)) 43 (and signed (.space f)) 32 :else 0)
+        (mut digits) (Str::new)
+        (mut zeroes) 0
+        (mut hex) false
+        special (and (not integer) (not (finite? x)))]
+    (cond
+      integer
+      (let [magnitude (integer-digits x signed neg)
+            base (case v 111 8 120 16 10)]
+        (unless (and (= magnitude 0) (= (.prec f) 0))
+          (unsigned! (mut digits) magnitude (cast u64 base) upper))
+        (set! zeroes (math/max 0 (- (.prec f) (Str::len digits))))
+        (when (and (.alt f) (= v 111) (= zeroes 0) (or (!= magnitude 0) (= (.prec f) 0)))
+          (set! zeroes 1))
+        (set! hex (and (.alt f) (= v 120) (!= magnitude 0))))
+      special (Str::push-text! (mut digits) (if (!= x x) (if upper "NAN" "nan") (if upper "INF" "inf")))
+      (= v 97) (do (set! hex true) (hex-float! (mut digits) (math/abs x) f))
+      :else (decimal! (mut digits) (math/abs x) f))
+    (let [len (+ (Str::len digits) zeroes (if (= sign 0) 0 1) (if hex 2 0))
+          pad (- (.width f) len)
+          fill (and (.zero f) (not (.left f)) (not special) (or (not integer) (< (.prec f) 0)))]
+      (unless (or (.left f) fill) (repeat-byte! (mut s) 32 pad))
+      (when (!= sign 0) (Str::push! (mut s) (cast u8 sign)))
+      ;; In the reference's %a extension, the radix prefix is part of
+      ;; the floating-point text. Integer %#x uses the ordinary prefix.
+      (when (and hex integer) (Str::push-text! (mut s) (if upper "0X" "0x")))
+      (when fill (repeat-byte! (mut s) 48 pad))
+      (when (and hex (not integer)) (Str::push-text! (mut s) (if upper "0X" "0x")))
+      (repeat-byte! (mut s) 48 zeroes)
+      (Str::append! (mut s) digits)
+      (when (.left f) (repeat-byte! (mut s) 32 pad)))))
+
+(defn char-number [(x f64) (utf bool)] (-> Str)
+  ; %c uses the same integer conversion as %d. In Unicode mode, numbers
+  ; above the code point range retain the traditional low-byte behavior.
+  (let [(mut s) (Str::new)
+        n (cast i64 (integer-digits x true false))]
+    (if (and utf (<= n 1114111))
+        (tx/encode! (mut s) n)
+        (Str::push! (mut s) (cast u8 (& n 255))))
+    s))
+
+;;; OFMT and CONVFMT have exactly one argument. Process literal text and
+;;; escaped percent signs before and after it. A string conversion uses
+;;; the ordinary six-digit representation, avoiding a recursive conversion.
+(defn custom! [(s (mut Str)) (x f64) (format (ref Str)) (utf bool)] (-> void)
+  (let [(mut i) 0
+        (mut consumed) false
+        n (Str::len format)]
+    (while (< i n)
+      (let [mark (io/find-byte format i n 37)]
+        (io/append! (mut s) format i mark)
+        (when (= mark n) (break))
+        (if (or (= mark (- n 1)) (= (tx/byte-at format (+ mark 1)) 37))
+            (do (Str::push! (mut s) 37) (set! i (+ 2 mark)))
+            (let [f (spec format (+ 1 mark))
+                  verb (.verb f)]
+              (when (< verb 0) (io/append! (mut s) format mark n) (break))
+              (when (or consumed
+                        (< (.width f) 0)
+                        (> (.width f) max-width)
+                        (< (.prec f) -1)
+                        (> (.prec f) max-width))
+                (break))
+              (cond
+                (numeric-verb? verb) (add-number! (mut s) x f)
+                (= verb 99) (add-text! (mut s) (char-number x utf) f utf)
+                (= verb 115)
+                (let [(mut text) (Str::new)]
+                  (add-number! (mut text) x (plain 103 6))
+                  (add-text! (mut s) text f utf))
+                :else (break))
+              (set! consumed true)
+              (set! i (.end f))))))))
+
+;;; Integral AWK values stringify without a decimal part, independently of
+;;; OFMT and CONVFMT. Large integers use the reference's 30 significant digits.
+(defn add-default! [(s (mut Str)) (x f64) (format (ref Str)) (utf bool)] (-> void)
+  (cond
+    (not (finite? x))
+    (do
+      (Str::push! (mut s) (if (< (math/copysign 1.0 x) 0.0) 45 43))
+      (Str::push-text! (mut s) (if (!= x x) "nan" "inf")))
+    (= x (math/trunc x))
+    (if (and (>= x -9223372036854775808.0) (< x 9223372036854775808.0))
+        (Str::push-int! (mut s) (cast i64 x))
+        (add-number! (mut s) x (plain 103 30)))
+    (io/eq? format "%.6g") (add-number! (mut s) x (plain 103 6))
+    :else (custom! (mut s) x format utf)))

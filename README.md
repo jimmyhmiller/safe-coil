@@ -405,6 +405,14 @@ ends it, as Vale's `drop_into` does, and `end-empty` ends one emptied by hand.
 An allocator parameter `(A Alloc)` is droppable without saying it: only
 `safe.alloc` implements `Alloc`, and none of its allocators is linear.
 
+The checker looks at generic bodies before substitution. Taking a field of
+type `T` out of a wrapper moves that field. Reading a different field of a
+temporary wrapper can leave a live `T` behind. A generic replacement can
+return the old value and refill the empty place. Overwriting a live value
+requires a bound that permits the drop, such as `Droppable` or `Copy`.
+An `out` call requires an empty destination for an owner even when the
+function is never instantiated.
+
 `examples/linear.coil` is Mojo's examples, written in safe Coil: from Mojo's
 manual a transaction committed or rolled back, generic code that passes a
 linear value through or hands it to a destructor closure, and a tally whose
@@ -574,6 +582,11 @@ What "the same guarantees" does not cover:
 
 ## Programs
 
+The [command-line tools](bench/blood/README.md) include search, file
+discovery, disk usage, JSON filtering and AWK. Their [comparison with
+Blood and upstream tools](bench/blood/results/README.md) records the
+inputs, output checks and development timings.
+
 `examples/` holds programs written in safe Coil, none with `unsafe` in it. Each runs
 clean under `--sanitize=address`:
 
@@ -668,11 +681,12 @@ python3 tests/diff.py 4000 7    # the checker against the model, on N random pro
 python3 tests/teeth.py          # each checker rule weakened in turn: diff.py must notice
 ```
 
-`tests/diff.py` is the main check. `model/to-coil.rkt` writes a model program as
-Coil; the model's hand-written cases and N random programs are compiled with the
-checker, and the checker must accept exactly what the model accepts. A program
-the compiler itself refuses is set aside, because the checker never saw it. The
-run fails if the checker accepts anything the model refuses.
+`tests/diff.py` translates the model's hand-written cases and N random
+programs through `model/to-coil.rkt`. It fails on compiler crashes, on a
+compiler refusal of a translated hand-written case that the model accepts,
+and on a checker acceptance that the model rejects under both languages'
+rules. The report separates compiler refusals from checker refusals and
+counts the different rules for reborrows and closure kinds described below.
 
 `tests/teeth.py` changes one rule at a time in a private copy. The
 hand-written or differential tests catch all 52 weakenings by finding a
@@ -680,15 +694,18 @@ program wrongly accepted. A separate mutation removes the diagnostic at a
 `par` call. The generated worker still rejects the dropped linear result,
 so that test requires both diagnostics on the unmodified checker.
 
-Of 246 hand-written model cases and 4000 random programs (seed 7), the
-translator wrote 3437 as Coil and set aside 809. The compiler itself
-refused 1079, including two that reuse an exclusive reference after a move.
-The remaining 2358 gave the following results.
+The model suite now contains 258 hand-written cases. In a completed
+development run with 256 cases and 4,000 random programs (seed 7), the
+translator wrote 3,447 as Coil and set aside 809. The compiler refused
+1,079 ordinary cases. The report counted three reborrow cases separately.
+The remaining 2,365 gave the following results. This run preceded the last
+two model cases and the generic ownership changes in
+[Coil c47509db24a5](https://github.com/jimmyhmiller/coil/commit/c47509db24a5).
 
 | Model | Checker | Programs |
 | --- | --- | ---: |
-| Accept | Accept | 1405 |
-| Reject | Reject | 933 |
+| Accept | Accept | 1409 |
+| Reject | Reject | 936 |
 | Accept | Reject | 20 |
 | Reject | Accept | 0 |
 
@@ -708,10 +725,18 @@ under the thread sanitizer too.
 
 Found by the differential run:
 
-- **An exclusive reference is never moved.** The model moves one when it is
+- **Coil reborrows exclusive references.** The model moves one when it is
   named, and refuses a later use. Coil lends through it again each time, and the
   checker holds that loan, so it accepts some programs the model refuses for
-  that reason alone. `diff.py` counts them apart (`reborrow`).
+  that reason alone. `diff.py` counts them apart (`reborrow`) only when
+  the model accepts with the loan held for its full lifetime. Overlapping
+  exclusive accesses and use of a moved owning closure still fail.
+
+- **A box and its contents can move separately.** The translation puts
+  the box in a `ModelCell` field. Taking the contents moves the field,
+  leaving a place that can be refilled. Taking the whole cell consumes
+  it. A move through an exclusive parameter reads its referent by move.
+  Discarding a shared closure leaves it callable.
 
 - **The compiler's move rule is stricter.** An `if` or `match` whose branches do
   not move the same owners is refused by the compiler; the model treats the owner

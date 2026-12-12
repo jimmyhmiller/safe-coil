@@ -1,0 +1,447 @@
+;;; Register code for scalar, field-reading rules. A text register is a byte
+;;; span into a constant, an entry value, or the current input chunk. Only
+;;; live variables cross a chunk boundary, where their strings are copied.
+;;; No reference into the input buffer is kept by a register.
+(module race.awkrows)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.core" :use [borrow])
+(import "coil.math" :as math)
+(import "race.io" :as io)
+(import "race.awkparse" :use *)
+(import "race.awkstate" :as st :use [Machine])
+(import "race.awkvalue" :as v :use [Value])
+(import "race.awktext" :as tx)
+(import "race.awkscan" :as sc :use [Span Cursor])
+(import "race.awkplan" :as plan)
+(import "race.awkio" :as stream)
+
+;;; origin -1 denotes the current input, smaller numbers are literal indices
+;;; and nonnegative numbers are machine variables as of the start of the chunk.
+(defstruct Cell
+  [(tag i64 :default 0)
+   (n f64 :default 0.0)
+   (origin i64 :default -1)
+   (lo i64 :default 0)
+   (hi i64 :default 0)])
+
+(defstruct Field [(index i64) (reg i64)])
+
+(defstruct Instruction
+  [(op i64)
+   (dst i64)
+   (a i64 :default 0)
+   (b i64 :default 0)
+   (test i64 :default 0)])
+
+(defstruct Rows
+  [(valid bool :default false)
+   (sep u8 :default 32)
+   (code (Vec Instruction) :default (Vec::new [Instruction]))
+   (cells (Vec Cell) :default (Vec::new [Cell]))
+   (fields (Vec Field) :default (Vec::new [Field]))
+   (bindings (Vec i64) :default (Vec::new [i64]))
+   (active (Vec bool) :default (Vec::new [bool]))
+   (outputs (Vec i64) :default (Vec::new [i64]))
+   (depth i64 :default 0)
+   (expansions i64 :default 0)])
+
+(const move-slot 1)
+
+(const jump 2)
+
+(const branch 3)
+
+(const choose-first 4)
+
+(const choose-last 5)
+
+(defn emit-op! [(r (mut Rows)) (ins Instruction)] (-> i64)
+  (if (>= (len (.code r)) 8192) (set! (.valid r) false) (Vec::push! (mut (.code r)) ins))
+  (.dst ins))
+
+(defn cell! [(r (mut Rows)) (x Cell)] (-> i64)
+  (let [id (len (.cells r))] (Vec::push! (mut (.cells r)) x) id))
+
+(defn result! [(r (mut Rows)) (target i64)] (-> i64)
+  (if (< target 0) (cell! (mut r) (Cell)) target))
+
+(defn copy! [(r (mut Rows)) (target i64) (source i64)] (-> i64)
+  (if (or (< target 0) (= source target))
+      source
+      (emit-op! (mut r)
+                (Instruction
+                  :op move-slot
+                  :dst target
+                  :a source))))
+
+(defn fail! [(r (mut Rows))] (-> i64)
+  (set! (.valid r) false)
+  0)
+
+(defn output! [(r (mut Rows)) (pg (ref Program)) (slot i64)] (-> i64)
+  (block :found
+    (unless (plan/valid-slot? pg slot) (return-from :found (fail! (mut r))))
+    (let [id (get (.bindings r) slot)]
+      (when (= slot id)
+        (for i (range 0 (len (.outputs r)))
+          (when (= slot (get (.outputs r) i)) (return-from :found id)))
+        (Vec::push! (mut (.outputs r)) slot))
+      id)))
+
+(defn field! [(r (mut Rows)) (index i64)] (-> i64)
+  (block :found
+    (when (< index 0) (return-from :found (fail! (mut r))))
+    (let [(mut pos) 0]
+      (while (< pos (len (.fields r)))
+        (let [it (get (.fields r) pos)]
+          (when (= (.index it) index) (return-from :found (.reg it)))
+          (when (> (.index it) index) (break))
+          (set! pos (+ pos 1))))
+      (let [id (cell! (mut r) (Cell))]
+        (Vec::insert! (mut (.fields r)) pos (Field :index index :reg id))
+        id))))
+
+(defn variable! [(r (mut Rows)) (pg (ref Program)) (slot i64)] (-> i64)
+  (if (or (= slot v-nr) (= slot v-fnr) (plan/valid-slot? pg slot))
+      (get (.bindings r) slot)
+      (fail! (mut r))))
+
+(defn select! [(r (mut Rows)) (pg (ref Program)) (n Node) (dst i64)] (-> i64)
+  (let [test (node pg (.a n))
+        yes (node pg (.b n))
+        no (node pg (.c n))]
+    (if (and (comparison? (.op test)) (= (.op yes) ident) (= (.op no) ident))
+        (let [left (node pg (.a test))
+              right (node pg (.b test))]
+          (if (and (= (.op left) ident) (= (.op right) ident))
+              (let [order
+                      (cond
+                        (and (= (.a yes) (.a left)) (= (.a no) (.a right))) choose-first
+                        (and (= (.a yes) (.a right)) (= (.a no) (.a left))) choose-last
+                        :else 0)
+                    a (variable! (mut r) pg (.a left))
+                    b (variable! (mut r) pg (.a right))]
+                (if (= order 0)
+                    (fail! (mut r))
+                    (emit-op! (mut r)
+                              (Instruction
+                                :op order
+                                :dst dst
+                                :a a
+                                :b b
+                                :test (.op test)))))
+              (fail! (mut r))))
+        (fail! (mut r)))))
+
+;;; Pure return expressions can borrow argument registers. A function with
+;;; statements gets distinct local registers initialized on every call.
+;;; Recursive functions and all control transfers stay in the interpreter.
+(defn inline! [(r (mut Rows)) (pg (ref Program)) (n Node) (target i64) (statement bool)] (-> i64)
+  (block
+    :done
+      (let [id (.b n)
+            f (Vec::at (.funcs pg) id)
+            body (node pg (plan/single pg (.body f)))
+            pure (= (.op body) k-return)]
+        (when (or (> (list-size pg (.a n)) (len (.params f)))
+                  (get (.active r) id)
+                  (>= (.depth r) 16)
+                  (> (.expansions r) 512)
+                  (and (not pure) (not statement)))
+          (return-from :done (fail! (mut r))))
+        (set! (.expansions r) (+ 1 (.expansions r)))
+        (set! (.depth r) (+ 1 (.depth r)))
+        (set! (mut (.active r)) id true)
+        (let [(mut at) (.a n)
+              (mut result) 0]
+          (for j (range 0 (len (.params f)))
+            (let [formal (get (.params f) j)
+                  arg (node pg at)
+                  value (if (= at 0) (cell! (mut r) (Cell)) (compile-expr! (mut r) pg (.a arg) -1))
+                  slot (if pure value (cell! (mut r) (Cell)))]
+              (when (get (.array pg) formal) (return-from :done (fail! (mut r))))
+              (unless pure (copy! (mut r) slot value))
+              (set! (mut (.bindings r)) formal slot)
+              (set! at (.b arg))))
+          (if pure
+              (set! result (compile-expr! (mut r) pg (.a body) target))
+              (compile-stmt! (mut r) pg (.body f)))
+          (for j (range 0 (len (.params f)))
+            (let [formal (get (.params f) j)]
+              (set! (mut (.bindings r)) formal formal)))
+          (set! (mut (.active r)) id false)
+          (set! (.depth r) (- (.depth r) 1))
+          result))))
+
+(defn compile-expr! [(r (mut Rows)) (pg (ref Program)) (id i64) (target i64)] (-> i64)
+  (let [n (node pg id)
+        op (.op n)]
+    (cond
+      (not (.valid r)) 0
+      (= op ident) (let [slot (variable! (mut r) pg (.a n))] (copy! (mut r) target slot))
+      (= op numeric)
+      (let [slot (cell! (mut r) (Cell :tag v/number :n (get (.numbers pg) (.a n))))]
+        (copy! (mut r) target slot))
+      (= op quoted)
+      (let [s (Vec::at (.literals pg) (.a n))
+            x (.number (tx/scan-number s 0 (Str::len s)))
+            slot
+              (cell! (mut r)
+                     (Cell
+                       :tag v/string
+                       :origin (- -2 (.a n))
+                       :hi (Str::len s)
+                       :n x))]
+        (copy! (mut r) target slot))
+      (= op 36) (let [slot (field! (mut r) (plan/fixed-field pg id))] (copy! (mut r) target slot))
+      (= op invoke) (inline! (mut r) pg n target false)
+      (= op 63) (let [dst (result! (mut r) target)] (select! (mut r) pg n dst))
+      (or (= op 43) (= op 45) (= op 42) (= op 47))
+      (let [a (compile-expr! (mut r) pg (.a n) -1)
+            b (compile-expr! (mut r) pg (.b n) -1)
+            dst (result! (mut r) target)]
+        (emit-op! (mut r)
+                  (Instruction
+                    :op op
+                    :dst dst
+                    :a a
+                    :b b)))
+      (or (= op fn-length) (= op fn-int) (= op fn-sqrt) (= op unary-minus) (= op unary-plus))
+      (let [arg (if (or (= op unary-minus) (= op unary-plus)) (.a n) (arg pg (.a n) 0))
+            a (if (= arg 0) (field! (mut r) 0) (compile-expr! (mut r) pg arg -1))
+            dst (result! (mut r) target)]
+        (emit-op! (mut r)
+                  (Instruction
+                    :op op
+                    :dst dst
+                    :a a)))
+      :else (fail! (mut r)))))
+
+(defn assignment! [(r (mut Rows)) (pg (ref Program)) (n Node)] (-> i64)
+  (let [lhs (node pg (.a n))
+        op (.op n)]
+    (if (!= (.op lhs) ident)
+        (fail! (mut r))
+        (let [dst (output! (mut r) pg (.a lhs))
+              rhs (node pg (.b n))]
+          (cond
+            (= op 61)
+            (if (assign-op? (.op rhs))
+                (let [value (assignment! (mut r) pg rhs)] (copy! (mut r) dst value))
+                (compile-expr! (mut r) pg (.b n) dst))
+            (or (= op add-eq) (= op sub-eq) (= op mul-eq) (= op div-eq))
+            (let [b (compile-expr! (mut r) pg (.b n) -1)]
+              (emit-op! (mut r)
+                        (Instruction
+                          :op (case op add-eq 43 sub-eq 45 mul-eq 42 47)
+                          :dst dst
+                          :a dst
+                          :b b)))
+            :else (fail! (mut r)))))))
+
+(defn patch! [(r (mut Rows)) (index i64)] (-> void)
+  (when (.valid r)
+    (let [end (len (.code r))] (set! (.dst (Vec::at-mut (mut (.code r)) index)) end))))
+
+(defn branch! [(r (mut Rows)) (pg (ref Program)) (condition i64) (yes i64) (no i64)] (-> void)
+  (let [test (node pg condition)]
+    (if (not (comparison? (.op test)))
+        (fail! (mut r))
+        (let [a (compile-expr! (mut r) pg (.a test) -1)
+              b (compile-expr! (mut r) pg (.b test) -1)
+              at (len (.code r))]
+          (emit-op! (mut r)
+                    (Instruction
+                      :op branch
+                      :dst 0
+                      :test (.op test)
+                      :a a
+                      :b b))
+          (compile-stmt! (mut r) pg yes)
+          (if (= no 0)
+              (patch! (mut r) at)
+              (let [skip (len (.code r))]
+                (emit-op! (mut r) (Instruction :op jump :dst 0))
+                (patch! (mut r) at)
+                (compile-stmt! (mut r) pg no)
+                (patch! (mut r) skip)))))))
+
+(defn compile-stmt! [(r (mut Rows)) (pg (ref Program)) (id i64)] (-> void)
+  (when (and (.valid r) (!= id 0))
+    (let [n (node pg id)]
+      (case (.op n)
+        link
+          (let [(mut at) id]
+            (while (and (.valid r) (!= at 0))
+              (let [it (node pg at)]
+                (compile-stmt! (mut r) pg (.a it))
+                (set! at (.b it)))))
+        k-if (branch! (mut r) pg (.a n) (.b n) (.c n))
+        expr-stmt
+          (let [expr (node pg (.a n))]
+            (cond
+              (assign-op? (.op expr)) (assignment! (mut r) pg expr)
+              (= (.op expr) invoke) (inline! (mut r) pg expr -1 true)
+              :else (fail! (mut r))))
+        (fail! (mut r))))))
+
+(defn compile! [(r (mut Rows)) (pg (ref Program)) (m (ref Machine))] (-> void)
+  (when (and (io/eq? (st/special m v-rs) "\n") (= (Str::len (st/special m v-fs)) 1))
+    (set! (.valid r) true)
+    (set! (.sep r) (Str::byte (st/special m v-fs) 0))
+    (for i (range 0 (len (.names pg)))
+      (Vec::push! (mut (.bindings r)) i)
+      (Vec::push! (mut (.cells r)) (Cell)))
+    (for i (range 0 (len (.funcs pg))) (Vec::push! (mut (.active r)) false))
+    (for i (range 0 (len (.rules pg)))
+      (let [rule (get (.rules pg) i)]
+        (when (!= (.stop rule) 0) (fail! (mut r)))
+        (unless (.valid r) (break))
+        (if (= (.start rule) 0)
+            (compile-stmt! (mut r) pg (.body rule))
+            (branch! (mut r) pg (.start rule) (.body rule) 0))))))
+
+(defn source [(pg (ref Program)) (m (ref Machine)) (input (ref Str)) (origin i64)] (-> (ref Str))
+  (cond
+    (= origin -1) input
+    (< origin -1) (Vec::at (.literals pg) (- -2 origin))
+    :else (borrow (.s (st/var m origin)))))
+
+(defn as-text [(pg (ref Program)) (m (ref Machine)) (input (ref Str)) (c Cell)] (-> Str)
+  (if (= (.tag c) v/number)
+      (st/stringify m (v/num (.n c)))
+      (tx/part (source pg m input (.origin c)) (.lo c) (.hi c))))
+
+(defn text-compare [(a (ref Str)) (x Cell) (b (ref Str)) (y Cell)] (-> i64)
+  (block
+    :cmp
+      (let [na (- (.hi x) (.lo x))
+            nb (- (.hi y) (.lo y))]
+        (for i (range 0 (math/min na nb))
+          (let [d (- (cast i64 (Str::byte a (+ (.lo x) i))) (cast i64 (Str::byte b (+ (.lo y) i))))]
+            (unless (= d 0) (return-from :cmp d))))
+        (- na nb))))
+
+(defn compare [(pg (ref Program)) (m (ref Machine)) (s (ref Str)) (x Cell) (y Cell) (op i64)] (-> bool)
+  (cond
+    (and (!= (.tag x) v/string) (!= (.tag y) v/string)) (v/relation op (.n x) (.n y))
+    (or (= (.tag x) v/number) (= (.tag y) v/number))
+    (v/relation op (cast f64 (tx/cmp (as-text pg m s x) (as-text pg m s y))) 0.0)
+    :else
+    (let [a (source pg m s (.origin x))
+          b (source pg m s (.origin y))]
+      (v/relation op (cast f64 (text-compare a x b y)) 0.0))))
+
+(defn length [(pg (ref Program)) (m (ref Machine)) (s (ref Str)) (x Cell)] (-> f64)
+  (cast f64
+        (if (= (.tag x) v/number)
+            (let [text (as-text pg m s x)]
+              (tx/char-count text 0 (Str::len text) (.utf m)))
+            (tx/char-count (source pg m s (.origin x)) (.lo x) (.hi x) (.utf m)))))
+
+(defn field-cell [(s (ref Str)) (span Span)] (-> Cell)
+  (let [i (.start span)
+        j (.end span)
+        n (sc/parsed s span)]
+    (Cell
+      :tag (if (.ok n) v/strnum v/string)
+      :n (.number n)
+      :lo i
+      :hi j)))
+
+(defn execute! [(code (ref (Vec Instruction)))
+                (cells (mut (Vec Cell)))
+                (pg (ref Program))
+                (m (ref Machine))
+                (s (ref Str))] (-> bool)
+  (block :ok
+    (let [(mut pc) 0]
+      (while (< pc (len code))
+        (let [ins (get code pc)
+              a (.a ins)
+              b (.b ins)
+              dst (.dst ins)
+              op (.op ins)]
+          (set! pc (+ pc 1))
+          (cond
+            (= op jump) (set! pc dst)
+            (= op branch)
+            (unless (compare pg m s (get cells a) (get cells b) (.test ins)) (set! pc dst))
+            (= op move-slot) (set! (mut cells) dst (get cells a))
+            (or (= op choose-first) (= op choose-last))
+            (let [first (compare pg m s (get cells a) (get cells b) (.test ins))
+                  slot (if (= first (= op choose-first)) a b)]
+              (set! (mut cells) dst (get cells slot)))
+            :else
+            (let [x (.n (Vec::at cells a))
+                  y (.n (Vec::at cells b))
+                  result
+                    (case op
+                      43 (+ x y)
+                      45 (- x y)
+                      42 (* x y)
+                      47 (if (= y 0.0) (return-from :ok false) (/ x y))
+                      fn-length (length pg m s (get cells a))
+                      fn-sqrt (math/sqrt x)
+                      fn-int (v/integral-part x)
+                      unary-minus (- 0.0 x)
+                      x)]
+              (set! (mut cells) dst (Cell :tag v/number :n result)))))))
+    true))
+
+(defn materialize [(pg (ref Program)) (m (ref Machine)) (s (ref Str)) (c Cell)] (-> Value)
+  (cond
+    (= (.tag c) v/number) (v/num (.n c))
+    (= (.tag c) v/vacant) (v/empty)
+    :else
+    (v/Value
+      :tag (.tag c)
+      :num (.n c)
+      :s (as-text pg m s c))))
+
+(defn chunk! [(r (mut Rows)) (pg (ref Program)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
+  (for i (range 0 (len (.names pg)))
+    (let [value (st/var m i)]
+      (set! (mut (.cells r))
+            i
+            (Cell
+              :tag (.tag value)
+              :n (v/as-num value)
+              :origin i
+              :hi (Str::len (.s value))))))
+  (let [end (Str::len s)
+        (mut at) start
+        (mut last) start
+        (mut stop) start
+        (mut nr) (.nr m)
+        (mut fnr) (.fnr m)]
+    (while (< at end)
+      (let [hi (sc/line-end s at end)
+            (mut cursor) (Cursor :at at)]
+        (set! nr (st/advance nr 1))
+        (set! fnr (st/advance fnr 1))
+        (set! (mut (.cells r)) v-nr (Cell :tag v/number :n (st/count-value nr)))
+        (set! (mut (.cells r)) v-fnr (Cell :tag v/number :n (st/count-value fnr)))
+        (for j (range 0 (len (.fields r)))
+          (let [item (get (.fields r) j)
+                span (sc/field! s at hi (.sep r) (mut cursor) (.index item))]
+            (set! (mut (.cells r)) (.reg item) (field-cell s span))))
+        (unless (execute! (.code r) (mut (.cells r)) pg m s)
+          (st/fail! (mut m) "division by zero")
+          (break))
+        (set! last at)
+        (set! stop hi)
+        (set! at (+ 1 hi))))
+    ;; Freeze all surviving spans before overwriting any source variable.
+    (let [(mut values) (Vec::new [Value])]
+      (for j (range 0 (len (.outputs r)))
+        (let [id (get (.outputs r) j)]
+          (Vec::push! (mut values) (materialize pg m s (get (.cells r) id)))))
+      (while (> (len values) 0)
+        (match (Vec::pop! (mut values))
+          (Some [x] (st/replace-var! (mut m) (get (.outputs r) (len values)) x))
+          (None [] (break)))))
+    (st/set-counter! (mut m) v-nr nr)
+    (st/set-counter! (mut m) v-fnr fnr)
+    (st/new-record! (mut m) (v/input (tx/part s last stop)))))

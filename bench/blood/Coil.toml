@@ -1,0 +1,18 @@
+[package]
+name = "race"
+
+[dependencies]
+safe = { path = "../.." }
+
+[metaprograms]
+use = ["race.checked"]
+
+[link]
+flags = ["-Wl,-dead_strip_dylibs", "-Wl,-dead_strip"]
+
+[native-dependencies]
+zlib = { pkg-config = "zlib" }
+libzstd = { pkg-config = "libzstd" }
+bzip2 = { pkg-config = "bzip2" }
+liblzma = { pkg-config = "liblzma" }
+liblz4 = { pkg-config = "liblz4" }

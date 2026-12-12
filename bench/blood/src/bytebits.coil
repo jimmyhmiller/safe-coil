@@ -1,0 +1,38 @@
+;;; Little-endian SIMD mask reductions shared by the text scanners.
+(module race.bytebits)
+
+(export bitmap nibbles)
+
+(import "coil.simd" :as v)
+
+;;; Pack the middle byte of each adjacent pair of mask bytes. This
+;;; gives four bits per lane, in input order. On little-endian arm64 it
+;;; maps directly to shift-and-narrow.
+(defn nibbles :inline (Always) [(m (mask 16))] (-> u64)
+  (let [bytes (v/vselect m (v/vsplat [u8 16] 255) (v/vzero [u8 16]))
+        words (v/vbitcast [u16 8 u8 16] bytes)
+        shifted (v/vshr-logical words (v/vsplat [u16 8] 4))
+        packed (v/vnarrow [u8 16 u16 8] shifted shifted)]
+    (v/vextract (v/vbitcast [u64 2 u8 16] packed) 0)))
+
+;;; Collapsing four consecutive masks together avoids extracting each
+;;; bitmap separately. Pairwise sums never carry out of a byte. After two
+;;; rounds every lane holds four packed bits. Alternating the high and
+;;; low nibble lets us pack the final pairs by shifting and narrowing.
+(defn weighted :inline (Always) [(m (mask 16))] (-> (vec u8 16))
+  (let [powers (v/vbitcast [u8 16 u64 2] (v/vsplat [u64 2] 0x0804020180402010))]
+    (v/vselect m powers (v/vzero [u8 16]))))
+
+(defn pairs :inline (Always) [(a (vec u8 16)) (b (vec u8 16))] (-> (vec u8 16))
+  (let [i (v/viota [u8 16])
+        even (v/vadd i i)
+        odd (v/vadd even (v/vsplat [u8 16] 1))]
+    (v/vadd (v/vshuffle a b even) (v/vshuffle a b odd))))
+
+(defn bitmap :inline (Always) [(a (mask 16)) (b (mask 16)) (c (mask 16)) (d (mask 16))] (-> u64)
+  (let [ab (pairs (weighted a) (weighted b))
+        cd (pairs (weighted c) (weighted d))
+        words (v/vbitcast [u16 8 u8 16] (pairs ab cd))
+        shifted (v/vshr-logical words (v/vsplat [u16 8] 4))
+        packed (v/vnarrow [u8 16 u16 8] shifted shifted)]
+    (v/vextract (v/vbitcast [u64 2 u8 16] packed) 0)))

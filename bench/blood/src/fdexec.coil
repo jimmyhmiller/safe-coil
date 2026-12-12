@@ -1,0 +1,101 @@
+;;; Each expansion produces a single argv entry, even for spaces, quotes
+;;; and metacharacters. No command string is evaluated by a shell.
+(module race.fdexec)
+
+(export Batch add! finish! valid?)
+
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "race.io" :as io)
+(import "race.entry" :as ent)
+(import "race.process" :as proc)
+
+(defstruct Batch
+  [(names (Vec Str) :default (Vec::new [Str]))
+   (bytes i64 :default 0)
+   (failed bool :default false)])
+
+(defn token [(s (ref Str)) (at i64) (n i64)] (-> i64)
+  (cond
+    (and (<= (+ at 2) n) (ent/same? s at (+ at 2) "{}")) 1
+    (and (<= (+ at 3) n) (ent/same? s at (+ at 3) "{/}")) 2
+    (and (<= (+ at 3) n) (ent/same? s at (+ at 3) "{.}")) 3
+    (and (<= (+ at 4) n) (ent/same? s at (+ at 4) "{//}")) 4
+    (and (<= (+ at 4) n) (ent/same? s at (+ at 4) "{/.}")) 5
+    :else 0))
+
+(defn expands? [(s (ref Str))] (-> bool)
+  (block :yes
+    (let [n (Str::len s)]
+      (for i (range 0 n)
+        (when (and (= (Str::byte s i) 123) (> (token s i n) 0))
+          (return-from :yes true))))
+    false))
+
+(defn valid? [(args (ref (Vec Str))) (batch bool)] (-> bool)
+  (let [(mut fields) 0]
+    (for i (range 0 (Vec::len args))
+      (when (expands? (Vec::at args i)) (set! fields (+ fields 1))))
+    (or (not batch) (<= fields 1))))
+
+(defn expand [(s (ref Str)) (path (ref Str))] (-> Str)
+  (let [n (Str::len s)
+        len (Str::len path)
+        base (ent/basename path)
+        dot (io/find-last path base len 46)
+        stem (if (= dot base) len dot)
+        (mut out) (Str::new)
+        (mut i) 0]
+    (while (< i n)
+      (let [k (if (= (Str::byte s i) 123) (token s i n) 0)]
+        (cond
+          (= k 1) (io/append! (mut out) path 0 len)
+          (= k 2) (io/append! (mut out) path base len)
+          (= k 3)
+          (io/append! (mut out)
+                      path
+                      (if (and (>= base 2) (ent/same? path 0 2 "./")) 2 0)
+                      stem)
+          (= k 4)
+          (cond
+            (= base 0) (Str::push! (mut out) 46)
+            (= base 1) (Str::push! (mut out) 47)
+            :else (io/append! (mut out) path 0 (- base 1)))
+          (= k 5) (io/append! (mut out) path base stem)
+          :else (Str::push! (mut out) (Str::byte s i)))
+        (set! i (+ i (cond (= k 0) 1 (= k 1) 2 (< k 4) 3 :else 4)))))
+    out))
+
+(defn finish! [(b (mut Batch)) (args (ref (Vec Str)))] (-> void)
+  (when (> (Vec::len (.names b)) 0)
+    (let [(mut argv) (Vec::new [Str])
+          (mut appended) false]
+      (for i (range 0 (Vec::len args))
+        (let [arg (Vec::at args i)]
+          (if (expands? arg)
+              (do
+                (set! appended true)
+                (for j (range 0 (Vec::len (.names b)))
+                  (Vec::push! (mut argv) (expand arg (Vec::at (.names b) j)))))
+              (Vec::push! (mut argv) (clone arg)))))
+      (unless appended
+        (for j (range 0 (Vec::len (.names b)))
+          (Vec::push! (mut argv) (clone (Vec::at (.names b) j)))))
+      (let [status (proc/run! argv)]
+        (when (< status 0)
+          (io/write! 2 (str-of "cfd: cannot run '{}'\n" (Vec::at argv 0))))
+        (when (!= status 0) (set! (.failed b) true))))
+    (Vec::clear! (mut (.names b)))
+    (set! (.bytes b) 0))
+  0)
+
+(defn add! [(b (mut Batch))
+            (args (ref (Vec Str)))
+            (path (ref Str))
+            (start i64)
+            (batch bool)] (-> void)
+  (Vec::push! (mut (.names b)) (ent/copy-range path start (Str::len path)))
+  (set! (.bytes b) (+ (.bytes b) (- (Str::len path) start) 9))
+  ; Leave room for the environment, fixed arguments, and placeholder text.
+  (when (or (not batch) (>= (.bytes b) 131072)) (finish! (mut b) args))
+  0)

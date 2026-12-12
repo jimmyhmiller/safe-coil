@@ -1,0 +1,267 @@
+;;; Unsorted searches consume walked names while the traversal still owns
+;;; them. There is no separate path collection or second worker pool. Files
+;;; in the starting directory are shared after traversal, so even a single
+;;; flat directory of expensive inputs can use all the workers.
+(module race.grepwalk)
+
+(export stream! relative-start)
+
+(import "safe.core" :use [borrow move])
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.thread" :use [Task spawn])
+(import "safe.sync" :use [Arc Mutex with-lock])
+(import "race.io" :as io)
+(import "race.darwin" :as os)
+(import "race.entry" :as entry)
+(import "race.walk" :as walk :use [Visitor Search Plan Job Continue Stop])
+(import "race.jobs" :as jobs :use [Jobs])
+(import "race.grepargs" :as args :use [Options FILES JSON WITH WITHOUT])
+(import "race.grepfilters" :as filters :use [Filters])
+(import "race.grepmatch" :as search :use [Query])
+(import "race.grepoutput" :as out)
+(import "race.grepengine" :as engine :use [Worker Publisher Outcome])
+
+(defstruct Shared
+  [(options Options)
+   (filters Filters)
+   (plan Plan)
+   (implicit bool)
+   (cwd Str)
+   (defer-root bool)
+   (root-files (Mutex (Vec Str)) :default (Mutex::new (Vec::new [Str])))
+   (publisher Publisher :default (Publisher :ordered false))])
+
+(defn relative-start [(path (ref Str)) (cwd (ref Str))] (-> i64)
+  (let [n (Str::len path)
+        base (Str::len cwd)]
+    (cond
+      (and (>= n 2) (= (Str::byte path 0) #\.) (= (Str::byte path 1) #\/)) 2
+      (and (> base 0)
+           (> n base)
+           (= (Str::byte path base) #\/)
+           (entry/same? path 0 1 "/")
+           (= (entry/compare-range path 0 base cwd 0 base) 0))
+      (+ base 1)
+      :else 0)))
+
+(defn wanted? [(s (ref Shared)) (path (ref Str))] (-> bool)
+  (or (filters/empty? (.filters s))
+      (filters/accepts? (.filters s) path (relative-start path (.cwd s)) (.. s options hidden))))
+
+(defn strip? [(s (ref Shared)) (path (ref Str))] (-> bool)
+  (and (.implicit s) (>= (Str::len path) 2) (entry/same? path 0 2 "./")))
+
+(defn issue! [(total (mut Outcome)) (s (ref Shared)) (path (ref Str))] (-> void)
+  (set! (.failed total) true)
+  (when (.. s options messages) (args/error! (str-of "{}: could not traverse path" path))))
+
+(defstruct Listing
+  [(shared (Arc Shared))
+   (buf Str :default (Str::with-capacity 65536))
+   (total Outcome :default (Outcome))])
+
+(impl Visitor Listing
+  (leaf! [(v (mut Listing)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref entry/Attr))]
+    (-> bool)
+    (= (.kind a) entry/File))
+  (issue! [(v (mut Listing)) (path (ref Str)) (depth i64)] (-> void)
+    (issue! (mut (.total v)) (Arc::get (.shared v)) path))
+  (visit! [(v (mut Listing))
+           (path (ref Str))
+           (base i64)
+           (depth i64)
+           (a (ref entry/Attr))
+           (dir (ref os/Directory))] (-> i64)
+    ; A traversal error leaves sibling paths searchable. Only publication
+    ; failure or an early successful quiet result should cancel the queue.
+    (block
+      :action
+        (let [s (Arc::get (.shared v))
+              o (borrow (.options s))]
+          (when (and (= (.kind a) entry/File) (wanted? s path))
+            (set! (.. v total selected) true)
+            (unless (.quiet o)
+              (let [start (if (strip? s path) 2 0)]
+                (if (and (not (.color o)) (= (.path-sep o) 47))
+                    (do
+                      (io/append! (mut (.buf v)) path start (Str::len path))
+                      (Str::push! (mut (.buf v)) (if (.null o) 0 (.term o))))
+                    (let [p (args/part path start (Str::len path))]
+                      (out/path-line! (mut (.buf v)) o (out/display o p)))))
+              (when (or (.line-buffered o) (>= (Str::len (.buf v)) 65536))
+                (unless (engine/publish! (mut (.buf v)) (.publisher s) o)
+                  (set! (.. v total failed) true)
+                  (return-from :action Stop)))))
+          (if (and (.quiet o) (.. v total selected)) Stop Continue)))))
+
+(defstruct Scanner [(shared (Arc Shared)) (worker Worker) (total Outcome :default (Outcome))])
+
+(defn account! [(v (mut Scanner)) (result (ref Outcome))] (-> i64)
+  (let [s (Arc::get (.shared v))]
+    (engine/combine! (mut (.total v)) result)
+    (if (and (.. s options quiet) (.selected result) (not (.. s options stats))) Stop Continue)))
+
+(defn consume! [(v (mut Scanner)) (path (ref Str))] (-> i64)
+  (let [s (Arc::get (.shared v))
+        result (engine/process! (mut (.worker v)) (.publisher s) (.options s) path false 0)]
+    (account! (mut v) result)))
+
+(defn consume-at! [(v (mut Scanner)) (path (ref Str)) (base i64) (dir (ref os/Directory)) (size i64)]
+  (-> i64)
+  (let [s (Arc::get (.shared v))
+        result (engine/process-at! (mut (.worker v)) (.publisher s) (.options s) path base dir size)]
+    (account! (mut v) result)))
+
+(impl Visitor Scanner
+  (leaf! [(v (mut Scanner)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref entry/Attr))]
+    (-> bool)
+    (= (.kind a) entry/File))
+  (issue! [(v (mut Scanner)) (path (ref Str)) (depth i64)] (-> void)
+    (issue! (mut (.total v)) (Arc::get (.shared v)) path))
+  (visit! [(v (mut Scanner))
+           (path (ref Str))
+           (base i64)
+           (depth i64)
+           (a (ref entry/Attr))
+           (dir (ref os/Directory))] (-> i64)
+    (let [s (Arc::get (.shared v))]
+      (cond
+        (or (!= (.kind a) entry/File) (not (wanted? s path))) Continue
+        (and (= depth 1) (.defer-root s))
+        (do
+          (let [start (if (strip? s path) 2 0)
+                file (args/part path start (Str::len path))]
+            (with-lock (.root-files s) work (Vec::push! (mut work) file)))
+          Continue)
+        (strip? s path)
+        (consume-at! (mut v) (args/part path 2 (Str::len path)) (- base 2) dir (.bytes a))
+        :else (consume-at! (mut v) path base dir (.bytes a))))))
+
+(defn list-files [(shared (ref (Arc Shared))) (queue (Jobs Job))] (-> Outcome)
+  (let [s (Arc::get shared)
+        (mut v) (Listing :shared (Arc::clone shared))]
+    (walk/run! (mut v) queue (.plan s))
+    (unless (engine/publish! (mut (.buf v)) (.publisher s) (.options s))
+      (set! (.. v total failed) true))
+    (.total v)))
+
+(defn search-files [(shared (ref (Arc Shared))) (queue (Jobs Job)) (query Query)] (-> Outcome)
+  (let [s (Arc::get shared)
+        (mut v)
+          (Scanner
+            :shared (Arc::clone shared)
+            :worker (Worker :query query))]
+    (walk/run! (mut v) queue (.plan s))
+    (when (.defer-root s)
+      (loop (match (with-lock (.root-files s) work (Vec::pop! (mut work)))
+              (None [] (break))
+              (Some [path] (when (= (consume! (mut v) path) Stop) (break))))))
+    (unless (engine/drain-output! (mut (.worker v)) (.publisher s) (.options s))
+      (set! (.. v total failed) true))
+    (.total v)))
+
+(defn list-worker [(shared (Arc Shared)) (queue (Jobs Job))] (-> Outcome)
+  (list-files shared queue))
+
+(defn search-worker [(shared (Arc Shared)) (queue (Jobs Job))] (-> Outcome)
+  (let [s (Arc::get shared)]
+    (match (search/compile-query (.options s))
+      (None [] (Outcome :failed true))
+      (Some [q] (search-files shared queue q)))))
+
+(defn shared-worker [(shared (Arc Shared)) (queue (Jobs Job)) (copy Query)] (-> Outcome)
+  (search-files shared queue copy))
+
+(defn launch [(s (ref (Arc Shared))) (queue (ref (Jobs Job))) (compiled (ref (Option Query)))]
+  (-> (Task Outcome))
+  (match compiled
+    (None [] (spawn (list-worker (Arc::clone s) (Jobs::clone queue))))
+    (Some [q]
+          (match (search/share q)
+            (None [] (spawn (search-worker (Arc::clone s) (Jobs::clone queue))))
+            (Some [copy] (spawn (shared-worker (Arc::clone s) (Jobs::clone queue) copy)))))))
+
+(defn run! [(s (ref (Arc Shared)))
+            (first Job)
+            (n i64)
+            (started i64)
+            (compiled (Option Query))] (-> i64)
+  (let [queue (Jobs::start first n)
+        (mut tasks) (Vec::new [(Task Outcome)])]
+    (for i (range 1 n)
+      (Vec::push! (mut tasks) (launch s queue compiled)))
+    (let [(mut total)
+            (match (move compiled)
+              (None [] (list-files s queue))
+              (Some [q] (search-files s queue q)))
+          cfg (Arc::get s)]
+      (loop (match (Vec::pop! (mut tasks))
+              (None [] (break))
+              (Some [task] (engine/combine! (mut total) (Task::join task)))))
+      (when (and (!= (.. cfg options mode) FILES)
+                 (or (.. cfg options stats) (= (.. cfg options mode) JSON)))
+        (unless (out/summary! (.stats total) (- (os/now-ns) started) (= (.. cfg options mode) JSON))
+          (set! (.failed total) true)))
+      (cond
+        (and (.. cfg options quiet) (.selected total)) 0
+        (.failed total) 2
+        (.selected total) 0
+        :else 1))))
+
+(defn stream! [(options Options)
+               (filters Filters)
+               (root Str)
+               (implicit bool)
+               (search Search)
+               (started i64)] (-> i64)
+  (let [layout
+          (cond
+            (or (.follow search) (.one-fs search)) entry/Details
+            (>= (.max-size search) 0) entry/Sizes
+            (or (= (.mode options) FILES)
+                (.quiet options)
+                (= (.mode options) WITH)
+                (= (.mode options) WITHOUT))
+            entry/Names
+            :else entry/Sizes)
+        plan
+          (Plan
+            :search search
+            :layout layout
+            :grep true)
+        workers (jobs/workers (.jobs search))
+        ; Directory-only work saturates with fewer workers than searches
+        ; that also read and match file contents. An explicit -j overrides
+        ; these defaults, subject to the command's common thread limit.
+        parallel (if (= (.mode options) FILES) 7 8)
+        n
+          (cond
+            (or (.quiet options) (.line-buffered options)) 1
+            (and (= (.jobs search) 0) (> workers parallel)) parallel
+            :else workers)
+        cwd
+          (if (filters/empty? filters)
+              (Str::new)
+              (match (os/current-dir) (Some [s] s) (None [] (Str::new))))]
+    (match (if (.ignore-explicit options)
+               (walk/start root plan (.ignore-files options))
+               (walk/start root plan (Vec::new [Str])))
+      (None []
+            (when (.messages options) (args/error! (str-of "{}: could not open directory" root)))
+            2)
+      (Some [first]
+            (let [s
+                    (Arc::new (Shared
+                                :options options
+                                :filters filters
+                                :plan plan
+                                :implicit implicit
+                                :cwd cwd
+                                :defer-root (> n 1)))
+                  shared (Arc::get s)]
+              (if (= (.. shared options mode) FILES)
+                  (run! s first n started (None [Query]))
+                  (match (search/compile-query (.options shared))
+                    (None [] 2)
+                    (Some [q] (run! s first n started (Some q))))))))))

@@ -5,4 +5,18 @@
 (impl Linear Tx)
 (defn open [(id i64)] (-> Tx) (Tx :conn id :amount 0))
 (defn commit [(t Tx)] (-> i64) (let [n (.amount t)] (destroy t) n))
+;; expect-safe: a linear `case.bad-linear-overwritten.Tx` is dropped here
 (defn main [] (-> i64) (let [(mut t) (open 1)] (set! t (open 2)) (commit t)))
+
+;; Generic bodies must obey the same rule even when unused.
+;; expect-safe: a linear `T` is dropped here
+(defn overwrite [T] [(slot (mut T)) (value T)] (-> void) (set! slot value))
+(defstruct Tagged [T] [(payload T) (tag i64)])
+;; expect-safe: a linear `(case.bad-linear-overwritten.Tagged T)` is dropped here
+(defn read-tag [T] [(x T)] (-> i64) (.tag (Tagged [T] :payload x :tag 3)))
+
+;; An out call must never replace a live owner, even in an unused generic.
+(defn fill [T] [(slot (out T)) (value T)] (-> void) (set! slot value))
+;; expect-safe: the compiler cannot say what this drops: in 'case.bad-linear-overwritten.fill-live': 'slot' holds a value; an (out T) parameter fills a place that holds nothing
+(defn fill-live [T] [(x T) (y T)] (-> T)
+  (let [(mut slot) x] (fill (mut slot) y) slot))

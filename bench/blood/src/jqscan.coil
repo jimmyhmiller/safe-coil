@@ -1,0 +1,300 @@
+;;; Repeated JSON records usually share a structure. Learn a sequence of
+;;; literal spans and typed scalar slots from a parsed, duplicate-free value.
+;;; On subsequent rows every punctuation byte, key and whitespace byte must
+;;; match exactly. Every dynamic value still passes JSON and UTF-8 validation.
+;;; The scanner can decode escaped strings on demand. A mismatch or a
+;;; required spelling change in a copied span invokes the ordinary parser
+;;; at the original input offset.
+(module race.jqscan)
+(import "race.io" :as io)
+(import "race.jqtext" :as t)
+(import "race.jqjson" :as j :use [Doc Value])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "coil.primitive" :as p)
+(import "coil.simd" :as simd)
+
+(const Fixed 0)
+
+(const Number 1)
+
+(const Quoted 2)
+
+(const Escaped 11)
+
+(const Recode 12)
+
+(defstruct Token [(end i64) (kind i64)])
+
+;;; One through sixteen fixed bytes followed by an optional scalar.
+;;; The two overlapping words let an unaligned exact comparison cover a
+;;; prefix of any length in that range without reading outside the buffer.
+(defstruct Step
+  [(first u64) (mask u64) (tail u64) (size u8) (kind u8) (target i32 :default -1)])
+
+(defstruct Layout
+  [(steps (Vec Step))
+   (slots (Vec i64))
+   (base i64)
+   (at i64)
+   (prev i64)
+   (canonical bool :default true)
+   (spaced bool :default false)])
+
+(defn layout [(base i64) (at i64)] (-> Layout)
+  (Layout
+    :steps (Vec::new [Step])
+    :slots (Vec::new [i64])
+    :base base
+    :at at
+    :prev at))
+
+(defn packed [(s (ref Str)) (at i64) (n i64)] (-> u64)
+  (if (>= n 8)
+      (io/word s at)
+      (let [(mut word) (cast u64 0)]
+        (for i (range n)
+          (set! word (| word (p/ishl (cast u64 (Str::byte s (+ at i))) (cast u64 (* i 8))))))
+        word)))
+
+(defn step! [(l (mut Layout)) (s (ref Str)) (n i64) (kind i64)] (-> void)
+  (let [lo (.prev l)
+        bits
+          (if (>= n 8)
+              (cast u64 0xffffffffffffffff)
+              (p/isub (p/ishl (cast u64 1) (cast u64 (* n 8))) 1))]
+    (Vec::push! (mut (.steps l))
+                (Step
+                  :size (cast u8 n)
+                  :first (packed s lo n)
+                  :mask bits
+                  :kind (cast u8 kind)
+                  :tail (if (> n 8) (io/word s (- (+ lo n) 8)) (cast u64 0))))
+    (set! (.prev l) (+ lo n))))
+
+(defn prefix! [(l (mut Layout)) (s (ref Str)) (stop i64) (kind i64)] (-> void)
+  (while (> (- stop (.prev l)) 16)
+    (step! (mut l) s 16 Fixed))
+  (step! (mut l) s (- stop (.prev l)) kind))
+
+(defn skip! [(l (mut Layout)) (s (ref Str))] (-> void)
+  (let [next (t/skip s (.at l))]
+    (unless (= next (.at l))
+      (set! (.spaced l) true)
+      (set! (.canonical l) false)
+      (set! (.at l) next))))
+
+(defn delimiter! [(l (mut Layout)) (s (ref Str)) (c u8)] (-> bool)
+  (skip! (mut l) s)
+  (if (and (< (.at l) (Str::len s)) (= (Str::byte s (.at l)) c))
+      (do (set! (.at l) (+ (.at l) 1)) true)
+      false))
+
+;;; Walk the input and the parsed document together. Object keys must be
+;;; unique, contiguous source strings in the same order as the tape. Keys
+;;; that need decoding and objects with duplicate keys use the interpreter.
+(defn describe! [(l (mut Layout)) (d (ref Doc)) (v Value) (cell i64)] (-> bool)
+  (block :out
+    (when (> (len (.steps l)) 256) (return-from :out false))
+    (skip! (mut l) (.input d))
+    (when (>= (.at l) (Str::len (.input d))) (return-from :out false))
+    (let [tag (j/kind v)
+          lo (.at l)]
+      (cond
+        (j/container? v)
+        (let [object (= tag j/Object)]
+          (unless (delimiter! (mut l) (.input d) (if object 123 91)) (return-from :out false))
+          (for i (range (j/n v))
+            (when (and (> i 0) (not (delimiter! (mut l) (.input d) 44))) (return-from :out false))
+            (when object
+              (let [k (j/key d v i)]
+                (unless (and (delimiter! (mut l) (.input d) 34) (= (.at k) (.at l)))
+                  (return-from :out false))
+                (when (< (io/find-byte (.input d) (j/start k) (j/end k) 127) (j/end k))
+                  (set! (.canonical l) false))
+                (set! (.at l) (+ (j/end k) 1))
+                (unless (delimiter! (mut l) (.input d) 58) (return-from :out false))))
+            (let [at (+ (.at v) (if object (+ (* i 2) 1) i))]
+              (unless (describe! (mut l) d (j/child d v i) at) (return-from :out false))))
+          (unless (delimiter! (mut l) (.input d) (if object 125 93)) (return-from :out false)))
+        (or (= tag j/Null) (= tag j/True) (= tag j/False))
+        (let [word (cond (= tag j/True) "true" (= tag j/False) "false" :else "null")]
+          (unless (t/matches? (.input d) lo word) (return-from :out false))
+          (set! (.at l) (+ lo (if (= tag j/False) 5 4))))
+        :else
+        (do
+          (when (or (< cell (.base l)) (>= (- cell (.base l)) (len (.slots l))))
+            (return-from :out false))
+          (if (= tag j/StringValue)
+              (do
+                (unless (= (Str::byte (.input d) lo) 34) (return-from :out false))
+                (prefix! (mut l) (.input d) (+ lo 1) Quoted)
+                (let [(mut i) (+ lo 1)]
+                  (while (< i (Str::len (.input d)))
+                    (let [c (Str::byte (.input d) i)]
+                      (when (= c 34) (break))
+                      (when (or (= c 127)
+                                (and (= c 92)
+                                     (< (+ i 1) (Str::len (.input d)))
+                                     (let [esc (Str::byte (.input d) (+ i 1))]
+                                       (or (= esc 47) (= esc 117)))))
+                        (set! (.canonical l) false))
+                      (set! i (+ i (if (= c 92) 2 1)))))
+                  (when (>= i (Str::len (.input d))) (return-from :out false))
+                  (set! (.at l) (+ i 1))))
+              (do
+                (unless (= (.at v) lo) (return-from :out false))
+                (when (= tag j/Decimal) (set! (.canonical l) false))
+                (prefix! (mut l) (.input d) lo Number)
+                (set! (.at l) (j/end v))))
+          (set! (mut (.slots l)) (- cell (.base l)) (- (len (.steps l)) 1))
+          (set! (.prev l) (.at l)))))
+    true))
+
+(defn learn! [(l (mut Layout)) (d (ref Doc)) (v Value) (end i64)] (-> bool)
+  (block
+    :out
+      (let [count (- (len (.cells d)) (.base l))]
+        (when (or (not (j/container? v)) (> count 1024) (> (- end (.at l)) 32768))
+          (return-from :out false))
+        (for i (range count) (Vec::push! (mut (.slots l)) -1))
+        (unless (and (describe! (mut l) d v -1) (= (.at l) end)) (return-from :out false))
+        (prefix! (mut l) (.input d) end Fixed)
+        true)))
+
+;;; SWAR digit scan. For ASCII bytes the high bit detects either a borrow
+;;; below '0' or an addition past '9'. A carry from a previous failing byte
+;;; cannot affect the index of the first failure.
+(defn digits! :inline (Always) [(s (ref Str)) (start i64) (end i64)] (-> i64)
+  (let [(mut at) start]
+    (loop (when (> (+ at 8) end) (break -1))
+      (let [w (io/word s at)
+            stop
+              (& (| w (p/isub w 0x3030303030303030) (p/iadd w 0x4646464646464646))
+                 0x8080808080808080)]
+        (when (!= stop 0) (break (+ at (/ (cast i64 (p/ctz stop)) 8)))))
+      (set! at (+ at 8)))))
+
+(defn invalid [] (-> Token)
+  (Token :end -1 :kind j/Missing))
+
+(defn number-token :inline (Always) [(s (ref Str)) (start i64) (end i64)] (-> Token)
+  (block
+    :out
+      (let [first (if (= (Str::byte s start) 45) (+ start 1) start)
+            whole (digits! s first end)]
+        (when (or (<= whole first) (and (> (- whole first) 1) (= (Str::byte s first) 48)))
+          (return-from :out (invalid)))
+        (let [fraction (= (Str::byte s whole) 46)
+              stop (if fraction (digits! s (+ whole 1) end) whole)]
+          (when (and fraction (<= stop (+ whole 1))) (return-from :out (invalid)))
+          (let [c (Str::byte s stop)]
+            (cond
+              (or (= c 69) (= c 101)) (Token :end (t/number-end s start end) :kind j/Decimal)
+              (and fraction (>= (- stop first) 9) (t/matches? s first "0.000000"))
+              (Token :end stop :kind j/Decimal)
+              :else (Token :end stop :kind j/Literal)))))))
+
+;;; A simple escaped string can still be copied to JSON output as written.
+;;; Other escapes and a raw DEL need the renderer. Defer decoding until a
+;;; requested field needs its text.
+(defn string-token :inline (Always) [(s (ref Str)) (start i64) (end i64)] (-> Token)
+  (let [(mut at) start
+        (mut kind) j/StringValue]
+    (loop (when (> (+ at 16) end) (break (invalid)))
+      (let [w (io/bytes16 s at)
+            quoted (simd/v= w (simd/vsplat [u8 16] 34))
+            slash (simd/v= w (simd/vsplat [u8 16] 92))
+            other (simd/v> (simd/vsub w (simd/vsplat [u8 16] 32)) (simd/vsplat [u8 16] 94))
+            special (simd/vor other (simd/vor quoted slash))
+            stop (simd/vreduce-min (simd/vselect special (simd/viota [u8 16]) (simd/vsplat [u8 16] 16)))]
+        (if (= stop 16)
+            (set! at (+ at 16))
+            (let [i (+ at (cast i64 stop))
+                  b (Str::byte s i)]
+              (cond
+                (= b 34) (break (Token :end (+ i 1) :kind kind))
+                (= b 92)
+                (do
+                  (when (>= (+ i 1) end) (break (invalid)))
+                  (let [c (Str::byte s (+ i 1))]
+                    (cond
+                      (= c 117)
+                      (let [x (t/unicode-escape s i end)]
+                        (when (< x 0) (break (invalid)))
+                        (set! kind Recode)
+                        (set! at (+ i (t/escape-size x))))
+                      (= c 47) (do (set! kind Recode) (set! at (+ i 2)))
+                      (or (= c 34) (= c 92) (= c 98) (= c 102) (= c 110) (= c 114) (= c 116))
+                      (do (when (= kind j/StringValue) (set! kind Escaped)) (set! at (+ i 2)))
+                      :else (break (invalid)))))
+                (>= b 128)
+                (let [x (t/scalar s i end)]
+                  (when (< x 0) (break (invalid)))
+                  (set! at (+ i (t/width x))))
+                (= b 127) (do (set! kind Recode) (set! at (+ i 1)))
+                :else (break (invalid)))))))))
+
+(defn recode? :inline (Always) [(kind i64)] (-> bool)
+  (or (= kind Recode) (= kind j/Decimal)))
+
+(defn scalar! :inline (Always) [(s (ref Str))
+                                (i i64)
+                                (end i64)
+                                (kind i64)
+                                (slots (mut (Vec Value)))
+                                (target i64)
+                                (canonical bool)] (-> i64)
+  (if (= kind Fixed)
+      i
+      (let [token (if (= kind Number) (number-token s i end) (string-token s i end))
+            stop (.end token)]
+        (if (or (< stop 0) (and canonical (recode? (.kind token))))
+            -1
+            (do
+              (when (>= target 0)
+                (set! (mut slots) target (j/value (.kind token) i (- stop i (if (= kind Quoted) 1 0)))))
+              stop)))))
+
+(defn scan! [(steps (ref (Vec Step)))
+             (s (ref Str))
+             (start i64)
+             (slots (mut (Vec Value)))
+             (canonical bool)] (-> i64)
+  (block
+    :miss
+      (let [(mut at) start
+            end (Str::len s)]
+        (for k (range (len steps))
+          (let [step (Vec::at steps k)
+                size (cast i64 (.size step))
+                i (+ at size)]
+            (when (or (> (+ at 8) end)
+                      (>= i end)
+                      (!= (& (io/word s at) (.mask step)) (.first step))
+                      (and (> size 8) (!= (io/word s (- i 8)) (.tail step))))
+              (return-from :miss -1))
+            (set! at
+                  (scalar! s
+                           i
+                           end
+                           (cast i64 (.kind step))
+                           (mut slots)
+                           (cast i64 (.target step))
+                           canonical))
+            (when (< at 0) (return-from :miss -1))))
+        at)))
+
+(defn decode! [(d (mut Doc)) (v Value)] (-> Value)
+  (if (and (!= (j/kind v) Escaped) (!= (j/kind v) Recode))
+      v
+      (let [base (Str::len (.pool d))
+            (mut i) (j/start v)
+            stop (j/end v)]
+        (while (< i stop)
+          (let [slash (io/find-byte (.input d) i stop 92)]
+            (io/append! (mut (.pool d)) (.input d) i slash)
+            (if (= slash stop)
+                (set! i stop)
+                (set! i (t/escape! (.input d) slash stop (mut (.pool d)))))))
+        (j/pooled d base))))

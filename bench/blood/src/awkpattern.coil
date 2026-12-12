@@ -1,0 +1,184 @@
+;;; A compiled ERE is shared by every evaluation of a literal. Dynamic patterns
+;;; have a bounded cache so a sequence of distinct data-dependent patterns
+;;; cannot accumulate a program for every record.
+(module race.awkpattern)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "race.awkparse" :as p)
+(import "race.awktext" :as tx)
+(import "race.awkvalue" :as v :use [Value])
+(import "race.io" :as io)
+(import "race.regex" :as rx)
+(import "race.awkrs" :as rs)
+
+(const field-limit 1048576)
+
+(defstruct Patterns
+  [(compiled (Vec rx/Regex) :default (Vec::new [rx/Regex]))
+   (ids (Map Str i64) :default (Map::new [Str i64]))
+   (dynamic (Vec Str) :default (Vec::new [Str]))
+   (literals (Vec i64) :default (Vec::new [i64]))
+   (separator rs/Search :default (rs/Search))
+   (utf bool)])
+
+(defn intern! [(cache (mut Patterns)) (pattern (ref Str)) (literal bool) (err (mut Str))] (-> i64)
+  (if (Map::has? (.ids cache) pattern)
+      (Map::at (.ids cache) pattern)
+      (match (rx/compile-with (tx/unescape pattern 0 (Str::len pattern) true)
+                              false
+                              false
+                              true
+                              (not (.utf cache))
+                              true
+                              false
+                              false
+                              false)
+        (None [] (v/problem! (mut err) "invalid regular expression") -1)
+        (Some [re]
+              (when (and (not literal) (>= (len (.dynamic cache)) 64))
+                (for j (range 0 (len (.dynamic cache)))
+                  (Map::remove! (mut (.ids cache)) (Vec::at (.dynamic cache) j))
+                  (Vec::pop! (mut (.compiled cache))))
+                (Vec::clear! (mut (.dynamic cache))))
+              (let [i (len (.compiled cache))]
+                (Vec::push! (mut (.compiled cache)) re)
+                (Map::insert! (mut (.ids cache)) (Str::copy pattern) i)
+                (unless literal (Vec::push! (mut (.dynamic cache)) (Str::copy pattern)))
+                i)))))
+
+;;; Return the source node of the first invalid literal, or zero on success.
+(defn prepare! [(cache (mut Patterns)) (pg (ref p/Program)) (err (mut Str))] (-> i64)
+  (block :failed
+    (for i (range 0 (len (.literals pg))) (Vec::push! (mut (.literals cache)) -1))
+    (for i (range 0 (len (.code pg)))
+      (let [n (p/node pg i)]
+        (when (= (.op n) p/regexp)
+          (let [id (intern! (mut cache) (Vec::at (.literals pg) (.a n)) true (mut err))]
+            (when (< id 0) (return-from :failed i))
+            (set! (mut (.literals cache)) (.a n) id)))))
+    0))
+
+(defn search! [(cache (mut Patterns))
+               (id i64)
+               (s (ref Str))
+               (lo i64)
+               (hi i64)
+               (at i64)
+               (err (mut Str))] (-> rx/Match)
+  (if (< id 0)
+      (rx/Match)
+      (let [(mut re) (Vec::at-mut (mut (.compiled cache)) id)
+            m (rx/search! (mut re) s lo hi at)]
+        (when (rx/exhausted? re) (v/problem! (mut err) "regular expression limit exceeded"))
+        m)))
+
+(defn nonempty! [(cache (mut Patterns))
+                 (id i64)
+                 (s (ref Str))
+                 (lo i64)
+                 (hi i64)
+                 (at i64)
+                 (err (mut Str))] (-> rx/Match)
+  (let [(mut i) at]
+    (loop (let [m (search! (mut cache) id s lo hi i (mut err))]
+            (when (or (< (.start m) 0) (> (.end m) (.start m))) (break m))
+            (when (= (.end m) hi) (break (rx/Match)))
+            (set! i (tx/step s (.end m) hi (.utf cache)))))))
+
+(defn split! [(cache (mut Patterns))
+              (fields (mut (Vec Value)))
+              (s (ref Str))
+              (sep (ref Str))
+              (as-regex bool)
+              (paragraph bool)
+              (err (mut Str))] (-> void)
+  (Vec::clear! (mut fields))
+  (let [n (Str::len s)
+        size (Str::len sep)
+        (mut at) 0
+        blanks (and (not as-regex) (io/eq? sep " "))
+        regex (and (!= size 0) (or as-regex (> size 1)))
+        id (if regex (intern! (mut cache) sep false (mut err)) -1)]
+    (when (> n 0)
+      (loop (when blanks
+              (while (and (< at n) (tx/white? (Str::byte s at))) (set! at (+ at 1)))
+              (when (= at n) (break)))
+        (when (and (= size 0) (= at n)) (break))
+        (when (>= (len fields) field-limit) (v/problem! (mut err) "too many fields") (break))
+        (let [start at
+              (mut end) n
+              (mut next) n]
+          (cond
+            blanks
+            (do
+              (while (and (< at n) (not (tx/white? (Str::byte s at)))) (set! at (+ at 1)))
+              (set! end at)
+              (set! next at))
+            (= size 0) (do (set! end (tx/step s at n (.utf cache))) (set! next end))
+            regex
+            (let [m (nonempty! (mut cache) id s 0 n at (mut err))]
+              (when (>= (.start m) 0) (set! end (.start m)) (set! next (.end m))))
+            :else
+            (do
+              (set! end (io/find-byte s at n (Str::byte sep 0)))
+              (when paragraph (set! end (io/find-byte s at end 10)))
+              (set! next (+ end 1))))
+          (Vec::push! (mut fields) (v/input (tx/part s start end)))
+          (when (= end n) (break))
+          (set! at next))))))
+
+(defn expansion! [(out (mut Str))
+                  (replacement (ref Str))
+                  (s (ref Str))
+                  (start i64)
+                  (end i64)
+                  (strict bool)] (-> void)
+  (let [(mut i) 0]
+    (while (< i (Str::len replacement))
+      (let [ch (Str::byte replacement i)
+            next (tx/byte-at replacement (+ 1 i))]
+        (cond
+          (= ch 38) (io/append! (mut out) s start end)
+          (and (= ch 92) (= next 38)) (do (Str::push! (mut out) 38) (set! i (+ i 1)))
+          (and (= ch 92)
+               (= next 92)
+               (or strict
+                   (= (tx/byte-at replacement (+ i 2)) 38)
+                   (and (= (tx/byte-at replacement (+ i 2)) 92)
+                        (= (tx/byte-at replacement (+ i 3)) 38))))
+          (do (Str::push! (mut out) 92) (set! i (+ i 1)))
+          :else (Str::push! (mut out) ch))
+        (set! i (+ i 1))))))
+
+;;; Append a substituted slice to an arbitrary output buffer. Empty matches
+;;; advance by one character and are suppressed just after a nonempty match.
+(defn substitute! [(cache (mut Patterns))
+                   (id i64)
+                   (s (ref Str))
+                   (lo i64)
+                   (hi i64)
+                   (replacement (ref Str))
+                   (global bool)
+                   (strict bool)
+                   (out (mut Str))
+                   (err (mut Str))] (-> i64)
+  (let [(mut at) lo
+        (mut copied) lo
+        (mut count) 0
+        (mut last) -1]
+    (while (<= at hi)
+      (let [hit (search! (mut cache) id s lo hi at (mut err))
+            a (.start hit)
+            b (.end hit)]
+        (when (< a 0) (break))
+        (unless (and (= a b) (= a last))
+          (io/append! (mut out) s copied a)
+          (expansion! (mut out) replacement s a b strict)
+          (set! count (+ count 1))
+          (set! copied b)
+          (unless global (break)))
+        (set! last b)
+        (set! at (if (= a b) (tx/step s b hi (.utf cache)) b))))
+    (io/append! (mut out) s copied hi)
+    count))

@@ -1,0 +1,51 @@
+;;; Sort a permutation rather than moving a possibly large record. The
+;;; original data stays immutable through every comparison.
+(module race.order)
+
+(export Indexed indices sort!)
+
+(import "safe.core" :use [replace!])
+(import "safe.vec" :use [Vec])
+
+(deftrait Indexed [Self]
+  (compare-index [(s (ref Self)) (a i64) (b i64)] (-> i64)))
+
+(defn smaller :inline (Always) [(a i64) (b i64)] (-> i64)
+  (if (< a b) a b))
+
+(defn sort! [(T Indexed)] [(data (ref T)) (items (mut (Vec i64))) (reverse bool)] (-> void)
+  (let [n (Vec::len items)
+        (mut out) (Vec::new [i64])
+        (mut width) 1]
+    (Vec::reserve! (mut out) n)
+    (while (< width n)
+      (Vec::clear! (mut out))
+      (let [(mut base) 0]
+        (while (< base n)
+          (let [mid (smaller (+ base width) n)
+                end (smaller (+ mid width) n)
+                (mut left) base
+                (mut right) mid]
+            (while (or (< left mid) (< right end))
+              (let [take-left
+                      (or (>= right end)
+                          (and (< left mid)
+                               (let [cmp
+                                       (Indexed::compare-index data
+                                                               (Vec::at items left)
+                                                               (Vec::at items right))]
+                                 (if reverse (>= cmp 0) (<= cmp 0)))))]
+                (if take-left
+                    (do (Vec::push! (mut out) (Vec::at items left)) (set! left (+ left 1)))
+                    (do (Vec::push! (mut out) (Vec::at items right)) (set! right (+ right 1))))))
+            (set! base end))))
+      (set! out (replace! (mut items) out))
+      (set! width (* width 2))))
+  0)
+
+(defn indices [(T Indexed)] [(data (ref T)) (n i64) (reverse bool)] (-> (Vec i64))
+  (let [(mut order) (Vec::new [i64])]
+    (Vec::reserve! (mut order) n)
+    (for i (range 0 n) (Vec::push! (mut order) i))
+    (sort! data (mut order) reverse)
+    order))

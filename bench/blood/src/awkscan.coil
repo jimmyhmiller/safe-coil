@@ -1,0 +1,323 @@
+;;; Field cursors for newline-delimited records. A span is an offset pair,
+;;; never a reference held across a refill. A cursor only moves as far as
+;;; the current expression needs, and rewinds for an out-of-order projection.
+(module race.awkscan)
+(import "safe.str" :use [Str])
+(import "coil.primitive" :as primitive)
+(import "coil.simd" :as v)
+(import "race.io" :as io)
+(import "race.bytebits" :use [bitmap nibbles])
+(import "race.awktext" :as tx)
+
+(defstruct Span [(start i64) (end i64)])
+
+(defstruct Cursor [(at i64) (index i64 :default 0) (start i64 :default 0) (end i64 :default 0)])
+
+;;; Search pairs of vectors together. If no newline is present the
+;;; OR collapse skips both vectors without needing their individual masks.
+(defn line-end :inline (Always) [(s (ref Str)) (at i64) (end i64)] (-> i64)
+  (block
+    :found
+      (let [(mut i) at
+            target (v/vsplat [u8 16] 10)]
+        (while (<= (+ i 32) end)
+          (let [a (v/v= (io/bytes16 s i) target)
+                b (v/v= (io/bytes16 s (+ i 16)) target)]
+            (when (!= (nibbles (v/vor a b)) 0)
+              (let [x (nibbles a)]
+                (if (!= x 0)
+                    (return-from :found (+ i (/ (cast i64 (primitive/ctz x)) 4)))
+                    (return-from :found (+ i 16 (/ (cast i64 (primitive/ctz (nibbles b))) 4)))))))
+          (set! i (+ i 32)))
+        (io/find-byte s i end 10))))
+
+;;; The high bit of the first zero byte (and optionally later bytes) is set.
+;;; ctz makes the order explicit on our little-endian hosts.
+(defn first-zero :inline (Always) [(x u64)] (-> u64)
+  (& (primitive/isub x 0x0101010101010101) (primitive/inot x) 0x8080808080808080))
+
+(defn fill :inline (Always) [(b u8)] (-> u64)
+  (* (cast u64 b) 0x0101010101010101))
+
+;;; Transitions alternate between field starts and field ends. A
+;;; whitespace-only record has none. Missing boundaries map to hi.
+(defstruct Marks [(at i64) (bits u64 :default 0) (previous u64 :default 1)])
+
+(defn white-mask :inline (Always) [(s (ref Str)) (i i64)] (-> (mask 16))
+  (let [w (io/bytes16 s i)]
+    (v/vor (v/v= w (v/vsplat [u8 16] 32)) (v/v= w (v/vsplat [u8 16] 9)))))
+
+(defn transitions! :inline (Always) [(marks (mut Marks)) (s (ref Str)) (hi i64)] (-> void)
+  (let [at (.at marks)
+        spaces
+          (if (<= (+ at 64) (Str::len s))
+              (bitmap (white-mask s at)
+                      (white-mask s (+ at 16))
+                      (white-mask s (+ at 32))
+                      (white-mask s (+ at 48)))
+              (let [(mut mask) (: 0 u64)]
+                (for i (range at hi)
+                  (let [b (Str::byte s i)]
+                    (when (or (= b 32) (= b 9))
+                      (set! mask (| mask (<< (: 1 u64) (cast u64 (- i at))))))))
+                mask))]
+    (set! (.bits marks) (^ spaces (| (<< spaces 1) (.previous marks))))
+    (set! (.previous marks) (>> spaces 63))
+    (set! (.at marks) (+ 64 at))))
+
+(defn boundary! :inline (Always) [(marks (mut Marks)) (s (ref Str)) (hi i64) (skip i64)] (-> i64)
+  (block :found
+    (let [(mut n) skip]
+      (loop (while (= (.bits marks) 0)
+              (when (>= (.at marks) hi) (return-from :found hi))
+              (transitions! (mut marks) s hi))
+        (let [bits (.bits marks)]
+          (set! (.bits marks) (& bits (- bits 1)))
+          (when (= n 0)
+            (let [pos (+ (- (.at marks) 64) (cast i64 (primitive/ctz bits)))]
+              (return-from :found (if (> pos hi) hi pos)))))
+        (set! n (- n 1))))
+    hi))
+
+(defn until-space :inline (Always) [(s (ref Str)) (from i64) (hi i64)] (-> i64)
+  (block
+    :hit
+      (let [(mut i) from]
+        (while (<= (+ i 8) hi)
+          (let [w (io/word s i)
+                mask (| (first-zero (^ w 0x2020202020202020)) (first-zero (^ w 0x0909090909090909)))]
+            (when (!= mask 0) (return-from :hit (+ i (/ (cast i64 (primitive/ctz mask)) 8))))
+            (set! i (+ i 8))))
+        (while (< i hi)
+          (let [c (Str::byte s i)]
+            (when (or (= c 32) (= c 9)) (break)))
+          (set! i (+ i 1)))
+        i)))
+
+(defn skip-space :inline (Always) [(s (ref Str)) (from i64) (hi i64)] (-> i64)
+  (let [(mut i) from]
+    (while (< i hi)
+      (let [c (Str::byte s i)]
+        (unless (or (= c 32) (= c 9)) (break)))
+      (set! i (+ i 1)))
+    i))
+
+(defn until-sep :inline (Always) [(s (ref Str)) (from i64) (hi i64) (sep u8)] (-> i64)
+  (block
+    :hit
+      (let [(mut i) from
+            target (fill sep)]
+        (while (<= (+ i 8) hi)
+          (let [mask (first-zero (^ (io/word s i) target))]
+            (when (!= mask 0) (return-from :hit (+ i (/ (cast i64 (primitive/ctz mask)) 8))))
+            (set! i (+ i 8))))
+        (while (and (< i hi) (!= (Str::byte s i) sep)) (set! i (+ i 1)))
+        i)))
+
+;;; Jump across sparse columns with lane masks. One last vector may
+;;; extend into the next record but never past the chunk, and that
+;;; vector's result is bounded by the end of this record.
+(defn skip-separators [(s (ref Str)) (from i64) (hi i64) (sep u8) (count i64)] (-> i64)
+  (block
+    :found
+      (let [(mut i) from
+            (mut n) count
+            target (v/vsplat [u8 16] sep)]
+        (while (and (< i hi) (<= (+ i 16) (Str::len s)))
+          (let [(mut bits) (v/mask->bits (v/v= (io/bytes16 s i) target))
+                matches (cast i64 (primitive/popcount bits))]
+            (when (>= matches n)
+              (while (> n 1)
+                (set! bits (& bits (- bits 1)))
+                (set! n (- n 1)))
+              (let [next (+ i 1 (cast i64 (primitive/ctz bits)))]
+                (return-from :found (if (> next hi) hi next))))
+            (set! n (- n matches))
+            (set! i (+ 16 i))))
+        (while (< i hi)
+          (when (= (Str::byte s i) sep)
+            (set! n (- n 1))
+            (when (= n 0) (return-from :found (+ i 1))))
+          (set! i (+ 1 i)))
+        hi)))
+
+(defn nth-space-full [(s (ref Str)) (lo i64) (hi i64) (n i64)] (-> Span)
+  (let [(mut marks) (Marks :at lo)
+        start (boundary! (mut marks) s hi (* 2 (- n 1)))
+        end (boundary! (mut marks) s hi 0)]
+    (Span :start start :end end)))
+
+;;; Keep one bit per whitespace byte in alternating positions of a
+;;; 64-bit word. One pairwise addition and a four-bit narrowing pack
+;;; two vectors. Each group of four lanes gets the weights 16, 64, 1, 4.
+;;; Summing adjacent pairs then keeping bits 4..11 places their flags in
+;;; positions 0, 2, 4 and 6 of the output byte.
+(defn white-pairs :inline (Always) [(s (ref Str)) (lo i64)] (-> u64)
+  (let [weights (v/vbitcast [u8 16 u32 4] (v/vsplat [u32 4] 0x04014010))
+        a (v/vselect (white-mask s lo) weights (v/vzero [u8 16]))
+        b (v/vselect (white-mask s (+ lo 16)) weights (v/vzero [u8 16]))
+        i (v/viota [u8 16])
+        even (v/vadd i i)
+        odd (v/vadd even (v/vsplat [u8 16] 1))
+        pairs (v/vadd (v/vshuffle a b even) (v/vshuffle a b odd))
+        words (v/vbitcast [u16 8 u8 16] pairs)
+        shifted (v/vshr-logical words (v/vsplat [u16 8] 4))
+        packed (v/vnarrow [u8 16 u16 8] shifted shifted)]
+    (v/vextract (v/vbitcast [u64 2 u8 16] packed) 0)))
+
+(defn drop-first :inline (Always) [(bits u64)] (-> u64)
+  (& bits (primitive/isub bits 1)))
+
+;;; Try one vector pair for nearby columns. Every skipped field clears
+;;; exactly two transitions. A missing start or end falls back to the
+;;; full scan, which also handles fields extending past the prefix.
+(defn nth-space :inline (Always) [(s (ref Str)) (lo i64) (hi i64) (n i64)] (-> Span)
+  (block :found
+    (when (and (<= n 4) (<= (+ lo 32) hi))
+      (let [spaces (white-pairs s lo)
+            (mut marks) (^ spaces (| (<< spaces 2) 1))]
+        (for i (range 1 n)
+          (set! marks (drop-first (drop-first marks))))
+        (let [after (drop-first marks)]
+          (when (!= after 0)
+            (return-from
+              :found
+                (Span
+                  :start (+ lo (/ (cast i64 (primitive/ctz marks)) 2))
+                  :end (+ lo (/ (cast i64 (primitive/ctz after)) 2))))))))
+    (nth-space-full s lo hi n)))
+
+(defn field! :inline (Always) [(s (ref Str))
+                               (lo i64)
+                               (hi i64)
+                               (sep u8)
+                               (c (mut Cursor))
+                               (wanted i64)] (-> Span)
+  (block :span
+    (when (= wanted 0)
+      (return-from
+        :span (Span :start lo :end hi)))
+    (when (= wanted (.index c))
+      (return-from
+        :span (Span :start (.start c) :end (.end c))))
+    (let [forward (> wanted (.index c))
+          (mut i) (if forward (.at c) lo)
+          (mut n) (if forward (- wanted (.index c)) wanted)
+          (mut end) hi]
+      (if (= sep 32)
+          (if (and (>= n 2) (< i hi))
+              (let [span (nth-space s i hi n)]
+                (set! i (.start span))
+                (set! end (.end span)))
+              (do
+                (set! i (if (< i hi) (skip-space s i hi) hi))
+                (set! end (until-space s i hi))))
+          (do
+            (when (>= n 4)
+              (set! i (skip-separators s i hi sep (- n 1)))
+              (set! n 1))
+            (loop (when (>= i hi) (set! i hi) (set! end hi) (break))
+              (set! end (until-sep s i hi sep))
+              (when (= n 1) (break))
+              (set! n (- n 1))
+              (set! i (+ 1 end)))))
+      (set! (.at c) (+ 1 end))
+      (set! (.start c) i)
+      (set! (.end c) end)
+      (set! (.index c) wanted)
+      (Span :start i :end end))))
+
+(defstruct Numeric [(ok bool) (number f64)])
+
+;;; w holds eight unsigned digit values, low byte first. Pair adjacent
+;;; digits (10*d0+d1, ...), then accumulate alternate pairs at the same
+;;; time in the upper half of the word. The low halves add to <10000.
+(defn eight :inline (Always) [(w u64)] (-> f64)
+  (let [pairs (primitive/iadd (primitive/imul w 10) (>> w 8))
+        even (primitive/imul (& pairs 0x000000ff000000ff) 0x000f424000000064)
+        odd (primitive/imul (& (>> pairs 16) 0x000000ff000000ff) 0x0000271000000001)]
+    (cast f64 (>> (primitive/iadd even odd) 32))))
+
+;;; For small unsigned decimals, remove the ASCII bias and left-pad with
+;;; zeroes in one register. A byte x represents a digit iff x | (x + 6)
+;;; has a zero high nibble. A lone decimal point is removed by sliding
+;;; the preceding digits over it. Larger and signed inputs, whitespace,
+;;; exponents and partial numeric strings use the general parser.
+(defn parsed :inline (Always) [(s (ref Str)) (span Span)] (-> Numeric)
+  (block
+    :numeric
+      (let [start (.start span)
+            end (.end span)
+            n (- end start)]
+        (when (and (> n 0) (<= n 8) (<= (+ start 8) (Str::len s)))
+          (let [x (<< (^ (io/word s start) 0x3030303030303030) (cast u64 (* 8 (- 8 n))))
+                bad (& (| x (primitive/iadd x 0x0606060606060606)) 0xf0f0f0f0f0f0f0f0)]
+            (when (= bad 0)
+              (return-from
+                :numeric (Numeric :ok true :number (eight x))))
+            (let [shift (& (cast u64 (primitive/ctz bad)) 56)]
+              (when (and (> n 1) (< (>> bad shift) 256) (= (& (>> x shift) 255) 30))
+                (let [mask (<< (: 0xffffffffffffffff u64) shift)
+                      whole (| (& x (<< mask 8)) (<< (& x (primitive/inot mask)) 8))
+                      scale
+                        (case (>> shift 3)
+                          0 10000000.0
+                          1 1000000.0
+                          2 100000.0
+                          3 10000.0
+                          4 1000.0
+                          5 100.0
+                          6 10.0
+                          1.0)]
+                  (return-from
+                    :numeric (Numeric :ok true :number (/ (eight whole) scale))))))))
+        (when (or (= n 0) (> (Str::byte s start) 57))
+          (return-from
+            :numeric (Numeric :ok false :number 0.0)))
+        (let [num (tx/scan-number s start end)]
+          (Numeric :ok (tx/numeric? s start end (.end num)) :number (.number num))))))
+
+(defn number :inline (Always) [(s (ref Str)) (span Span)] (-> f64)
+  (.number (parsed s span)))
+
+(defn same? :inline (Always) [(s (ref Str)) (span Span) (literal (ref Str))] (-> bool)
+  (block
+    :same
+      (let [n (Str::len literal)
+            i (.start span)
+            (mut j) 0]
+        (unless (= n (- (.end span) i)) (return-from :same false))
+        (while (<= (+ j 8) n)
+          (unless (= (io/word s (+ i j)) (io/word literal j)) (return-from :same false))
+          (set! j (+ j 8)))
+        (while (< j n)
+          (unless (= (Str::byte s (+ i j)) (Str::byte literal j)) (return-from :same false))
+          (set! j (+ j 1)))
+        true)))
+
+(defn compare [(s (ref Str)) (span Span) (literal (ref Str))] (-> i64)
+  (block
+    :cmp
+      (let [n (- (.end span) (.start span))
+            size (Str::len literal)]
+        (for i (range 0 (if (< n size) n size))
+          (let [d (- (cast i64 (Str::byte s (+ (.start span) i))) (cast i64 (Str::byte literal i)))]
+            (unless (= d 0) (return-from :cmp d))))
+        (- n size))))
+
+;;; Sum 64 independent lane tests before reducing them horizontally.
+(defn line-hits :inline (Always) [(s (ref Str)) (at i64)] (-> (vec u8 16))
+  (v/vselect (v/v= (io/bytes16 s at) (v/vsplat [u8 16] 10)) (v/vsplat [u8 16] 1) (v/vzero [u8 16])))
+
+(defn count-lines [(s (ref Str)) (lo i64) (hi i64)] (-> i64)
+  (let [(mut count) 0
+        (mut i) lo]
+    (while (<= (+ i 64) hi)
+      (let [a (v/vadd (line-hits s i) (line-hits s (+ i 16)))
+            b (v/vadd (line-hits s (+ i 32)) (line-hits s (+ i 48)))]
+        (set! count (+ count (cast i64 (v/vreduce-add (v/vadd a b))))))
+      (set! i (+ i 64)))
+    (while (< i hi)
+      (when (= (Str::byte s i) 10) (set! count (+ 1 count)))
+      (set! i (+ 1 i)))
+    (if (and (> hi lo) (!= (Str::byte s (- hi 1)) 10)) (+ count 1) count)))

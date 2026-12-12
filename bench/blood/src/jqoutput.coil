@@ -1,0 +1,156 @@
+;;; Output mode is independent of parsing and execution. A streaming plan can
+;;; supply a canonical span from the input, or hand a value to the renderer.
+(module race.jqoutput)
+(import "race.io" :as io)
+(import "race.jqtext" :as t)
+(import "safe.vec" :use [Vec])
+(import "race.jqjson" :as j :use [Value Doc])
+(import "safe.str" :use [Str str-of])
+
+(defstruct Options
+  [(compact bool :default false)
+   (raw bool :default false)
+   (zero bool :default false)
+   (join bool :default false)
+   (sorted bool :default false)
+   (ascii bool :default false)
+   (color bool :default false)
+   (indent i64 :default 2)
+   (unbuffered bool :default false)
+   (status bool :default false)
+   (slurp bool :default false)
+   (lines bool :default false)
+   (stream bool :default false)
+   (stream-errors bool :default false)
+   (sequence bool :default false)
+   (null-input bool :default false)])
+
+(defstruct Output
+  [(opt Options)
+   (bytes Str)
+   (failed bool :default false)
+   (last i64 :default 4)
+   (error i64 :default 0)])
+
+(defn output [(opt Options)] (-> Output)
+  (Output :opt opt :bytes (Str::with-capacity 65536)))
+
+(defn flush! [(out (mut Output))] (-> void)
+  (when (> (Str::len (.bytes out)) 0)
+    (unless (io/write! 1 (.bytes out)) (set! (.failed out) true))
+    (io/clear! (mut (.bytes out)))))
+
+(defn complete! [(out (mut Output)) (truthy bool)] (-> void)
+  (set! (.last out) (if truthy 0 1))
+  (cond
+    (.. out opt zero) (Str::push! (mut (.bytes out)) 0)
+    (not (.. out opt join)) (Str::push! (mut (.bytes out)) 10)
+    :else 0)
+  (when (or (.. out opt unbuffered) (>= (Str::len (.bytes out)) 65536))
+    (flush! (mut out))))
+
+(defn error! [(out (mut Output)) (code i64) (message (ref Str))] (-> void)
+  (flush! (mut out))
+  (io/write! 2 (str-of "cjq: {}\n" message))
+  (set! (.error out) code))
+
+;;; A slurped result can itself contain millions of values. Stream arrays
+;;; into the output buffer in order instead of allocating their full spelling.
+(defn render! [(out (mut Output)) (d (ref Doc)) (v Value) (level i64)] (-> void)
+  (let [compact (.. out opt compact)]
+    (if (and (= (j/kind v) j/Array) (not (and (j/canonical? v) compact (not (.. out opt sorted)))))
+        (do
+          (Str::push! (mut (.bytes out)) 91)
+          (for i (range (j/n v))
+            (when (.failed out) (break))
+            (when (> i 0) (Str::push! (mut (.bytes out)) 44))
+            (unless compact (j/indent! (mut (.bytes out)) (+ level 1)))
+            (let [item (j/item d v i)]
+              (if (= (j/kind item) j/Array)
+                  (render! (mut out) d item (+ level 1))
+                  (j/render! d item (mut (.bytes out)) compact (.. out opt sorted) (+ level 1))))
+            (when (>= (Str::len (.bytes out)) 65536) (flush! (mut out))))
+          (when (and (not compact) (> (j/n v) 0)) (j/indent! (mut (.bytes out)) level))
+          (Str::push! (mut (.bytes out)) 93))
+        (j/render! d v (mut (.bytes out)) compact (.. out opt sorted) level))))
+
+(defn styled? [(opt Options)] (-> bool)
+  (or (.ascii opt) (.color opt) (!= (.indent opt) 2)))
+
+(defn newline! [(out (mut Output)) (depth i64)] (-> void)
+  (unless (.. out opt compact)
+    (Str::push! (mut (.bytes out)) 10)
+    (let [width (.. out opt indent)]
+      (if (< width 0)
+          (for i (range depth) (Str::push! (mut (.bytes out)) 9))
+          (for i (range (* width depth)) (Str::push! (mut (.bytes out)) 32))))))
+
+(defn style! [(out (mut Output)) (kind i64)] (-> void)
+  (when (.. out opt color)
+    (Str::push-text! (mut (.bytes out))
+                     (cond
+                       (= kind -2) "\x1b;[0m"
+                       (= kind -1) "\x1b;[1;34m"
+                       (= kind j/Null) "\x1b;[0;90m"
+                       (= kind j/StringValue) "\x1b;[0;32m"
+                       (or (= kind j/Array) (= kind j/Object)) "\x1b;[1;39m"
+                       :else "\x1b;[0;39m"))))
+
+(defn quoted! [(out (mut Output)) (d (ref Doc)) (v Value)] (-> void)
+  (if (.. out opt ascii)
+      (t/quote-ascii! (mut (.bytes out)) (j/text d v) (j/start v) (j/end v))
+      (t/quote! (mut (.bytes out)) (j/text d v) (j/start v) (j/end v))))
+
+(defn styled! [(out (mut Output)) (d (ref Doc)) (v Value) (depth i64)] (-> void)
+  (let [kind (j/kind v)]
+    (style! (mut out) kind)
+    (cond
+      (= kind j/StringValue) (quoted! (mut out) d v)
+      (not (j/container? v)) (j/render! d v (mut (.bytes out)) true false 0)
+      :else
+      (let [object (= kind j/Object)
+            sort (and object (.. out opt sorted))
+            order (if sort (j/key-order d v) (Vec::new [i64]))]
+        (Str::push! (mut (.bytes out)) (if object 123 91))
+        (for i (range (j/n v))
+          (when (.failed out) (break))
+          (when (> i 0) (Str::push! (mut (.bytes out)) 44))
+          (newline! (mut out) (+ depth 1))
+          (let [k (if sort (get order i) i)]
+            (when object
+              (style! (mut out) -1)
+              (quoted! (mut out) d (j/key d v k))
+              (style! (mut out) kind)
+              (Str::push! (mut (.bytes out)) 58)
+              (unless (.. out opt compact) (Str::push! (mut (.bytes out)) 32)))
+            (styled! (mut out) d (j/child d v k) (+ depth 1))
+            (style! (mut out) kind))
+          (when (>= (Str::len (.bytes out)) 65536) (flush! (mut out))))
+        (when (> (j/n v) 0) (newline! (mut out) depth))
+        (Str::push! (mut (.bytes out)) (if object 125 93))))
+    (style! (mut out) -2)))
+
+(defn write! [(out (mut Output)) (d (ref Doc)) (v Value)] (-> void)
+  (block :done
+    (if (and (.. out opt raw) (= (j/kind v) j/StringValue))
+        (do
+          (when (and (.. out opt zero)
+                     (< (io/find-byte (j/text d v) (j/start v) (j/end v) 0) (j/end v)))
+            (error! (mut out)
+                    5
+                    (Str::from "error: Cannot dump a string containing NUL with --raw-output0 option"))
+            (return-from :done 0))
+          (j/append! d (mut (.bytes out)) v))
+        (do
+          (when (.. out opt sequence) (Str::push! (mut (.bytes out)) 30))
+          (if (styled? (.opt out)) (styled! (mut out) d v 0) (render! (mut out) d v 0))))
+    (complete! (mut out) (j/truthy? v))
+    0))
+
+(defn finish! [(out (mut Output))] (-> i64)
+  (flush! (mut out))
+  (cond
+    (.failed out) 2
+    (!= (.error out) 0) (.error out)
+    (.. out opt status) (.last out)
+    :else 0))

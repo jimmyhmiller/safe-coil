@@ -6,19 +6,20 @@
 ;;
 ;; writes OUT-DIR/cNNN.coil for the hand-written cases and OUT-DIR/pNNNNN.coil for
 ;; N random programs, and OUT-DIR/verdicts.txt: one line per program,
-;;   NAME accept|reject|reborrow   a program written out (see `verdict`)
+;;   NAME accept|reject|reborrow|closure-kind   a program written out (see `verdict`)
 ;;   NAME skipped REASON       a program Coil has no way to write
 (require "rules.rkt" "cases.rkt" "search.rkt" "to-coil.rkt" racket/pretty)
 
 ;; `reborrow`: refused only because an exclusive reference is used after it was
 ;; moved. Coil never moves one: naming it lends what it refers to again, and the
-;; checker holds that loan. The checker may accept such a program.
+;; checker holds that loan. The comparison must check the loan as well:
+;; the copy-mut mutation would also permit overlapping uses of both names.
 ;; `closure-kind`: refused only because a closure that captured exclusively is
 ;; given where one that captured shared is asked for. Coil never copies a
 ;; closure and runs one only exclusively, so it has the one kind.
 (define (verdict prog)
   (cond [(check-program prog) 'accept]
-        [(parameterize ([mutant 'copy-mut]) (check-program prog)) 'reborrow]
+        [(parameterize ([mutant 'coil-reborrow]) (check-program prog)) 'reborrow]
         [(parameterize ([mutant 'coil-closures]) (check-program prog)) 'closure-kind]
         [else 'reject]))
 
@@ -44,3 +45,16 @@
          (random-seed (string->number seed))
          (for ([i (string->number n)])
            (emit out-dir verdicts (format "p~a" (~r i #:min-width 5 #:pad-string "0")) (gen-program)))))]))
+
+(module+ test
+  (require rackunit)
+  (define (classify body) (verdict `(program () ,body)))
+  (check-equal? (classify '(let ([x 1]) (let ([r (mut x)]) (seq r (* r)))))
+                'reborrow)
+  (check-equal? (classify '(let ([x 1]) (let ([r (mut x)])
+                                        (let ([s r]) (seq (set! (* r) 2) (* s))))))
+                'reject)
+  (check-equal? (classify '(let ([x 1])
+                            (let ([f (lam ((a (mut int) (mut x))) () int (* a))])
+                              (seq f (apply f)))))
+                'reject))

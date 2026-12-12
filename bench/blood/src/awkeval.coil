@@ -1,0 +1,569 @@
+;;; Evaluation of the full pattern/action language. The record iterator,
+;;; user functions, loops and nested statement lists share one control signal
+;;; for return, break, continue, next, nextfile and exit.
+(module race.awkeval)
+(import "safe.str" :use [Str str-of])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map])
+(import "safe.core" :use [borrow replace!])
+(import "coil.math" :as math)
+(import "race.io" :as io)
+(import "race.awkio" :as stream)
+(import "race.awknumeric" :as num)
+(import "race.awkfast" :as fast)
+(import "race.awkparse" :use *)
+(import "race.awkstate" :as st :use [Machine Place])
+(import "race.awkvalue" :as v :use [Value])
+(import "race.awktext" :as tx)
+(import "race.awkpattern" :as re)
+
+(defn test! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> bool)
+  (v/truth (eval! pg (mut m) index)))
+
+(defn eval-num! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> f64)
+  (let [n (node pg index)]
+    (cond
+      (st/stopped? m) 0.0
+      (= (.op n) numeric) (get (.numbers pg) (.a n))
+      (and (= (.op n) ident)
+           (>= (.a n) user-slot)
+           (not (get (.array pg) (.a n)))
+           (!= (.tag (st/var m (.a n))) v/array-ref))
+      (v/as-num (st/var m (.a n)))
+      :else (v/as-num (eval! pg (mut m) index)))))
+
+(defn eval-str! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> Str)
+  (let [value (eval! pg (mut m) index)] (st/stringify m value)))
+
+(defn values! [(pg (ref Program)) (m (mut Machine)) (head i64)] (-> (Vec Value))
+  (let [(mut vs) (Vec::new [Value])
+        (mut at) head]
+    (while (and (!= at 0) (not (st/stopped? m)))
+      (let [entry (node pg at)
+            value (eval! pg (mut m) (.a entry))]
+        (Vec::push! (mut vs) value)
+        (set! at (.b entry))))
+    vs))
+
+(defn key! [(pg (ref Program)) (m (mut Machine)) (head i64)] (-> Str)
+  (let [(mut key) (Str::new)
+        (mut at) head]
+    (while (and (!= at 0) (not (st/stopped? m)))
+      (when (!= at head) (Str::append! (mut key) (st/special m v-subsep)))
+      (let [entry (node pg at)
+            value (eval! pg (mut m) (.a entry))]
+        (v/append-value! (mut key) value (st/special m v-convfmt) (.utf m))
+        (set! at (.b entry))))
+    key))
+
+;;; A destination is a slot, a computed field index or an owning key.
+;;; Evaluation can resize an array or replace the record, so a destination
+;;; never holds a reference into either one.
+(defn place! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> Place)
+  (let [n (node pg index)]
+    (cond
+      (= index 0) (Place :kind 36 :index 0)
+      (= (.op n) ident) (Place :kind ident :index (.a n))
+      (= (.op n) 36) (Place :kind 36 :index (tx/as-int (eval-num! pg (mut m) (.a n))))
+      (= (.op n) subscript)
+      (Place
+        :kind subscript
+        :index (.a n)
+        :key (key! pg (mut m) (.b n)))
+      :else (do (st/fail! (mut m) "invalid lvalue") (Place :kind 0 :index 0)))))
+
+(defn assign! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> Value)
+  ; A plain assignment resolves its address before the right-hand side.
+  ; Compound operators evaluate the operand first, then read and update
+  ; one destination. An array key is always evaluated exactly once.
+  (if (= (.op n) 61)
+      (let [target (place! pg (mut m) (.a n))
+            value (eval! pg (mut m) (.b n))]
+        (unless (st/stopped? m) (st/store! (mut m) target (v/copy value)))
+        value)
+      (let [rhs (eval-num! pg (mut m) (.b n))
+            target (place! pg (mut m) (.a n))
+            a (v/as-num (st/fetch! (mut m) target))
+            x (v/arithmetic! (mut (.err m)) (.op n) a rhs)]
+        (unless (st/stopped? m) (st/store! (mut m) target (v/num x)))
+        (v/num x))))
+
+(defn increment! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> Value)
+  (let [op (.op n)
+        target (place! pg (mut m) (.a n))
+        old (v/as-num (st/fetch! (mut m) target))
+        new (if (or (= op inc) (= op post-inc)) (+ old 1.0) (- old 1.0))]
+    (unless (st/stopped? m) (st/store! (mut m) target (v/num new)))
+    (v/num (if (or (= op post-inc) (= op post-dec)) old new))))
+
+(defn get-line! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> Value)
+  ; The redirect expression precedes the destination. Compute both before
+  ; reading so an index can observe the old NR and runs even at EOF.
+  (let [path (if (= (.c n) 0) (Str::new) (eval-str! pg (mut m) (.b n)))
+        place (place! pg (mut m) (.a n))]
+    (if (st/stopped? m)
+        (v/empty)
+        (let [r
+                (if (= (.c n) 0)
+                    (stream/main-record! pg (mut m))
+                    (stream/read-named! (mut m) path (= (.c n) 124)))
+              status (.status r)]
+          (when (= status 1) (st/store! (mut m) place (v/input (.line r))))
+          (v/int-val status)))))
+
+(defn regex-id! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> i64)
+  (let [n (node pg index)]
+    (if (= (.op n) regexp)
+        (get (.literals (.patterns m)) (.a n))
+        (let [s (eval-str! pg (mut m) index)]
+          (re/intern! (mut (.patterns m)) s false (mut (.err m)))))))
+
+(defn matches! [(pg (ref Program))
+                (m (mut Machine))
+                (text (ref Str))
+                (pattern i64)
+                (save bool)] (-> i64)
+  (let [id (regex-id! pg (mut m) pattern)
+        hit (re/search! (mut (.patterns m)) id text 0 (Str::len text) 0 (mut (.err m)))
+        start (.start hit)]
+    (if save
+        (let [pos (if (< start 0) 0 (+ 1 (tx/char-count text 0 start (.utf m))))
+              count (if (< start 0) -1 (tx/char-count text start (.end hit) (.utf m)))]
+          (st/set-int! (mut m) v-rstart pos)
+          (st/set-int! (mut m) v-rlength count)
+          pos)
+        (if (< start 0) 0 1))))
+
+(defn substitute! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> Value)
+  (let [pattern (arg pg (.a n) 0)
+        literal (= (.op (node pg pattern)) regexp)
+        dynamic (if literal (Str::new) (eval-str! pg (mut m) pattern))
+        replacement (eval-str! pg (mut m) (arg pg (.a n) 1))
+        target (place! pg (mut m) (arg pg (.a n) 2))
+        original (st/fetch! (mut m) target)
+        source (st/stringify m original)
+        id
+          (if literal
+              (get (.literals (.patterns m)) (.a (node pg pattern)))
+              (re/intern! (mut (.patterns m)) dynamic false (mut (.err m))))
+        (mut out) (Str::new)
+        count
+          (re/substitute! (mut (.patterns m))
+                          id
+                          source
+                          0
+                          (Str::len source)
+                          replacement
+                          (= (.op n) fn-gsub)
+                          (.strict m)
+                          (mut out)
+                          (mut (.err m)))]
+    (when (and (> count 0) (not (st/stopped? m)))
+      (st/store! (mut m) target (v/text out)))
+    (v/int-val count)))
+
+(defn split-array! [(pg (ref Program)) (m (mut Machine)) (args i64)] (-> Value)
+  (let [text (eval-str! pg (mut m) (arg pg args 0))
+        id (.a (node pg (arg pg args 1)))
+        sep-index (arg pg args 2)
+        sep (node pg sep-index)
+        regex (= (.op sep) regexp)
+        pattern
+          (cond
+            (= sep-index 0) (Str::copy (st/special m v-fs))
+            regex (Str::copy (Vec::at (.literals pg) (.a sep)))
+            :else (eval-str! pg (mut m) sep-index))
+        (mut fields) (Vec::new [Value])]
+    (re/split! (mut (.patterns m)) (mut fields) text pattern regex false (mut (.err m)))
+    (st/clear-array! (mut m) id)
+    (let [count (len fields)]
+      (for i (range 0 count)
+        (let [x (replace! (mut (Vec::at-mut (mut fields) i)) (v/empty))]
+          (st/put-item! (mut m) id (st/number-key (+ 1 i)) x)))
+      (v/int-val count))))
+
+(defn length! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> Value)
+  (let [n (node pg index)]
+    (if (and (= (.op n) ident) (= (.tag (st/var m (.a n))) v/array-ref))
+        (v/int-val (Map::len (st/table m (.a n))))
+        (let [s
+                (if (= index 0)
+                    (do (st/rebuild! (mut m)) (Str::copy (.s (.record m))))
+                    (eval-str! pg (mut m) index))]
+          (v/int-val (tx/char-count s 0 (Str::len s) (.utf m)))))))
+
+(defn printf! [(m (mut Machine)) (args (ref (Vec Value)))] (-> Str)
+  (let [(mut s) (Str::new)]
+    (when (and (> (len args) 0) (not (st/stopped? m)))
+      (let [fmt (st/stringify m (Vec::at args 0))]
+        (v/format! (mut s) fmt args 1 (.s (Vec::at (.vars m) v-convfmt)) (.utf m) (mut (.err m)))))
+    s))
+
+(defn builtin! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> Value)
+  (let [args (.a n)
+        op (.op n)
+        first (arg pg args 0)
+        second (arg pg args 1)]
+    (cond
+      (= op fn-length) (length! pg (mut m) first)
+      (= op fn-rand) (v/num (st/random! (mut (.rng m))))
+      (= op fn-srand)
+      (let [seed (if (= first 0) (st/time-seed) (tx/as-int (eval-num! pg (mut m) first)))]
+        (v/int-val (st/reseed! (mut (.rng m)) seed)))
+      (= op fn-split) (split-array! pg (mut m) args)
+      (or (= op fn-sub) (= op fn-gsub)) (substitute! pg (mut m) n)
+      (= op fn-sprintf) (let [vs (values! pg (mut m) args)] (v/text (printf! (mut m) vs)))
+      (or (= op fn-int)
+          (= op fn-log)
+          (= op fn-exp)
+          (= op fn-sqrt)
+          (= op fn-sin)
+          (= op fn-cos)
+          (= op fn-atan2))
+      (let [x (eval-num! pg (mut m) first)]
+        (v/num (case op
+                 fn-int (v/integral-part x)
+                 fn-log (math/log x)
+                 fn-exp (math/exp x)
+                 fn-sqrt (math/sqrt x)
+                 fn-sin (math/sin x)
+                 fn-cos (math/cos x)
+                 (math/atan2 x (eval-num! pg (mut m) second)))))
+      :else
+      (let [s (if (= first 0) (Str::new) (eval-str! pg (mut m) first))]
+        (case op
+          fn-index
+            (let [needle (eval-str! pg (mut m) second)]
+              (v/int-val (tx/index-of s needle (.utf m))))
+          fn-substr
+            (let [start (tx/as-int (eval-num! pg (mut m) second))
+                  third (arg pg args 2)
+                  amount (if (= third 0) (Str::len s) (tx/as-int (eval-num! pg (mut m) third)))
+                  i (tx/char-index s 0 (if (<= start 1) 0 (- start 1)) (.utf m))
+                  j (tx/char-index s i amount (.utf m))]
+              (v/text (tx/part s i j)))
+          fn-match (v/int-val (matches! pg (mut m) s second true))
+          fn-toupper (v/text (tx/change-case s true (.utf m)))
+          fn-tolower (v/text (tx/change-case s false (.utf m)))
+          fn-close (v/int-val (stream/close! (mut m) s))
+          fn-fflush (v/int-val (stream/named-flush! (mut m) s))
+          fn-system (v/int-val (stream/system! (mut m) s))
+          (do (st/fail! (mut m) "invalid built-in") (v/empty)))))))
+
+(defn invoke! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> Value)
+  (block :result
+    (when (>= (.calls m) 128)
+      (st/fail! (mut m) "function call nesting limit")
+      (return-from :result (v/empty)))
+    (let [fn (Vec::at (.funcs pg) (.b n))
+          params (borrow (.params fn))
+          argc (len params)
+          (mut args) (.a n)
+          (mut bindings) (Vec::new [Value])
+          array-base (len (.arrays m))]
+      ;; Evaluate all actual parameters in the caller's environment.
+      (for i (range 0 argc)
+        (let [actual (.a (node pg args))
+              a (node pg actual)
+              formal (get params i)
+              value
+                (cond
+                  (= actual 0) (if (get (.array pg) formal) (st/allocate-array! (mut m)) (v/empty))
+                  (and (= (.op a) ident) (= (.tag (st/var m (.a a))) v/array-ref))
+                  (v/copy (st/var m (.a a)))
+                  :else (eval! pg (mut m) actual))]
+          (when (and (get (.array pg) formal) (!= (.tag value) v/array-ref))
+            (st/fail! (mut m) "cannot pass a scalar as an array parameter"))
+          (Vec::push! (mut bindings) value)
+          (set! args (.b (node pg args)))))
+      (when (and (!= args 0) (not (st/stopped? m)))
+        (io/write! 2
+                   (str-of "cawk: warning: function {} called with {} args, uses only {}\n"
+                           (Vec::at (.names pg) (.id fn))
+                           (list-size pg (.a n))
+                           argc))
+        (while (and (!= args 0) (not (st/stopped? m)))
+          (let [entry (node pg args)
+                x (node pg (.a entry))]
+            (unless (and (= (.op x) ident) (= (.tag (st/var m (.a x))) v/array-ref))
+              (eval! pg (mut m) (.a entry)))
+            (set! args (.b entry)))))
+      (when (st/stopped? m)
+        (while (> (len (.arrays m)) array-base) (Vec::pop! (mut (.arrays m))))
+        (return-from :result (v/empty)))
+      (for i (range 0 argc)
+        (let [value (replace! (mut (Vec::at-mut (mut bindings) i)) (v/empty))
+              prior (replace! (mut (Vec::at-mut (mut (.vars m)) (get params i))) value)]
+          (set! (mut bindings) i prior)))
+      (set! (.calls m) (+ (.calls m) 1))
+      (execute! pg (mut m) (.body fn))
+      (set! (.calls m) (- (.calls m) 1))
+      (for i (range 0 argc)
+        (let [prior (replace! (mut (Vec::at-mut (mut bindings) i)) (v/empty))]
+          (st/replace-var! (mut m) (get params i) prior)))
+      (while (> (len (.arrays m)) array-base) (Vec::pop! (mut (.arrays m))))
+      (if (= (.flow m) k-return)
+          (do (set! (.flow m) 0) (replace! (mut (.result m)) (v/empty)))
+          (v/empty)))))
+
+(defn eval-node! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> Value)
+  (let [n (node pg index)
+        op (.op n)
+        a (.a n)
+        b (.b n)]
+    (cond
+      (= op 0) (v/empty)
+      (= op numeric) (v/num (get (.numbers pg) a))
+      (= op quoted) (v/text (Str::copy (Vec::at (.literals pg) a)))
+      (= op ident) (st/variable! (mut m) a)
+      (= op 36) (let [id (tx/as-int (eval-num! pg (mut m) a))] (st/field! (mut m) id))
+      (= op subscript) (let [place (place! pg (mut m) index)] (st/fetch! (mut m) place))
+      (= op regexp)
+      (do
+        (st/rebuild! (mut m))
+        (let [id (get (.literals (.patterns m)) a)
+              hit
+                (re/search! (mut (.patterns m))
+                            id
+                            (.s (.record m))
+                            0
+                            (Str::len (.s (.record m)))
+                            0
+                            (mut (.err m)))]
+          (v/flag (>= (.start hit) 0))))
+      (or (= op 126) (= op nomatch))
+      (let [s (eval-str! pg (mut m) a)
+            found (> (matches! pg (mut m) s b false) 0)]
+        (v/flag (if (= op nomatch) (not found) found)))
+      (= op k-in)
+      (let [key (node pg a)
+            s (if (= (.op key) tuple) (key! pg (mut m) (.a key)) (eval-str! pg (mut m) a))]
+        (v/flag (Map::has? (st/table m b) s)))
+      (= op k-getline) (get-line! pg (mut m) n)
+      (= op invoke) (invoke! pg (mut m) n)
+      (>= op fn-length) (builtin! pg (mut m) n)
+      (assign-op? op) (assign! pg (mut m) n)
+      (or (= op inc) (= op dec) (= op post-inc) (= op post-dec)) (increment! pg (mut m) n)
+      (= op 33) (v/flag (not (test! pg (mut m) a)))
+      (= op unary-plus) (v/num (eval-num! pg (mut m) a))
+      (= op unary-minus) (v/num (- 0.0 (eval-num! pg (mut m) a)))
+      (= op 63) (let [which (if (test! pg (mut m) a) b (.c n))] (eval! pg (mut m) which))
+      (= op logical-and) (v/flag (and (test! pg (mut m) a) (test! pg (mut m) b)))
+      (= op logical-or) (v/flag (or (test! pg (mut m) a) (test! pg (mut m) b)))
+      (= op concat-op)
+      (let [(mut lhs) (eval-str! pg (mut m) a)
+            rhs (eval! pg (mut m) b)]
+        (v/append-value! (mut lhs) rhs (st/special m v-convfmt) (.utf m))
+        (v/text lhs))
+      (comparison? op)
+      (let [lhs (eval! pg (mut m) a)
+            rhs (eval! pg (mut m) b)]
+        (v/flag (v/compare op lhs rhs (st/special m v-convfmt) (.utf m))))
+      (= op tuple) (do (st/fail! (mut m) "parenthesized list outside array test") (v/empty))
+      :else
+      (let [lhs (eval-num! pg (mut m) a)
+            rhs (eval-num! pg (mut m) b)]
+        (v/num (v/arithmetic! (mut (.err m)) op lhs rhs))))))
+
+(defn eval! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> Value)
+  (cond
+    (st/stopped? m) (v/empty)
+    (>= (.depth m) 384) (do (st/fail! (mut m) "evaluation nesting limit") (v/empty))
+    :else
+    (do
+      (set! (.depth m) (+ 1 (.depth m)))
+      (let [result (eval-node! pg (mut m) index)]
+        (set! (.depth m) (- (.depth m) 1))
+        (when (and (st/failed? m) (= (.error-node m) 0))
+          (set! (.error-node m) index))
+        result))))
+
+;;; A printf with just a format argument is common in character-at-a-time
+;;; output. Preserve %% and trailing %, with the full formatter handling
+;;; conversion diagnostics for any other use of %.
+(defn only-format! [(pg (ref Program)) (m (mut Machine)) (expr i64)] (-> void)
+  (let [value (eval! pg (mut m) expr)]
+    (unless (st/stopped? m)
+      (cond
+        (= (.tag value) v/number)
+        (v/append-value! (mut (.out m)) value (.s (Vec::at (.vars m) v-convfmt)) (.utf m))
+        (= (io/find-byte (.s value) 0 (Str::len (.s value)) 37) (Str::len (.s value)))
+        (io/append! (mut (.out m)) (.s value) 0 (Str::len (.s value)))
+        (io/eq? (.s value) "%%") (Str::push! (mut (.out m)) 37)
+        :else
+        (let [(mut s) (Str::new)
+              args (Vec::new [Value])]
+          (v/format! (mut s)
+                     (.s value)
+                     args
+                     0
+                     (.s (Vec::at (.vars m) v-convfmt))
+                     (.utf m)
+                     (mut (.err m)))
+          (unless (st/failed? m) (Str::append! (mut (.out m)) s))))
+      (stream/maybe-flush! (mut m)))))
+
+(defn print! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> void)
+  (let [args (values! pg (mut m) (.a n))
+        (mut out) (if (= (.op n) k-printf) (printf! (mut m) args) (Str::new))]
+    (when (= (.op n) k-print)
+      (if (= (len args) 0)
+          (do
+            (st/rebuild! (mut m))
+            (v/append-value! (mut out) (.record m) (st/special m v-ofmt) (.utf m)))
+          (for i (range 0 (len args))
+            (when (> i 0) (Str::append! (mut out) (st/special m v-ofs)))
+            (v/append-value! (mut out) (Vec::at args i) (st/special m v-ofmt) (.utf m))))
+      (Str::append! (mut out) (st/special m v-ors)))
+    (unless (st/stopped? m)
+      (if (= (.b n) 0)
+          (do (io/append! (mut (.out m)) out 0 (Str::len out)) (stream/maybe-flush! (mut m)))
+          (let [path (eval-str! pg (mut m) (.c n))]
+            (unless (st/stopped? m) (stream/redirect! (mut m) (.b n) path out)))))))
+
+;;; An expression statement discards its result. A direct update of a user
+;;; scalar need not construct the old and new AWK values or an lvalue key.
+(defn effect! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> void)
+  (block :done
+    (let [n (node pg index)
+          op (.op n)]
+      (when (or (= op inc) (= op dec) (= op post-inc) (= op post-dec) (assign-op? op))
+        (let [target (node pg (.a n))
+              slot (.a target)]
+          (when (and (= (.op target) ident)
+                     (>= slot user-slot)
+                     (not (get (.array pg) slot))
+                     (!= (.tag (st/var m slot)) v/array-ref))
+            (cond
+              (= op 61)
+              (let [x (eval! pg (mut m) (.b n))]
+                (unless (st/stopped? m) (st/replace-var! (mut m) slot x)))
+              (assign-op? op)
+              (let [rhs (eval-num! pg (mut m) (.b n))
+                    old (v/as-num (st/var m slot))
+                    x (v/arithmetic! (mut (.err m)) op old rhs)]
+                (unless (st/stopped? m) (st/replace-var! (mut m) slot (v/num x))))
+              :else
+              (let [old (v/as-num (st/var m slot))]
+                (st/replace-var! (mut m)
+                                 slot
+                                 (v/num (if (or (= op inc) (= op post-inc))
+                                            (+ old 1.0)
+                                            (- old 1.0))))))
+            (return-from :done 0))))
+      (eval! pg (mut m) index))
+    0))
+
+(defn stop-loop? [(m (mut Machine))] (-> bool)
+  (cond
+    (= (.flow m) k-break) (do (set! (.flow m) 0) true)
+    (= (.flow m) k-continue) (do (set! (.flow m) 0) false)
+    :else (st/stopped? m)))
+
+(defn loop! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> void)
+  (let [counted (= (.op n) k-for)
+        post (= (.op n) k-do)
+        test (if counted (.b n) (.a n))
+        body (if counted (.d n) (.b n))]
+    (when (and counted (!= (.a n) 0)) (eval! pg (mut m) (.a n)))
+    (while (not (st/stopped? m))
+      (unless (or post (= test 0) (test! pg (mut m) test)) (break))
+      (execute! pg (mut m) body)
+      (when (stop-loop? (mut m)) (break))
+      (when (and counted (!= (.c n) 0)) (effect! pg (mut m) (.c n)))
+      (when (and post (not (test! pg (mut m) test))) (break)))))
+
+(defn keys [(a (ref (Map Str Value)))] (-> (Vec Str))
+  (let [(mut names) (Vec::new [Str])
+        (mut cursor) (Map::first a)]
+    (while (>= cursor 0)
+      (Vec::push! (mut names) (Str::copy (Map::key-at a cursor)))
+      (set! cursor (Map::next a cursor)))
+    names))
+
+(defn each-key! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> void)
+  (let [names (keys (st/table m (.b n)))
+        slot (.a (node pg (.a n)))]
+    (for i (range 0 (len names))
+      (let [name (Vec::at names i)]
+        (when (Map::has? (st/table m (.b n)) name)
+          (st/set-variable! (mut m) slot (v/input (Str::copy name)))
+          (execute! pg (mut m) (.c n))
+          (when (stop-loop? (mut m)) (break)))))))
+
+(defn execute! [(pg (ref Program)) (m (mut Machine)) (index i64)] (-> void)
+  (when (and (!= index 0) (not (st/stopped? m)))
+    (let [n (node pg index)
+          op (.op n)]
+      (cond
+        (= op link)
+        (let [(mut at) index]
+          (while (and (!= at 0) (not (st/stopped? m)))
+            (let [item (node pg at)]
+              (execute! pg (mut m) (.a item))
+              (set! at (.b item)))))
+        (= op expr-stmt) (effect! pg (mut m) (.a n))
+        (and (= op k-printf) (= (.b n) 0) (= (.b (node pg (.a n))) 0))
+        (only-format! pg (mut m) (.a (node pg (.a n))))
+        (or (= op k-print) (= op k-printf)) (print! pg (mut m) n)
+        (= op k-if)
+        (let [yes (test! pg (mut m) (.a n))]
+          (execute! pg (mut m) (if yes (.b n) (.c n))))
+        (or (= op k-while) (= op k-do) (= op k-for))
+        (unless (and (= op k-for) (num/run! (mut (.numeric m)) index (mut (.vars m)) (mut (.err m))))
+          (loop! pg (mut m) n))
+        (= op for-in) (each-key! pg (mut m) n)
+        (= op k-delete)
+        (if (= (.b n) 0)
+            (st/clear-array! (mut m) (.a n))
+            (let [key (key! pg (mut m) (.b n))]
+              (Map::remove! (mut (st/table-mut (mut m) (.a n))) key)))
+        (= op k-return)
+        (let [value (eval! pg (mut m) (.a n))]
+          (unless (st/stopped? m)
+            (set! (.result m) value)
+            (set! (.flow m) k-return)))
+        (= op k-exit)
+        (do
+          (when (!= (.a n) 0)
+            (let [status (tx/as-int (eval-num! pg (mut m) (.a n)))]
+              (set! (.status m) (& status 255))))
+          (set! (.flow m) k-exit))
+        :else (set! (.flow m) op))
+      (when (and (st/failed? m) (= (.error-node m) 0))
+        (set! (.error-node m) index)))))
+
+(defn run-rules! [(pg (ref Program)) (m (mut Machine))] (-> void)
+  (for i (range 0 (len (.rules pg)))
+    (let [rule (get (.rules pg) i)
+          active (or (= (.start rule) 0) (get (.ranges m) i) (test! pg (mut m) (.start rule)))]
+      (when active
+        (when (!= (.stop rule) 0)
+          (let [last (test! pg (mut m) (.stop rule))]
+            (set! (mut (.ranges m)) i (not last))))
+        (execute! pg (mut m) (.body rule))))
+    (when (st/stopped? m) (break)))
+  (when (= (.flow m) k-nextfile) (stream/next-file! (mut m)) (set! (.flow m) 0))
+  (when (= (.flow m) k-next) (set! (.flow m) 0)))
+
+(defn actions! [(pg (ref Program)) (m (mut Machine)) (actions (ref (Vec i64)))] (-> void)
+  (for i (range 0 (len actions))
+    (execute! pg (mut m) (get actions i))
+    (when (or (= (.flow m) k-next) (= (.flow m) k-nextfile))
+      (st/fail! (mut m) "next or nextfile outside input processing"))
+    (when (st/stopped? m) (break))))
+
+(defn process! [(pg (ref Program)) (m (mut Machine)) (optimize bool)] (-> void)
+  (when optimize (num/prepare! (mut (.numeric m)) pg))
+  (actions! pg (mut m) (.begin pg))
+  (let [input (or (> (len (.rules pg)) 0) (> (len (.end pg)) 0))
+        done (and input optimize (fast/run! pg (mut m)))]
+    (when (and input (not done))
+      (while (not (st/stopped? m))
+        (let [record (stream/main-record! pg (mut m))]
+          (unless (= (.status record) 1) (break))
+          (st/new-record! (mut m) (v/input (.line record)))
+          (run-rules! pg (mut m)))))
+    (when (= (.flow m) k-exit) (set! (.flow m) 0))
+    (unless (or done (st/failed? m)) (actions! pg (mut m) (.end pg)))
+    (stream/flush! (mut m))))

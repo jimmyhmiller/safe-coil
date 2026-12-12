@@ -46,7 +46,7 @@
   (match τ
     ['int "i64"]
     ['unit "i64"]
-    [`(box ,σ) (format "(Box ~a)" (coil-type σ))]
+    [`(box ,σ) (format "(ModelCell ~a)" (coil-type σ))]
     ['arena "Arena"]
     [`(abox ,σ) (format "(BoxIn ~a ArenaRef)" (coil-type σ))]
     [`(ptr ,σ) (format "(ptr ~a)" (coil-type σ))]
@@ -205,7 +205,7 @@
   (match p
     [(? symbol? x) (var-name x)]
     [`(* ,q) (match (place-type Σ Γ q)
-               [`(box ,_) (format "(Box::get ~a)" (shared-place Σ Γ q))]
+               [`(box ,_) (format "(ModelCell::get ~a)" (shared-place Σ Γ q))]
                [`(abox ,_) (format "(BoxIn::get ~a)" (shared-place Σ Γ q))]
                [_ (shared-place Σ Γ q)])]
     [`(: ,q ,fld)
@@ -220,7 +220,7 @@
   (match p
     [(? symbol? x) (var-name x)]
     [`(* ,q) (match (place-type Σ Γ q)
-               [`(box ,_) (format "(Box::get-mut (mut ~a))" (written-place Σ Γ q))]
+               [`(box ,_) (format "(ModelCell::get-mut (mut ~a))" (written-place Σ Γ q))]
                [`(abox ,_) (format "(BoxIn::get-mut (mut ~a))" (written-place Σ Γ q))]
                [_ (written-place Σ Γ q)])]
     [`(: ,q ,fld)
@@ -281,8 +281,11 @@
         [(view? τ) (if (moved-view? Σ τ)
                        (format "(drop-~a ~a)" (view-name (cadr τ)) (value Σ Γ e))
                        (value Σ Γ e))]
-        ;; a closure that borrows is a view of its own, moved: it has a function to take it
-        [(closure? τ) (format "(drop-~a ~a)" (coil-type τ) (value Σ Γ e))]
+        ;; A discarded read of a shared closure keeps the original usable.
+        ;; Only an exclusive closure must be consumed here.
+        [(closure? τ) (if (exclusive? Σ τ)
+                          (format "(drop-~a ~a)" (coil-type τ) (value Σ Γ e))
+                          (value Σ Γ e))]
         [else (format "(move ~a)" (value Σ Γ e))]))
 
 ;; e, whose type is a shared reference
@@ -307,18 +310,24 @@
     ['unit "0"]
     [(? place? p)
      (cond [(moved-out-of-box? Σ Γ p)
-            ;; the box is given up for what it holds, an owner a load would copy
-            (format "(Box::into ~a)" (plain Σ Γ (cadr p)))]
+            ;; Move the payload alone. A later assignment can refill it.
+            (format "(Box::into (.payload ~a))" (written-place Σ Γ (cadr p)))]
+           ;; An owner behind an exclusive parameter can be taken if it
+           ;; is restored on all exits. A raw load would duplicate it.
+           [(match p
+              [`(* ,q) (and (mut? (place-type Σ Γ q)) (not (copy? Σ (place-type Σ Γ p))))]
+              [_ #f])
+            (format "(move ~a)" (written-place Σ Γ (cadr p)))]
            [(behind-reference? Σ Γ p)
             (format "(primitive/load ~a)" (shared-place Σ Γ p))]
            [else (shared-place Σ Γ p)])]
     [_ (compound Σ Γ e)]))
 
-;; is p `(* q)`, an owner read out of a box that q owns, not one behind a reference?
+;; Does p name an owner inside a box? Coil checks whether it may move.
 (define (moved-out-of-box? Σ Γ p)
   (match p
     [`(* ,q) (match (place-type Σ Γ q)
-               [`(box ,τ) (and (not (copy? Σ τ)) (not (behind-reference? Σ Γ q)))]
+               [`(box ,τ) (not (copy? Σ τ))]
                [_ #f])]
     [_ #f]))
 
@@ -390,10 +399,10 @@
      (match (type-of Σ Γ e1)
        [`(fno () ,σ) (format "(spawn (~a-call-once ~a))" (closure-name '() σ) (plain Σ Γ e1))]
        [_ (bail "an ill-typed program")])]
-    [`(box ,e1) (format "(Box::new ~a)" (plain Σ Γ e1))]
+    [`(box ,e1) (format "(ModelCell::new ~a)" (plain Σ Γ e1))]
     [`(unbox ,e1) (match (type-of Σ Γ e1)
                     [`(abox ,_) (format "(BoxIn::into ~a)" (plain Σ Γ e1))]
-                    [_ (format "(Box::into ~a)" (plain Σ Γ e1))])]
+                    [_ (format "(ModelCell::into ~a)" (plain Σ Γ e1))])]
     ['(arena-new) "(Arena::new)"]
     [`(destroy ,e1) (unit-after (format "(destroy ~a)" (plain Σ Γ e1)))]
     [`(abox ,p ,e1) (format "(BoxIn::in-arena [~a] ~a ~a)"
@@ -410,6 +419,8 @@
           (format "(set! ~a ~a)" (var-name p) (plain Σ Γ e1))
           (match p
             [`(: ,_ ,_) (format "(set! ~a ~a)" (written-place Σ Γ p) (plain Σ Γ e1))]
+            [`(* ,q) #:when (moved-out-of-box? Σ Γ p)
+             (format "(set! (.payload ~a) (Box::new ~a))" (written-place Σ Γ q) (plain Σ Γ e1))]
             ;; an out parameter's place holds nothing yet: it is assigned, not lent
             [`(* ,(? symbol? x)) #:when (match (lookup Γ x) [`(out ,_) #t] [_ #f])
              (format "(set! ~a ~a)" (var-name x) (plain Σ Γ e1))]
@@ -688,6 +699,22 @@
           found)))
     (if (equal? more found) found (loop more))))
 
+;; In the model a box and its contents have distinct move paths. Reading
+;; an owner through * leaves a hole. Unboxing instead consumes the box.
+;; A field gives Coil both paths and lets its own partial-move and drop
+;; checks handle branches and restoration through exclusive parameters.
+(define model-cell
+  #<<END
+(defstruct ModelCell [T] [(payload (Box T))])
+(impl [T] (ModelCell T)
+  (new [(v T)] (-> (ModelCell T)) (ModelCell :payload (Box::new v)))
+  (get [(b (ref (ModelCell T)))] (-> (ref T)) (Box::get (.payload b)))
+  (get-mut [(b (mut (ModelCell T)))] (-> (mut T)) (Box::get-mut (mut (.payload b))))
+  (into [(b (ModelCell T))] (-> T) (Box::into (.payload b))))
+
+END
+  )
+
 ;; A declaration nothing in the program uses may be left out: a view that is
 ;; only declared, a function that is never called.
 (define (program->coil prog name)
@@ -722,6 +749,7 @@
              "(import \"safe.par\" :use [par])\n"
              "(import \"safe.thread\" :use [spawn Task])\n"
              "(import \"safe.fn\" :use [deffn lambda lambda-own lambda-once])\n"
+             model-cell
              closure-text
              decl-text
              main-text)

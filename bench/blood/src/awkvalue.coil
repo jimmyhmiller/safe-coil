@@ -1,0 +1,195 @@
+;;; AWK's uninitialized scalar is simultaneously zero and the empty string.
+;;; A number from text input retains both its spelling and its numeric value.
+;;; An explicitly quoted string remains a string in comparison and truth tests.
+(module race.awkvalue)
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "coil.math" :as math)
+(import "race.io" :as io)
+(import "race.awkparse" :as p)
+(import "race.awktext" :as tx)
+(import "race.awkformat" :as fmt)
+
+(const vacant 0)
+
+(const number 1)
+
+(const string 2)
+
+(const strnum 3)
+
+(const array-ref 4)
+
+(defstruct Value [(tag i64) (num f64) (s Str)])
+
+(defn empty [] (-> Value)
+  (Value
+    :tag vacant
+    :num 0.0
+    :s (Str::new)))
+
+(defn num [(x f64)] (-> Value)
+  (Value
+    :tag number
+    :num x
+    :s (Str::new)))
+
+(defn int-val [(x i64)] (-> Value)
+  (num (cast f64 x)))
+
+(defn flag [(ok bool)] (-> Value)
+  (num (if ok 1.0 0.0)))
+
+(defn text [(s Str)] (-> Value)
+  (Value
+    :tag string
+    :num 0.0
+    :s s))
+
+(defn array-at [(index i64)] (-> Value)
+  (Value
+    :tag array-ref
+    :num (cast f64 index)
+    :s (Str::new)))
+
+(defn input [(s Str)] (-> Value)
+  (let [end (Str::len s)
+        x (tx/scan-number s 0 end)
+        tag (if (tx/numeric? s 0 end (.end x)) strnum string)]
+    (Value
+      :tag tag
+      :num (.number x)
+      :s s)))
+
+(defn copy [(v (ref Value))] (-> Value)
+  (Value
+    :tag (.tag v)
+    :num (.num v)
+    :s (Str::copy (.s v))))
+
+(defn as-num [(v (ref Value))] (-> f64)
+  (if (= (.tag v) string) (.number (tx/scan-number (.s v) 0 (Str::len (.s v)))) (.num v)))
+
+(defn as-int [(v (ref Value))] (-> i64)
+  (tx/as-int (as-num v)))
+
+;;; AWK int() returns ordinary zero even for a negative fraction.
+(defn integral-part :inline (Always) [(x f64)] (-> f64)
+  (let [n (math/trunc x)] (if (= n 0.0) 0.0 n)))
+
+(defn truth [(v (ref Value))] (-> bool)
+  (if (= (.tag v) string) (> (Str::len (.s v)) 0) (!= (.num v) 0.0)))
+
+(defn append-value! [(s (mut Str)) (v (ref Value)) (fmt (ref Str)) (utf bool)] (-> void)
+  (if (= (.tag v) number)
+      (fmt/add-default! (mut s) (.num v) fmt utf)
+      (Str::append! (mut s) (.s v))))
+
+(defn as-str [(v (ref Value)) (format (ref Str)) (utf bool)] (-> Str)
+  (let [(mut s) (Str::new)]
+    (append-value! (mut s) v format utf)
+    s))
+
+(defn relation :inline (Always) [(op i64) (a f64) (b f64)] (-> bool)
+  (case op 60 (< a b) 62 (> a b) p/le (<= a b) p/ge (>= a b) p/eq (= a b) (!= a b)))
+
+(defn compare [(op i64) (a (ref Value)) (b (ref Value)) (format (ref Str)) (utf bool)] (-> bool)
+  (if (or (= (.tag a) string) (= (.tag b) string))
+      (let [d
+              (cond
+                (= (.tag a) number) (tx/cmp (as-str a format utf) (.s b))
+                (= (.tag b) number) (tx/cmp (.s a) (as-str b format utf))
+                :else (tx/cmp (.s a) (.s b)))]
+        (relation op (cast f64 d) 0.0))
+      (relation op (.num a) (.num b))))
+
+(defn problem! [(err (mut Str)) (message (slice u8))] (-> void)
+  (when (= (Str::len err) 0) (Str::push-text! (mut err) message)))
+
+;;; Binary long division avoids overflow and retains the low bits even when
+;;; the quotient of two finite values is outside the representable range.
+(defn remainder [(a f64) (b f64)] (-> f64)
+  (let [(mut x) (math/abs a)
+        y (math/abs b)]
+    (cond
+      (or (not (fmt/finite? x)) (!= y y)) (/ 0.0 0.0)
+      (< x y) a
+      (and (< x 9007199254740992.0) (= x (math/trunc x)) (= y (math/trunc y)))
+      (math/copysign (cast f64 (% (cast i64 a) (cast i64 b))) a)
+      :else
+      (let [(mut d) y]
+        (while (<= d (- x d)) (set! d (* d 2.0)))
+        (while (>= d y)
+          (when (>= x d) (set! x (- x d)))
+          (set! d (/ d 2.0)))
+        (math/copysign x a)))))
+
+(defn arithmetic! [(err (mut Str)) (op i64) (a f64) (b f64)] (-> f64)
+  (cond
+    (or (= op 43) (= op p/add-eq)) (+ a b)
+    (or (= op 45) (= op p/sub-eq)) (- a b)
+    (or (= op 42) (= op p/mul-eq)) (* a b)
+    (or (= op 94) (= op p/pow-eq)) (math/pow a b)
+    (= b 0.0) (do (problem! (mut err) "division by zero") 0.0)
+    (or (= op 47) (= op p/div-eq)) (/ a b)
+    :else (remainder a b)))
+
+(defn char-text [(v (ref Value)) (utf bool)] (-> Str)
+  (if (= (.tag v) string)
+      (tx/part (.s v) 0 (tx/char-index (.s v) 0 1 utf))
+      (fmt/char-number (as-num v) utf)))
+
+(defn add-conversion! [(out (mut Str))
+                       (v (ref Value))
+                       (f fmt/Spec)
+                       (conv (ref Str))
+                       (utf bool)
+                       (err (mut Str))] (-> void)
+  (cond
+    (= (.verb f) 115)
+    (if (= (.tag v) number)
+        (fmt/add-text! (mut out) (as-str v conv utf) f utf)
+        (fmt/add-text! (mut out) (.s v) f utf))
+    (= (.verb f) 99) (fmt/add-text! (mut out) (char-text v utf) f utf)
+    (fmt/numeric-verb? (.verb f)) (fmt/add-number! (mut out) (as-num v) f)
+    :else (problem! (mut err) "bad printf format")))
+
+;;; A common formatter for printf and sprintf. Arguments have already been
+;;; evaluated in source order, including expressions with side effects.
+(defn format! [(out (mut Str))
+               (format (ref Str))
+               (args (ref (Vec Value)))
+               (first i64)
+               (conv (ref Str))
+               (utf bool)
+               (err (mut Str))] (-> void)
+  (let [(mut i) 0
+        (mut arg) first
+        n (Str::len format)]
+    (while (< i n)
+      (let [mark (io/find-byte format i n 37)]
+        (io/append! (mut out) format i mark)
+        (when (= mark n) (break))
+        (if (or (= (+ mark 1) n) (= (tx/byte-at format (+ mark 1)) 37))
+            (do (Str::push! (mut out) 37) (set! i (+ mark 2)))
+            (let [(mut f) (fmt/spec format (+ mark 1))]
+              (when (< (.verb f) 0) (io/append! (mut out) format mark n) (break))
+              (set! i (.end f))
+              (when (= (.width f) fmt/star)
+                (when (>= arg (len args)) (problem! (mut err) "not enough arguments to printf") (break))
+                (let [n (as-int (Vec::at args arg))]
+                  (when (< n 0) (set! (.left f) true))
+                  (set! (.width f)
+                        (if (< n (- fmt/max-width)) (+ fmt/max-width 1) (if (< n 0) (- n) n))))
+                (set! arg (+ arg 1)))
+              (when (= (.prec f) fmt/star)
+                (when (>= arg (len args)) (problem! (mut err) "not enough arguments to printf") (break))
+                (set! (.prec f) (math/max -1 (as-int (Vec::at args arg))))
+                (set! arg (+ arg 1)))
+              (when (or (> (.width f) fmt/max-width) (> (.prec f) fmt/max-width))
+                (problem! (mut err) "printf width or precision too large")
+                (break))
+              (when (>= arg (len args)) (problem! (mut err) "not enough arguments to printf") (break))
+              (add-conversion! (mut out) (Vec::at args arg) f conv utf (mut err))
+              (when (!= (Str::len err) 0) (break))
+              (set! arg (+ arg 1))))))))

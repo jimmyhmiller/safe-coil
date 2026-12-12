@@ -1,0 +1,174 @@
+;;; Ranked results. The common top-N query retains at most N candidates
+;;; of each kind. A worst-first heap makes the cost of rejecting a small
+;;; row independent of how many entries have already been visited.
+(module race.durank)
+(import "coil.primitive" :as p)
+
+(export View Selection Extension Extensions select extensions visible? better? value)
+
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.map" :use [Map each-entry])
+(import "safe.core" :use [borrow])
+(import "race.entry" :as ent :use [Folder])
+(import "race.options" :as opt)
+(import "race.io" :as io)
+(import "race.order" :as order :use [Indexed])
+(import "race.duargs" :use [Options BySize ByName ByCount])
+(import "race.dutree" :as tree :use [Tree Node node bytes])
+
+(defstruct View [(tree Tree) (sort i64) (apparent bool)])
+
+(defstruct Selection
+  [(dirs (Vec i64) :default (Vec::new [i64]))
+   (files (Vec i64) :default (Vec::new [i64]))
+   (entries (Vec i64) :default (Vec::new [i64]))
+   (total i64 :default 0)])
+
+(defn value :inline (Always) [(v (ref View)) (id i64)] (-> i64)
+  (bytes (node (.tree v) id) (.apparent v)))
+
+(defn compare [(v (ref View)) (i i64) (j i64)] (-> i64)
+  (block
+    :answer
+      (let [t (borrow (.tree v))
+            a (node t i)
+            b (node t j)]
+        (when (= (.sort v) ByName)
+          (return-from :answer (tree/compare-path t i j)))
+        (let [x (if (= (.sort v) ByCount) (.items a) (bytes a (.apparent v)))
+              y (if (= (.sort v) ByCount) (.items b) (bytes b (.apparent v)))]
+          (when (!= x y) (return-from :answer (if (> x y) -1 1))))
+        (let [c (tree/compare-name t i j)]
+          (when (!= c 0) (return-from :answer c))
+          (let [x (tree/path t i)
+                y (tree/path t j)]
+            (if (= (Str::len x) (Str::len y))
+                (ent/compare x y)
+                (- (Str::len x) (Str::len y))))))))
+
+(impl Indexed View
+  (compare-index [(v (ref View)) (i i64) (j i64)] (-> i64)
+    (compare v i j)))
+
+(defn better? :inline (Always) [(v (ref View)) (a i64) (b i64)] (-> bool)
+  (< (compare v a b) 0))
+
+(defn offer! [(v (ref View)) (heap (mut (Vec i64))) (id i64) (max i64)] (-> void)
+  (let [n (Vec::len heap)]
+    (cond
+      (< n max)
+      (do
+        (Vec::push! (mut heap) id)
+        (when (< max 9223372036854775807)
+          (let [(mut child) n]
+            (while (> child 0)
+              (let [parent (/ (- child 1) 2)
+                    other (p/load (Vec::at heap parent))]
+                (unless (better? v other id) (break))
+                (set! (mut (Vec::at-mut (mut heap) child)) other)
+                (set! child parent)))
+            (set! (mut (Vec::at-mut (mut heap) child)) id))))
+      (and (> n 0) (better? v id (Vec::at heap 0)))
+      (let [(mut parent) 0]
+        (loop (let [a (+ 1 (* parent 2))
+                    b (+ a 1)]
+                (when (>= a n) (break))
+                (let [child (if (and (< b n) (better? v (Vec::at heap a) (Vec::at heap b))) b a)
+                      other (p/load (Vec::at heap child))]
+                  (unless (better? v id other) (break))
+                  (set! (mut (Vec::at-mut (mut heap) parent)) other)
+                  (set! parent child))))
+        (set! (mut (Vec::at-mut (mut heap) parent)) id))
+      :else 0))
+  0)
+
+(defn visible? :inline (Always) [(n (ref Node)) (o (ref Options))] (-> bool)
+  (and (or (< (.depth o) 0) (<= (.depth n) (.depth o)))
+       (>= (bytes n (.apparent o)) (.threshold o))))
+
+(defn select [(v (ref View)) (o (ref Options))] (-> Selection)
+  (let [t (borrow (.tree v))
+        (mut r) (Selection)
+        split (or (.json o) (not (or (.flat o) (.paths o))))
+        fold (and split (not (.json o)) (< (.depth o) 0))
+        max (.top o)]
+    (when (> max 0)
+      (for w (range 0 (Vec::len (.parts t)))
+        (let [nodes (borrow (.nodes (Vec::at (.parts t) w)))]
+          (set! (.total r) (+ (.total r) (.omitted (Vec::at (.parts t) w))))
+          (for i (range 0 (Vec::len nodes))
+            (let [n (Vec::at nodes i)
+                  dir (= (.kind n) Folder)]
+              (when (or (< (.kind n) 0)
+                        (not (visible? n o))
+                        (and dir (or (< (.parent n) 0) (and fold (>= (.only n) 0)))))
+                (continue))
+              (set! (.total r) (+ (.total r) 1))
+              (let [id (tree/make-id w i)]
+                (cond
+                  (not split) (offer! v (mut (.entries r)) id max)
+                  dir (offer! v (mut (.dirs r)) id max)
+                  :else (offer! v (mut (.files r)) id max)))))))
+      (order/sort! v (mut (.dirs r)) false)
+      (order/sort! v (mut (.files r)) false)
+      (if (.json o)
+          (let [nd (Vec::len (.dirs r))
+                nf (Vec::len (.files r))
+                (mut i) 0
+                (mut j) 0]
+            (while (and (< (+ i j) max) (or (< i nd) (< j nf)))
+              (if (or (= j nf)
+                      (and (< i nd)
+                           (better? v
+                                    (Vec::at (.dirs r) i)
+                                    (Vec::at (.files r) j))))
+                  (do (Vec::push! (mut (.entries r)) (Vec::at (.dirs r) i)) (set! i (+ i 1)))
+                  (do (Vec::push! (mut (.entries r)) (Vec::at (.files r) j)) (set! j (+ j 1))))))
+          (order/sort! v (mut (.entries r)) false)))
+    r))
+
+(defstruct Count [(bytes i64) (count i64)])
+
+(defstruct Extension [(ext Str) (bytes i64) (count i64)])
+
+(defstruct Extensions [(rows (Vec Extension)) (order (Vec i64))])
+
+(impl Indexed Extensions
+  (compare-index [(v (ref Extensions)) (i i64) (j i64)] (-> i64)
+    (let [a (Vec::at (.rows v) i)
+          b (Vec::at (.rows v) j)]
+      (cond
+        (> (.bytes a) (.bytes b)) -1
+        (< (.bytes a) (.bytes b)) 1
+        :else (ent/compare (.ext a) (.ext b))))))
+
+(defn extensions [(v (ref View)) (o (ref Options))] (-> Extensions)
+  (let [t (borrow (.tree v))
+        (mut m) (Map::new [Str Count])
+        (mut result) (Extensions :rows (Vec::new [Extension]) :order (Vec::new [i64]))]
+    (for w (range 0 (Vec::len (.parts t)))
+      (let [p (Vec::at (.parts t) w)]
+        (for i (range 0 (Vec::len (.nodes p)))
+          (let [n (Vec::at (.nodes p) i)]
+            (when (or (<= (.kind n) 0) (= (.kind n) Folder)) (continue))
+            (let [at (io/find-last (.text p) (.base n) (.hi n) 46)
+                  ext
+                    (if (or (<= at (.base n)) (>= at (- (.hi n) 1)))
+                        (Str::from "(no ext)")
+                        (opt/lower (ent/copy-range (.text p) at (.hi n))))
+                  amount (bytes n (.apparent v))]
+              (if (Map::has? m ext)
+                  (let [c (Map::at-mut (mut m) ext)]
+                    (set! (.bytes c) (tree/sum-bytes (.bytes c) amount))
+                    (set! (.count c) (+ (.count c) 1)))
+                  (do (Map::insert! (mut m) ext (Count :bytes amount :count 1)) 0)))))))
+    (each-entry [ext c m]
+                (when (>= (.bytes c) (.threshold o))
+                  (Vec::push! (mut (.rows result))
+                              (Extension
+                                :ext (clone ext)
+                                :bytes (.bytes c)
+                                :count (.count c)))))
+    (set! (.order result) (order/indices result (Vec::len (.rows result)) false))
+    result))
