@@ -1,12 +1,14 @@
 ;;; Text that owns its bytes.
 (module safe.str)
-(export StrIn Str Text str-of str-push! parse-i64)
+(export StrIn Str Text str-of str-push! parse-i64 parse-decimal parse-integer)
 (import "coil.primitive" :as primitive)
 (import "coil.fmt" :use [Display Formatter display-fmt])
-(import "safe.core" :use [unsafe Each lend-mut])
+(import "coil.mem" :as mem)
+(import "coil.string" :use [Utf8Error])
+(import "safe.core" :use [unsafe Each lend-mut stop stop-range])
 (import "coil.io" :as io)
 (import "safe.alloc" :use [Alloc Heap])
-(import "safe.vec" :use [VecIn Slice])
+(import "safe.vec" :use [VecIn Slice SliceMut])
 
 ;;; A string of bytes, UTF-8 by convention, in memory from A: the heap (`Heap`)
 ;;; or a Lease. It owns them: they are given back with it. Text between quotes
@@ -18,6 +20,15 @@
   ;;; An empty string in memory from A.
   (new-in [(a A)] (-> (StrIn A))
     (StrIn :bytes (VecIn::new-in [u8 A] a)))
+
+  ;;; An initialized byte buffer. A short read into it leaves a valid suffix.
+  (zeroed-in [(a A) (n i64)] (-> (StrIn A))
+    (let [(mut s) (StrIn::new-in [A] a)]
+      (StrIn::reserve! (mut s) n)
+      (when (> n 0)
+        (unsafe (mem/zero (data (.items (.bytes s))) n))
+        (set! (.count (.bytes s)) n))
+      s))
 
   ;;; A copy of TEXT, in memory from A.
   (from-in [(a A) (text (slice u8))] (-> (StrIn A))
@@ -35,7 +46,14 @@
 
   ;;; Room for N more bytes before it grows.
   (reserve! [(s (mut (StrIn A))) (n i64)] (-> void)
+    (when (or (< n 0) (> (StrIn::len s) (- 4611686018427387903 n)))
+      (stop "string capacity overflow"))
     (VecIn::reserve! (mut (.bytes s)) n))
+
+  ;;; Keep a prefix without releasing the storage. Never grow the length.
+  (truncate! [(s (mut (StrIn A))) (n i64)] (-> void)
+    (when (or (< n 0) (> n (StrIn::len s))) (stop-range 0 n (StrIn::len s)))
+    (set! (.count (.bytes s)) n))
 
   ;;; Add one byte at the end.
   (push! [(s (mut (StrIn A))) (b u8)] (-> void)
@@ -58,11 +76,42 @@
   (slice [(s (ref (StrIn A))) (from i64) (to i64)] (-> (Slice u8))
     (VecIn::slice (field s bytes) from to))
 
+  ;;; Exclusive access to initialized bytes only.
+  (slice-mut [(s (mut (StrIn A))) (from i64) (to i64)] (-> (SliceMut u8))
+    (VecIn::slice-mut (mut (.bytes s)) from to))
+
+  ;;; The first matching byte in [lo, hi), or hi.
+  (find-byte [(s (ref (StrIn A))) (lo i64) (hi i64) (b u8)] (-> i64)
+    (when (or (< lo 0) (> lo hi) (> hi (StrIn::len s)))
+      (stop-range lo hi (StrIn::len s)))
+    (if (= lo hi)
+        hi
+        (unsafe
+          (let [p (data (.items (.bytes s)))
+                q (mem/find-byte (primitive/index p lo) b (- hi lo))]
+            (if (= (primitive/cast i64 q) 0) hi (- (primitive/cast i64 q) (primitive/cast i64 p)))))))
+
+  ;;; Validate only these bytes and keep the first error's byte offset.
+  (utf8-error [(s (ref (StrIn A)))] (-> (Option i64))
+    (unsafe
+      (match (String::from-utf8 (StrIn::raw s))
+        (Ok [_] (None [i64]))
+        (Err [bad] (Some (Utf8Error::offset bad))))))
+
+  (eq-text? [(s (ref (StrIn A))) (text (slice u8))] (-> bool)
+    (unsafe (and (= (StrIn::len s) (len text))
+                 (mem/eql (data (.items (.bytes s))) (data text) (len text)))))
+
   ;;; Add a copy of the bytes PART covers at the end.
   (push-slice! [(s (mut (StrIn A))) (part (ref (Slice u8)))] (-> void)
-    (StrIn::reserve! (mut s) (Slice::len part))
-    (for i (range 0 (Slice::len part))
-      (StrIn::push! (mut s) (primitive/load (Slice::at part i)))))
+    (let [n (Slice::len part)
+          at (StrIn::len s)]
+      (when (> n 0)
+        (StrIn::reserve! (mut s) n)
+        ; The exclusive loan of s rules out overlap with part.
+        (unsafe (mem/copy (primitive/index (data (.items (.bytes s))) at) (.items part) n))
+        (set! (.count (.bytes s)) (+ at n))))
+    0)
 
   ;;; Add N in decimal at the end.
   (push-int! [(s (mut (StrIn A))) (n i64)] (-> void)
@@ -225,22 +274,60 @@
        (str-push! (mut ~out) ~format ~@args)
        ~out)))
 
+(defn digit [(b u8)] (-> i64)
+  (cond
+    (and (>= b #\0) (<= b #\9)) (- (cast i64 b) 48)
+    (and (>= b #\a) (<= b #\f)) (- (cast i64 b) 87)
+    (and (>= b #\A) (<= b #\F)) (- (cast i64 b) 55)
+    :else -1))
+
+(defn radix [(A Alloc)] [(s (ref (StrIn A))) (i i64)] (-> i64)
+  (if (and (< (+ i 1) (StrIn::len s)) (= (StrIn::byte s i) #\0))
+      (case (StrIn::byte s (+ i 1))
+        #\x 16
+        #\X 16
+        #\o 8
+        #\O 8
+        #\b 2
+        #\B 2
+        10)
+      10))
+
+;;; Accumulate a negative number so the least i64 is representable.
+(defn parse-number [(A Alloc)] [(s (ref (StrIn A))) (literal bool)] (-> (Option i64))
+  (block :parsed
+    (when (= (StrIn::len s) 0) (return-from :parsed (None [i64])))
+    (let [first (StrIn::byte s 0)
+          neg (= first #\-)
+          start (if (or neg (= first #\+)) 1 0)
+          base (if literal (radix s start) 10)
+          ; Check each digit before doing the arithmetic. In particular
+          ; there is no positive intermediate for the least signed i64.
+          minimum (if neg -9223372036854775808 -9223372036854775807)
+          cutoff (/ minimum base)
+          last-digit (- 0 (% minimum base))
+          (mut need-digit) true
+          (mut n) 0]
+      (for i (range (if (= base 10) start (+ start 2)) (StrIn::len s))
+        (let [b (StrIn::byte s i)]
+          (if (and literal (= b #\_) (not need-digit))
+              (set! need-digit true)
+              (let [d (digit b)]
+                (when (or (< d 0) (>= d base) (< n cutoff) (and (= n cutoff) (> d last-digit)))
+                  (return-from :parsed (None [i64])))
+                (set! n (- (* n base) d))
+                (set! need-digit false)))))
+      (if need-digit (None [i64]) (Some (if neg n (- 0 n)))))))
+
+;;; A signed decimal, with no whitespace or separators.
+(defn parse-decimal [(A Alloc)] [(s (ref (StrIn A)))] (-> (Option i64))
+  (parse-number s false))
+
+;;; A signed integer with optional 0b, 0o or 0x prefix and underscores
+;;; between digits. Invalid syntax and overflow both give None.
+(defn parse-integer [(A Alloc)] [(s (ref (StrIn A)))] (-> (Option i64))
+  (parse-number s true))
+
 ;;; Read one signed decimal integer, or fallback for an invalid or overflowing value.
-;;; Accumulate a negative number so the most negative i64 is representable.
 (defn parse-i64 [(s (ref Str)) (fallback i64)] (-> i64)
-  (block
-    :value
-      (let [n (Str::len s)
-            neg (and (> n 0) (= (Str::byte s 0) #\-))
-            start (if (or neg (and (> n 0) (= (Str::byte s 0) #\+))) 1 0)
-            (mut v) 0]
-        (when (= n start) (return-from :value fallback))
-        (for i (range start n)
-          (let [d (- (cast i64 (Str::byte s i)) 48)]
-            (when (or (< d 0)
-                      (> d 9)
-                      (< v -922337203685477580)
-                      (and (= v -922337203685477580) (> d (if neg 8 7))))
-              (return-from :value fallback))
-            (set! v (- (* v 10) d))))
-        (if neg v (- 0 v)))))
+  (match (parse-decimal (field s in)) (Some [n] n) (None [] fallback)))

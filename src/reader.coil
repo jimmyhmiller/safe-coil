@@ -1,0 +1,144 @@
+;;; A buffered byte reader with optional, bounded records and UTF-8 lines.
+;;; The source owns the resource. Only its read-some! needs to know what it is.
+(module safe.reader)
+
+(export Source
+        Reader
+        Ending
+        Lf
+        CrLf
+        Unterminated
+        ReadError
+        ReadFailed
+        InvalidCount
+        InvalidUtf8
+        LineTooLong)
+
+(import "coil.io" :as io)
+(import "safe.core" :use [Droppable stop stop-range])
+(import "safe.alloc" :use [Alloc])
+(import "safe.str" :use [StrIn])
+(import "safe.vec" :use [Slice SliceMut])
+
+;;; Fill any nonempty prefix of dst. A short read is progress, zero is EOF.
+(deftrait Source [Self]
+  (read-some! [(source (mut Self)) (dst (mut (SliceMut u8)))] (-> (Result i64 io/IoError))))
+
+(defsum ReadError
+  (ReadFailed [(cause io/IoError)])
+  (InvalidCount [(n i64)])
+  (InvalidUtf8 [(offset i64)])
+  (LineTooLong [(limit i64)]))
+
+(defsum Ending (Lf) (CrLf) (Unterminated))
+
+(defstruct Reader [S A]
+  [(source S)
+   (buffer (StrIn A))
+   (start i64)
+   (end i64)
+   (eof bool)
+   (failure (Option ReadError))
+   (line (StrIn A))])
+
+(impl [(S Source Droppable) (A Alloc Clone)] (Reader S A)
+  ;;; Use the same allocator for the fixed read buffer and reusable line.
+  (new-in [(source S) (a A) (size i64)] (-> (Reader S A))
+    (when (<= size 0) (stop "a reader needs a nonempty buffer"))
+    (Reader
+      :source source
+      :buffer (StrIn::zeroed-in [A] (clone a) size)
+      :start 0
+      :end 0
+      :eof false
+      :failure (None [ReadError])
+      :line (StrIn::new-in [A] a))))
+
+(impl [(S Source Droppable) (A Alloc)] (Reader S A)
+  ;;; Keep any unread bytes. Otherwise do one read, even on a pipe.
+  ;;; A source failure stays a failure, including after a partial line.
+  (fill! [(r (mut (Reader S A)))] (-> (Result i64 ReadError))
+    (block :result
+      (when-let [(Some [why]) (.failure r)] (return-from :result (Err [i64 ReadError] why)))
+      (when (or (< (.start r) (.end r)) (.eof r))
+        (return-from :result (Ok [i64 ReadError] (- (.end r) (.start r)))))
+      (let [size (StrIn::len (.buffer r))
+            (mut dst) (StrIn::slice-mut (mut (.buffer r)) 0 size)]
+        (match (Source::read-some! (mut (.source r)) (mut dst))
+          (Err [e]
+               (set! (.failure r) (Some (ReadFailed e)))
+               (Err [i64 ReadError] (ReadFailed e)))
+          (Ok [n]
+              (if (or (< n 0) (> n size))
+                  (do
+                    (set! (.failure r) (Some (InvalidCount n)))
+                    (Err [i64 ReadError] (InvalidCount n)))
+                  (do
+                    (set! (.start r) 0)
+                    (set! (.end r) n)
+                    (set! (.eof r) (= n 0))
+                    (Ok [i64 ReadError] n))))))))
+
+  ;;; Borrow the unread bytes. Release the loan before consuming or refilling.
+  (buffered [(r (ref (Reader S A)))] (-> (Slice u8))
+    (StrIn::slice (.buffer r) (.start r) (.end r)))
+
+  (consume! [(r (mut (Reader S A))) (n i64)] (-> void)
+    (let [available (- (.end r) (.start r))]
+      (when (or (< n 0) (> n available)) (stop-range 0 n available))
+      (set! (.start r) (+ (.start r) n))))
+
+  ;;; The most recent successful record or line. The next read reuses it.
+  (line [(r (ref (Reader S A)))] (-> (ref (StrIn A)))
+    (field r line))
+
+  ;;; A binary record excludes LF and keeps every other byte. The limit is
+  ;;; the number of bytes before LF (including any CR). Drain a long record
+  ;;; through its delimiter so the caller may continue at the next one.
+  (read-record! [(r (mut (Reader S A))) (limit i64)] (-> (Result (Option Ending) ReadError))
+    (when (< limit 0) (stop "negative line limit"))
+    (StrIn::truncate! (mut (.line r)) 0)
+    (let [(mut long) false]
+      (loop (match (Reader::fill! (mut r))
+              (Err [e]
+                   (StrIn::truncate! (mut (.line r)) 0)
+                   (break (Err [(Option Ending) ReadError] e)))
+              (Ok [n]
+                  (when (= n 0)
+                    (break (cond
+                             long (Err [(Option Ending) ReadError] (LineTooLong limit))
+                             (= (StrIn::len (.line r)) 0)
+                             (Ok [(Option Ending) ReadError] (None [Ending]))
+                             :else (Ok [(Option Ending) ReadError] (Some (Unterminated))))))))
+        (let [start (.start r)
+              to (StrIn::find-byte (.buffer r) start (.end r) #\newline)
+              found (< to (.end r))]
+          (unless long
+            (if (> (- to start) (- limit (StrIn::len (.line r))))
+                (do (set! long true) (StrIn::truncate! (mut (.line r)) 0))
+                (StrIn::push-slice! (mut (.line r)) (StrIn::slice (.buffer r) start to))))
+          (set! (.start r) (if found (+ to 1) to))
+          (when found
+            (break (if long
+                       (Err [(Option Ending) ReadError] (LineTooLong limit))
+                       (Ok [(Option Ending) ReadError] (Some (Lf))))))))))
+
+  ;;; Decode exactly one record. A CR belongs to the ending only before LF.
+  ;;; InvalidUtf8 gives a zero-based offset in the line and consumes that line.
+  (read-line! [(r (mut (Reader S A))) (limit i64)] (-> (Result (Option Ending) ReadError))
+    (try (let [ending (try! (Reader::read-record! (mut r) limit))
+               n (StrIn::len (.line r))]
+           (match (StrIn::utf8-error (.line r))
+             (Some [at]
+                   (StrIn::truncate! (mut (.line r)) 0)
+                   (Err [(Option Ending) ReadError] (InvalidUtf8 at)))
+             (None []
+                   (if (and (match ending
+                              (Some [kind] (match kind (Lf [] true) (_ false)))
+                              (None [] false))
+                            (> n 0)
+                            (= (StrIn::byte (.line r) (- n 1)) #\return))
+                       (do
+                         (StrIn::truncate! (mut (.line r)) (- n 1))
+                         (Ok [(Option Ending) ReadError] (Some (CrLf))))
+                       (Ok [(Option Ending) ReadError] ending))))))))

@@ -1,7 +1,9 @@
 ;;; A consumer with no system-specific or compression imports.
 (module client.buffers)
 
-(import "safe.str" :use [Str parse-i64])
+(import "safe.str" :use [Str StrIn parse-i64 parse-integer parse-decimal])
+(import "safe.alloc" :use [Heap])
+(import "safe.reader" :use [Reader])
 (import "safe.mem" :as mem)
 (import "safe.io" :as io)
 (import "coil.simd" :as simd)
@@ -34,6 +36,11 @@
   (assert (= (parse-i64 (Str::from "+9223372036854775807") 7) 9223372036854775807))
   (assert (= (parse-i64 (Str::from "9223372036854775808") 7) 7))
   (assert (= (parse-i64 (Str::from "+") 7) 7))
+  (let [s (StrIn::from-in [Heap] (Heap) "-0x8000_0000_0000_0000")]
+    (assert (match (parse-integer s) (Some [n] (= n -9223372036854775808)) (None [] false)))
+    (assert (match (parse-decimal s) (None [] true) (_ false))))
+  (assert (match (parse-integer (StrIn::from-in [Heap] (Heap) "0b1__1")) (None [] true) (_ false)))
+  (assert (match (parse-integer (StrIn::from-in [Heap] (Heap) "+0x8000000000000000")) (None [] true) (_ false)))
   0)
 
 (defn write [(path (ref Str)) (text (ref Str)) (append bool)] (-> void)
@@ -55,6 +62,18 @@
     (match (io/open-file (Str::from "-\x00;etc"))
       (Some [_] (panic "accepted an embedded NUL"))
       (None [] 0))
+    (match (io/open-file path)
+      (None [] (panic "missing test file"))
+      (Some [file]
+        (let [(mut f) file (mut s) (Str::new)]
+          (assert (= (io/read-size! (mut f) (mut s) 8) 6))
+          (let [(mut r) (Reader::new-in f (Heap) 1)]
+            (match (Reader::read-line! (mut r) 4)
+              (Ok [_] (assert (StrIn::eq-text? (Reader::line r) "NEXT")))
+              (Err [_] (panic "prefetched bytes lost")))
+            (match (Reader::read-line! (mut r) 4)
+              (Ok [_] (assert (StrIn::eq-text? (Reader::line r) "tail")))
+              (Err [_] (panic "unterminated line lost")))))))
     (match (io/open-file path)
       (None [] (panic "literal dash did not reopen"))
       (Some [input]

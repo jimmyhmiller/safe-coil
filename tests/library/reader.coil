@@ -1,0 +1,111 @@
+;;; The reader works without a filesystem, terminal, or platform.
+(module client.reader)
+
+(import "safe.alloc" :use [Heap])
+(import "safe.str" :use [Str StrIn])
+(import "safe.vec" :use [Slice SliceMut])
+(import "safe.reader" :use [Source Reader Ending ReadError])
+(import "coil.io" :as io)
+
+(defstruct TestSource [(data Str) (at i64) (step i64) (fail bool)])
+
+(impl Source TestSource
+  (read-some! [(s (mut TestSource)) (dst (mut (SliceMut u8)))] (-> (Result i64 io/IoError))
+    (let [remaining (- (Str::len (.data s)) (.at s))
+          size (SliceMut::len dst)
+          limit (if (< (.step s) size) (.step s) size)
+          count (if (< remaining limit) remaining limit)]
+      (cond
+        (< (.step s) 0) (Ok (+ size 1))
+        (and (= count 0) (.fail s)) (Err (io/Errno 5))
+        :else
+        (do
+          (for i (range 0 count)
+            (set! (SliceMut::at-mut (mut dst) i) (Str::byte (.data s) (+ (.at s) i))))
+          (set! (.at s) (+ (.at s) count))
+          (Ok count))))))
+
+(defn source [(text Str) (step i64) (fail bool)] (-> (Reader TestSource Heap))
+  (Reader::new-in (TestSource
+                    :data text
+                    :at 0
+                    :step step
+                    :fail fail)
+                  (Heap)
+                  9))
+
+(defn next-line! [(r (mut (Reader TestSource Heap))) (limit i64)] (-> Ending)
+  (match (Reader::read-line! (mut r) limit)
+    (Ok [o] (match o (Some [e] e) (None [] (panic "early EOF"))))
+    (Err [_] (panic "unexpected error"))))
+
+(defn lines [(step i64)] (-> void)
+  (let [(mut s) (Str::from "\n🌱\r\nabc")]
+    (Str::push! (mut s) 255)
+    (Str::push-text! (mut s) "\nsixsix\nok\nx\r")
+    (let [(mut r) (source s step false)]
+      (assert (match (next-line! (mut r) 0) (Lf [] true) (_ false)))
+      (assert (= (StrIn::len (Reader::line r)) 0))
+      (assert (match (next-line! (mut r) 5) (CrLf [] true) (_ false)))
+      (assert (StrIn::eq-text? (Reader::line r) "🌱"))
+      (match (Reader::read-line! (mut r) 4)
+        (Err [why] (match why (InvalidUtf8 [at] (assert (= at 3))) (_ (panic "wrong error"))))
+        (Ok [_] (panic "accepted bad text")))
+      (assert (= (StrIn::len (Reader::line r)) 0))
+      (match (Reader::read-line! (mut r) 5)
+        (Err [why] (match why (LineTooLong [n] (assert (= n 5))) (_ (panic "wrong error"))))
+        (Ok [_] (panic "accepted long line")))
+      (assert (match (next-line! (mut r) 2) (Lf [] true) (_ false)))
+      (assert (StrIn::eq-text? (Reader::line r) "ok"))
+      (assert (match (next-line! (mut r) 2) (Unterminated [] true) (_ false)))
+      (assert (StrIn::eq-text? (Reader::line r) "x\r"))
+      (for i (range 0 2)
+        (match (Reader::read-line! (mut r) 0)
+          (Ok [o] (assert (match o (None [] true) (_ false))))
+          (Err [_] (panic "expected EOF"))))))
+  0)
+
+(defn mixed [] (-> void)
+  (let [(mut r) (source (Str::from "pre\nabcde\n") 9 false)]
+    (next-line! (mut r) 3)
+    (assert (StrIn::eq-text? (Reader::line r) "pre"))
+    (match (Reader::fill! (mut r)) (Ok [n] (assert (= n 5))) (Err [_] (panic "read")))
+    (assert (= (Slice::len (Reader::buffered r)) 5))
+    (Reader::consume! (mut r) 2)
+    (next-line! (mut r) 3)
+    (assert (StrIn::eq-text? (Reader::line r) "cde")))
+  (let [(mut data) (Str::new)]
+    (Str::push! (mut data) 255)
+    (Str::push-text! (mut data) "\0\r\n")
+    (let [(mut r) (source data 1 false)]
+      (match (Reader::read-record! (mut r) 3)
+        (Ok [_]
+            (assert (= (StrIn::len (Reader::line r)) 3))
+            (assert (= (StrIn::byte (Reader::line r) 0) 255))
+            (assert (= (StrIn::byte (Reader::line r) 1) 0))
+            (assert (= (StrIn::byte (Reader::line r) 2) #\return)))
+        (Err [_] (panic "binary record")))))
+  0)
+
+(defn errors [] (-> void)
+  (let [(mut r) (source (Str::from "partial") 2 true)]
+    (for i (range 0 2)
+      (match (Reader::read-line! (mut r) 7)
+        (Err [why]
+             (match why
+               (ReadFailed [e] (match e (Errno [n] (assert (= n 5))) (_ (panic "lost errno"))))
+               (_ (panic "wrong error"))))
+        (Ok [_] (panic "lost partial read error")))
+      (assert (= (StrIn::len (Reader::line r)) 0))))
+  (let [(mut r) (source (Str::from "") -1 false)]
+    (match (Reader::fill! (mut r))
+      (Ok [_] (panic "accepted impossible length"))
+      (Err [why] (match why (InvalidCount [n] (assert (= n 10))) (_ (panic "wrong error"))))))
+  0)
+
+(defn main [] (-> i64)
+  (for i (range 1 12) (lines i))
+  (mixed)
+  (errors)
+  (println "reader ok")
+  0)

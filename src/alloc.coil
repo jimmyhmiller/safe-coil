@@ -89,6 +89,9 @@
 ;;; as it was before collections took an allocator.
 (defstruct Heap [])
 
+(impl Clone Heap
+  (clone [(a (ref Heap))] (-> Heap) (Heap)))
+
 (impl Alloc Heap
   ;; what Coil's malloc allocator does, called directly
   (grab :inline (Always) [(a (ref Heap)) (request alloc/AllocRequest)] (-> (Option (ptr i8)))

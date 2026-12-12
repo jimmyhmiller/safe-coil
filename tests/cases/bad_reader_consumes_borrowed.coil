@@ -1,0 +1,13 @@
+(module case.bad-reader-consumes-borrowed)
+;; expect-safe: this is lent exclusively while it is lent
+(import "safe.io" :as io)
+(import "safe.reader" :use [Reader])
+(import "safe.alloc" :use [Heap])
+(import "safe.vec" :use [Slice])
+
+(defn main [] (-> i64)
+  (let [(mut r) (Reader::new-in (io/stdin) (Heap) 128)]
+    (Reader::fill! (mut r))
+    (let [part (Reader::buffered r)]
+      (Reader::consume! (mut r) (Slice::len part))
+      (Slice::len part))))

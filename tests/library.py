@@ -133,6 +133,8 @@ def main():
         for mode in args.modes or MODES:
             manifest(root, codecs=False)
             buffers(root, mode)
+            expect(run(root, build(root, "reader", mode)), b"reader ok\n")
+            print(f"{mode}: bounded reads, line recovery and short sources", flush=True)
             manifest(root, codecs=True)
             if DARWIN:
                 system(root, mode)

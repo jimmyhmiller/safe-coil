@@ -23,6 +23,9 @@
 (import "safe.core" :use [unsafe stop])
 (import "safe.str" :use [Str])
 (import "safe.mem" :as mem)
+(import "safe.reader" :use [Source])
+(import "safe.vec" :use [SliceMut])
+(import "coil.io" :as io)
 (import "coil.primitive" :as primitive)
 (import "coil.libc" :as libc)
 (import "coil.os" :as os)
@@ -42,6 +45,30 @@
   (drop [(f (mut Input))] (-> void)
     (when (.owned f) (unsafe (libc/close (primitive/cast i32 (.fd f))) 0))
     0))
+
+;;; A buffered reader can take ownership of an existing Input. Hand over
+;;; bytes already prefetched by read-size! before asking the OS for more.
+(impl Source Input
+  (read-some! [(f (mut Input)) (dst (mut (SliceMut u8)))] (-> (Result i64 io/IoError))
+    (let [n (Str::len (.pending f))
+          size (SliceMut::len dst)]
+      (cond
+        (= size 0) (Err (io/BufferFull))
+        (> n 0)
+          (let [count (if (< size n) size n)]
+            (for i (range 0 count)
+              (set! (SliceMut::at-mut (mut dst) i) (Str::byte (.pending f) i)))
+            (if (= count n)
+                (mem/clear! (mut (.pending f)))
+                (set! (.pending f) (mem/copy-range (.pending f) count n)))
+            (Ok count))
+        (.done f) (Ok 0)
+        :else
+          (unsafe
+            (let [r (io/Reader::from-fd (primitive/alloc-stack io/Reader) (.fd f))]
+              (match (io/read-some r (primitive/cast (ptr i8) (.items dst)) size)
+                (Err [e] (Err [i64 io/IoError] e))
+                (Ok [got] (set! (.done f) (= got 0)) (Ok [i64 io/IoError] got)))))))))
 
 (impl Drop Output
   (drop [(f (mut Output))] (-> void)

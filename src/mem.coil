@@ -23,7 +23,8 @@
         word
         bytes16)
 
-(import "safe.core" :use [unsafe stop stop-range size nth])
+(import "safe.core" :use [unsafe stop-range size nth])
+(import "safe.alloc" :use [Heap])
 (import "safe.str" :use [Str StrIn])
 (import "coil.primitive" :as primitive)
 (import "coil.mem" :as mem)
@@ -54,16 +55,13 @@
 
 ;;; Keep the first n bytes. Never extend the initialized prefix.
 (defn truncate! :inline (Always) [(s (mut Str)) (n i64)] (-> void)
-  (check-range s 0 n)
-  (set! (.count (.bytes (.in s))) n))
+  (StrIn::truncate! (mut (.in s)) n))
 
 (defn clear! :inline (Always) [(s (mut Str))] (-> void)
   (set! (.count (.bytes (.in s))) 0))
 
 ;;; Make room for n extra bytes. The initialized length is unchanged.
 (defn reserve! :inline (Always) [(s (mut Str)) (n i64)] (-> void)
-  (when (or (< n 0) (> (Str::len s) (- 4611686018427387903 n)))
-    (stop "string capacity overflow"))
   (StrIn::reserve! (mut (.in s)) n))
 
 ;;; Grow by n initialized zero bytes.
@@ -77,9 +75,7 @@
 
 ;;; An owned, zero-filled buffer of n bytes.
 (defn zeroed [(n i64)] (-> Str)
-  (let [(mut s) (Str::new)]
-    (append-zeroes! (mut s) n)
-    s))
+  (Str :in (StrIn::zeroed-in [Heap] (Heap) n)))
 
 ;;; Append the specified bytes of a different buffer.
 (defn append! :inline (Always) [(dst (mut Str)) (src (ref Str)) (lo i64) (hi i64)] (-> void)
@@ -93,8 +89,7 @@
   0)
 
 (defn eq? :inline (Always) [(s (ref Str)) (literal (slice u8))] (-> bool)
-  (unsafe (and (= (Str::len s) (len literal))
-               (mem/eql (base s) (data literal) (len literal)))))
+  (StrIn::eq-text? (field s in) literal))
 
 (defn word :inline (Always) [(s (ref Str)) (at i64)] (-> u64)
   (check-load s at 8)
@@ -108,12 +103,7 @@
   (unsafe (simd/vloadu [u8 16] (primitive/index (base s) at))))
 
 (defn find-byte :inline (Always) [(s (ref Str)) (lo i64) (hi i64) (b u8)] (-> i64)
-  (check-range s lo hi)
-  (if (= lo hi)
-      hi
-      (unsafe (let [p (base s)
-                    q (mem/find-byte (primitive/index p lo) b (- hi lo))]
-                (if (= (primitive/cast i64 q) 0) hi (- (primitive/cast i64 q) (primitive/cast i64 p)))))))
+  (StrIn::find-byte (field s in) lo hi b))
 
 (defn find-last [(s (ref Str)) (lo i64) (hi i64) (b u8)] (-> i64)
   (check-range s lo hi)

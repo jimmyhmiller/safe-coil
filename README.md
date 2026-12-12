@@ -215,21 +215,24 @@ safe = { path = "../safe-coil" }
 use = ["safe.strict"]
 ```
 
-This `src/main.coil` reads stdin and prints the first line's byte length,
-excluding the newline. A failed read returns status 1.
+This `src/main.coil` prints the first UTF-8 line's byte length, excluding
+LF or CRLF. It exits 1 on a read error, invalid text or a line over 1 MiB.
 
 ```coil
 (module reader.main)
-(import "safe.str" :use [Str])
+(import "safe.alloc" :use [Heap])
+(import "safe.str" :use [StrIn])
+(import "safe.reader" :use [Reader])
 (import "safe.io" :as io)
-(import "safe.mem" :as mem)
 
 (defn main [] (-> i64)
-  (match (io/read-all (Str::from "-"))
-    (None [] 1)
-    (Some [s]
-          (println "{}" (mem/find-byte s 0 (Str::len s) #\newline))
-          0)))
+  (let [(mut r) (Reader::new-in (io/stdin) (Heap) 65536)]
+    (match (Reader::read-line! (mut r) 1048576)
+      (Err [_] 1)
+      (Ok [next]
+        (match next
+          (None [] 0)
+          (Some [_] (println "{}" (StrIn::len (Reader::line r))) 0))))))
 ```
 
 `safe.strict` checks the source location and name of each module that can
@@ -237,6 +240,39 @@ vouch. It also keeps buffer representations, native handles and low-level
 allocation helpers private to the library. The compiler checks borrowing
 and ownership inside the library too. Memory accessed through `unsafe`,
 native calls and their implementations remain trusted.
+
+### Buffered input
+
+[`safe.reader`](src/reader.coil) owns a `Source`, a fixed read buffer and a
+reusable line. The caller chooses the allocator, including `Heap` or a
+platform's `Lease`. A source implements just `read-some!` on an exclusive
+`SliceMut u8`. A positive count means progress, zero means EOF, and an
+`Err` carries the underlying `coil.io.IoError`. The reader latches a failed
+read or impossible count so a retry cannot turn a short result into success.
+
+| Operation | Result |
+|---|---|
+| `Reader::fill!` | Keep any unread bytes, otherwise perform one read. Borrow the initialized prefix with `Reader::buffered`, then advance with `Reader::consume!`. |
+| `Reader::read-record!` | Read through LF or EOF. Preserve every other byte, including CR, NUL and invalid text. |
+| `Reader::read-line!` | Read one record, validate only that record and remove the CR of a CRLF ending. The result distinguishes `Lf`, `CrLf` and `Unterminated`. |
+
+Both record operations return `Result (Option Ending) ReadError`. A blank
+line returns `Some`. The final unterminated line appears once, then the next
+read returns `None`. The byte limit counts everything before LF, including
+CR. An oversized line drains through its delimiter and returns `LineTooLong`.
+An `InvalidUtf8` error gives a zero-based offset in that line. Both allow
+reading the next record. See the [short-read tests](tests/library/reader.coil).
+
+Use `Reader::line` to borrow the current record. The checker rejects another
+read while the borrow is live. Clone the string to keep it longer. For
+`StrIn A`, `safe.str/parse-decimal` and `parse-integer` return `Option i64`
+without a heap conversion. The latter accepts base prefixes and digit
+separators. Both reject overflow.
+
+Platforms can apply the same strict library boundary with
+`safe.library/check-interface`. Pass the program, the names of the modules
+to check and any extra private resource types. The reader itself has no
+permission to vouch for unsafe code.
 
 ### Buffers and system interfaces
 
