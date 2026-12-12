@@ -11,4 +11,15 @@
 (defn both [(a (mut Pt)) (b (ref Pt))] (-> i64) (set! (.x a) 9) (.x b))
 (defn eat [(r Res)] (-> i64) (.id r))
 (defn peek [(r (ref Res))] (-> (ref i64)) (field r id))
-(defn main [] (-> i64) (let [(mut p) (Pt :x 1 :y 2) (mut c) p] (set! (.x p) 5) (.x c)))
+(defn origin [] (-> Pt) (Pt :x 0 :y 0))
+;;; The join has type Pt, even though its left arm is a reference to p.
+(defn copied-exit [(b bool)] (-> Pt)
+  (let [r (block :done
+            (let [p (Pt :x 3 :y 4)]
+              (return-from :done (if b p (origin))))
+            (origin))]
+    r))
+(defn main [] (-> i64)
+  (let [(mut p) (Pt :x 1 :y 2) (mut c) p]
+    (set! (.x p) 5)
+    (+ (.x c) (.x (copied-exit true)) (.x (copied-exit false)))))

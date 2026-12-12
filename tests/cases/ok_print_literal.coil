@@ -1,4 +1,10 @@
 (module case.ok-print-literal)
+(defn level [(k Keyword)] (-> i64)
+  (case k :low 1 :high (: 5 i64) 0))
+(defn wide [(a i64)] (-> bool)
+  (let [v (cast i128 a) w (cast u128 a)]
+    (and (> (+ v 1) 0) (> (* w w) w))))
 (defn main [] (-> i64)
-  (println "{} {}" "text" 5)
+  (assert (wide (level :high)))
+  (println "{} {}" "text" (level :high))
   0)

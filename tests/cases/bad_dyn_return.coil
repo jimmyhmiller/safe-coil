@@ -1,0 +1,10 @@
+;;; A raw pointer cannot become an exclusive reference on return, even
+;;; where Coil converts the whole body after checking its last expression.
+(module case.bad-dyn-return)
+(deftrait Counter [Self] (bump [(self (ptr Self))] (-> i64)))
+(defstruct Clicks [(n i64)])
+(impl Counter Clicks (bump [(self (ptr Clicks))] (-> i64) (.n self)))
+(defn borrowed [(p (ptr Clicks))] (-> (dyn Counter))
+  0
+  p)
+(defn main [] (-> i64) 0)

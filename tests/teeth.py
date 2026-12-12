@@ -6,12 +6,13 @@
 Each weakening below removes one rule from src/checking.coil. With it applied,
 either a hand-written case (tests/run.py) must be wrongly accepted, or diff.py
 over N random programs (default 600) must find a program the checker accepts
-and the model refuses. The checker's source is restored afterwards.
+and the model refuses. When the compiler independently checks a generated
+body, removing the call-site check must lose its diagnostic. Mutate a private
+copy, so a concurrent build can never pick up a weakened checker.
 """
-import os, subprocess, sys
+import os, shutil, subprocess, sys, tempfile
 
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-checker = os.path.join(root, "src", "checking.coil")
+source = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # (name, what is lost, text in the checker, its replacement)
 WEAKENINGS = [
@@ -76,11 +77,14 @@ WEAKENINGS = [
      "(check-quiet-drop! module form)",
      "0"),
     ("dyn-copied", "a trait object is lent shared, so one call can be given it twice",
-     "(if (and (dyn-local? (mut cx) node) (match want (WDiscard [] false) (WExcl [] false) (_ true)))",
+     "(if (and (dyn-local? node) (match want (WDiscard [] false) (WExcl [] false) (_ true)))",
      "(if (and false (match want (WDiscard [] false) (WExcl [] false) (_ true)))"),
+    ("dyn-coercion", "a function body can return a raw pointer as a trait object",
+     "(when (primitive/code-dyn-coercion? form)",
+     "(when false"),
     ("dyn-from-raw", "a trait object is made from a raw pointer outside unsafe",
-     '(do (need-unsafe! cx arg "a trait object made from anything but (mut PLACE) or another trait object")',
-     "(do 0"),
+     '(need-unsafe! cx e "a trait object made from anything but (mut PLACE) or another trait object")',
+     "0"),
     ("trait-self-raw", "a raw pointer is given to a trait's method as what it works on outside unsafe",
      '(need-unsafe! cx arg "a raw pointer given to a trait\'s method as what it works on")',
      "0"),
@@ -99,9 +103,9 @@ WEAKENINGS = [
     ("gives-up-any", "a scope gives up to its statement whatever loan on its own local its value holds",
      "(primitive/code-sym? (value-form node))\n                      (primitive/bound-identifier=? (.binder l) (value-form node)))]",
      "true)]"),
-    ("dyn-result-fresh", "a trait object a generic call gives back keeps nothing lent",
-     "(dyn-type? (type-of e)) (carrying all)",
-     "(dyn-type? (type-of e)) (fresh)"),
+    ("dyn-result-fresh", "a trait object returned by a call keeps nothing lent",
+     "(dyn-value? e) (carrying all)",
+     "(dyn-value? e) (fresh)"),
     ("par-any-view", "par's expansion may hand another thread any view, a held lock's too",
      "(cross-thread? (pointee (type-of arg))))))",
      "true)))"),
@@ -150,7 +154,7 @@ WEAKENINGS = [
     ("linear-copied", "a linear type may be plain data, which Coil copies",
      '(fail! form "safe: a linear type is moved, never copied; this one is plain data, which Coil copies, so give it a drop of its own")',
      "0"),
-    ("linear-par-result", "par's other thread may drop a linear value its call returns",
+    ("linear-par-result", "par omits its call-site diagnostic for a dropped linear result",
      '(fail! arg "safe: par drops what its first call returns, so that call returns nothing linear")',
      "0"),
     ("linear-borrowing-impl", "an impl for a linear type may borrow what its trait takes by value",
@@ -172,17 +176,40 @@ WEAKENINGS = [
 
 n = sys.argv[1] if len(sys.argv) > 1 else "600"
 only = sys.argv[2:]
-original = open(checker).read()
 missed = []
-try:
+with tempfile.TemporaryDirectory(prefix="safe-teeth-") as root:
+    for name in ["tests", "src", "model", "examples"]:
+        shutil.copytree(os.path.join(source, name), os.path.join(root, name))
+    shutil.copyfile(os.path.join(source, "Coil.toml"), os.path.join(root, "Coil.toml"))
+    if "COIL" in os.environ and os.sep in os.environ["COIL"]:
+        os.environ["COIL"] = os.path.abspath(os.environ["COIL"])
+    checker = os.path.join(root, "src", "checking.coil")
+    with open(checker) as f:
+        original = f.read()
+    def hand_written():
+        return subprocess.run([sys.executable, os.path.join(root, "tests", "run.py")],
+                              cwd=root, capture_output=True, text=True)
+    baseline = hand_written()
+    if baseline.returncode:
+        sys.exit("Unmodified checker failed:\n" + baseline.stdout + baseline.stderr)
     for name, lost, text, replacement in WEAKENINGS:
         if only and name not in only:
             continue
         if original.count(text) != 1:
             sys.exit(f"{name}: the text to replace occurs {original.count(text)} times in src/checking.coil")
-        open(checker, "w").write(original.replace(text, replacement))
-        cases = subprocess.run([sys.executable, os.path.join(root, "tests", "run.py")],
-                               cwd=root, capture_output=True, text=True)
+        with open(checker, "w") as f:
+            f.write(original.replace(text, replacement))
+        cases = hand_written()
+        if cases.returncode not in (0, 1) or "cases behave as intended" not in cases.stdout or "COMPILER FAILED" in cases.stdout:
+            sys.exit(f"{name}: test failure:\n{cases.stdout}{cases.stderr}")
+        if name == "linear-par-result":
+            expected = "bad_linear_par_result.coil: MISSING DIAGNOSTIC par drops what its first call returns"
+            if expected in cases.stdout.splitlines() and "is dropped here" in cases.stdout:
+                print(f"if {lost}: missing diagnostic caught (worker still rejected)", flush=True)
+            else:
+                print(f"if {lost}: expected a refusal only in the worker\n{cases.stdout}", flush=True)
+                missed.append(name)
+            continue
         accepted = [l.split(":")[0] for l in cases.stdout.splitlines() if l.endswith(": ACCEPTED")]
         if accepted:
             print(f"if {lost}: found by a hand-written case ({' '.join(accepted)[:60]})", flush=True)
@@ -196,6 +223,4 @@ try:
         else:
             missed.append(name)
             print(f"if {lost}: NOTHING FOUND\n{r.stdout[-600:]}{r.stderr[-600:]}", flush=True)
-finally:
-    open(checker, "w").write(original)
 sys.exit(1 if missed else 0)

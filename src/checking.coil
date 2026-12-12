@@ -85,9 +85,6 @@
    ;;; the `(ptr Self)` parameter of a trait's method, which is an exclusive
    ;;; reference: every call gives it one (see `check-function!`)
    (trusted (ArrayList i64))
-   ;;; the locals that hold a trait object: a parameter declared `(dyn T)`, or a
-   ;;; `let` bound to one or to a call declared to return one
-   (dyns (ArrayList i64))
    ;;; the type parameters bounded by a closure trait: `((F trait) …)`
    (closures Code)
    ;;; the type parameters bounded by `safe.core.Droppable`, whose values the
@@ -222,7 +219,15 @@
   (raw-type? (pointee t)))
 
 (defn scalar-name? [(t Code)] (-> bool)
-  (name-in? t `(i8 i16 i32 i64 u8 u16 u32 u64 isize usize f32 f64 bool void ! never)))
+  (name-in? t `(i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize f32 f64 bool void ! never)))
+
+;;; SIMD arithmetic reads register values. Only numeric and mask lanes
+;;; qualify. An array, a pointer to a vector, or a vector with unknown
+;;; lane type still needs the ordinary checks on memory and ownership.
+(defn numeric-vector? [(t Code)] (-> bool)
+  (or (and (head-is? t `mask) (= (len t) 2))
+      (and (head-is? t `vec) (= (len t) 3)
+           (name-in? (get t 1) `(i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool)))))
 
 ;;; A value that is one machine word or a few, read out of its place when it is
 ;;; named: a number, a bool, a raw pointer.
@@ -304,7 +309,7 @@
                 (name-in? t (.tparams cx)) false
                 (has-drop? t) false
                 :else (copy-parts? cx t depth))
-        (raw-type? t) true
+        (or (raw-type? t) (numeric-vector? t)) true
         (ref-type? t) false
         (head-is? t `array) (copy-type? cx (get t 1) (+ depth 1))
         (not (primitive/code-list? t)) false
@@ -351,8 +356,12 @@
         (primitive/code-sym? t)
           (cond (scalar-name? t) false
                 (name-in? t (.tparams cx)) false
+                ; A keyword's immutable name can be compared by the library.
+                ; Inspect its storage as usual when constructing a raw value.
+                (and (not inside) (primitive/code-eq t `coil.core.Keyword)) false
                 (and (not inside) (checked-type? cx t)) false
                 :else (raw-parts? cx t depth inside))
+        (numeric-vector? t) false
         (raw-type? t) true
         (ref-type? t) (raw-in? cx (get t 1) (+ depth 1) inside)
         ; an array is indexed without a bounds check
@@ -387,7 +396,10 @@
                 (match (type-shape t) (primitive/UnknownShape [] true) (_ false)) false
                 :else (raw-carrying? cx t 0))
         (raw-type? t) true
-        (or (ref-type? t) (head-is? t `array)) (parameter-raw? cx (get t 1))
+        (numeric-vector? t) false
+        ; A generic vector's width is a constant, not a stored value.
+        ; The argument check inspects the concrete lanes at the call.
+        (or (ref-type? t) (head-is? t `array) (head-is? t `vec)) (parameter-raw? cx (get t 1))
         (not (primitive/code-list? t)) true
         :else
           (or (raw-carrying? cx (get t 0) 0)
@@ -664,19 +676,15 @@
               :else 0)))
     found))
 
-;;; Does the symbol E name a local holding a trait object?
-(defn dyn-local? [(cx (mut Cx)) (e Code)] (-> bool)
-  (and (primitive/code-sym? e) (> (primitive/binding-of e) 0) (dyn-type? (type-of e))))
+;;; A generic call such as `Own::get-mut` can return a trait object even when
+;;; its declared result is a type parameter. Use the instantiated type, and
+;;; exclude pointers and borrows that the context converts to that same type.
+(defn dyn-value? [(e Code)] (-> bool)
+  (and (dyn-type? (type-of e)) (not (primitive/code-dyn-coercion? e))))
 
-;;; Is E a trait object that exists already: a local holding one, or a call
-;;; declared to return one? (Anything else typed as one is being made into one,
-;;; as an argument is for a `(dyn T)` parameter.)
-(defn dyn-value? [(cx (mut Cx)) (e Code)] (-> bool)
-  (or (dyn-local? (mut cx) e)
-      (and (primitive/code-list? e)
-           (match (primitive/code-decl e)
-             (primitive/Declared [_ kind name signature] (dyn-type? (callee-result kind name signature)))
-             (_ false)))))
+;;; Does the symbol E name a local holding a trait object?
+(defn dyn-local? [(e Code)] (-> bool)
+  (and (primitive/code-sym? e) (> (primitive/binding-of e) 0) (dyn-value? e)))
 
 ;;; Does the symbol E name a trait method's `(ptr Self)` parameter?
 (defn trusted-base? [(cx (mut Cx)) (e Code)] (-> bool)
@@ -756,6 +764,15 @@
       0
       (fail! node (text3 "safe: " what " is allowed only inside (unsafe …)"))))
 
+;;; Coil can convert the result of a sequence as a whole. Follow the value
+;;; through let and do to the actual borrow, including an unsafe block.
+(defn check-dyn-source! [(cx (mut Cx)) (e Code)] (-> i64)
+  (cond (or (raw-ok? cx e) (head-is? e `mut) (trusted-base? (mut cx) e)
+            (expanded-by? e `(safe.core.unsafe))) 0
+        (or (head-is? e `let*) (head-is? e `do))
+          (check-dyn-source! (mut cx) (get e (- (len e) 1)))
+        :else (need-unsafe! cx e "a trait object made from anything but (mut PLACE) or another trait object")))
+
 ;;; CHILD is handed to trusted code, PARENT. Raw memory the program made must
 ;;; not reach it outside `unsafe`: the trusted code will follow it.
 ;;; Is T a slice of plain data: what safe code meets only as a string literal or
@@ -826,7 +843,7 @@
 (defn use-place [(cx (mut Cx)) (node Code) (q Code) (want Want)] (-> Res)
   (let [t (type-of node)
         content (pointee t)]
-    (if (and (dyn-local? (mut cx) node) (match want (WDiscard [] false) (WExcl [] false) (_ true)))
+    (if (and (dyn-local? node) (match want (WDiscard [] false) (WExcl [] false) (_ true)))
         ; a trait object is an exclusive reference: naming one lends it again
         (use-place (mut cx) node q (WExcl))
     (match want
@@ -894,10 +911,9 @@
             name (if mutable (get binder 1) binder)]
         (if (primitive/code-sym? name)
             (do (guard-raw-flow! cx e init)
-                (let [holds-dyn (dyn-value? (mut cx) init)
+                (let [holds-dyn (dyn-value? init)
                       r (eval (mut cx) init (if holds-dyn (WExcl) (WBind mutable)))
                       serial (push-local! (mut cx) name (or holds-dyn (not (.fresh r))))]
-                  (when holds-dyn (push! (mut (.dyns cx)) serial))
                   ; a value of its own that is dropped: a view, when it holds loans,
                   ; unless its drop uses nothing it borrowed
                   (let [t (pointee (if (primitive/code-eq (type-of init) `unknown-type)
@@ -913,6 +929,16 @@
             (fail! binder "safe: this binding form is not covered by the rules"))))
     (let [r (eval-seq (mut cx) e 2 want)]
       (Res :loans (exit-scopes! (mut cx) e locals loans (.loans r)) :fresh (.fresh r)))))
+
+;;; A binding can name a borrowed place. At a join Coil can instead read
+;;; a borrowed arm to meet a plain value on another arm. The result type
+;;; tells us that copy happens before the arm's locals go out of scope.
+(defn join-want [(cx (ref Cx)) (e Code) (want Want)] (-> Want)
+  (match want
+    (WBind [_]
+      (let [t (type-of e)]
+        (if (and (copy-type? cx t 0) (not (view-type? cx t))) (WValue) want)))
+    (_ want)))
 
 (defn eval-if [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (eval (mut cx) (get e 1) (WValue))
@@ -1137,7 +1163,7 @@
     ; where what it stores goes, as a :safe/keeps body does
     (unless (and (.unsafe cx) (through-raw? target (type-of (get e 2))))
       (refuse-stored-view! cx (get e 2)))
-    (refuse-stored-dyn! (mut cx) (get e 2))
+    (refuse-stored-dyn! (get e 2))
     (eval (mut cx) (get e 2) (WValue))
     (if (and (through-raw? target (type-of (get e 2))) (not (trusted-field? (mut cx) target)))
         (do (need-unsafe! cx e "a store through a raw pointer")
@@ -1287,7 +1313,7 @@
 ;;; those with no drop of their own. A type parameter may stand for an owner.
 (defn arena-safe? [(cx (ref Cx)) (t Code) (seen Code)] (-> bool)
   (cond (ref-type? t) true
-        (raw-type? t) true
+        (or (raw-type? t) (numeric-vector? t)) true
         (primitive/code-sym? t)
           (cond (scalar-name? t) true
                 (name-in? t (.tparams cx)) false
@@ -1391,18 +1417,16 @@
         content (pointee t)
         q (place-of (mut cx) arg)]
     (cond (head-is? arg `mut) (eval (mut cx) arg (WExcl))
-          ; a trait object, or a trait method's `self`, is lent exclusively again
           ; a trait method's `self` is lent exclusively again, and so is a trait
           ; object (`use-place` makes any use of one exclusive)
           (trusted-base? (mut cx) arg) (eval (mut cx) arg (WExcl))
           ; a field of `self`: a place reached through that exclusive reference
           (trusted-field? (mut cx) arg) (eval (mut cx) arg (if (head-is? param `mut) (WExcl) (WShared)))
-          (dyn-value? (mut cx) arg) (eval (mut cx) arg (WShared))
-          ; a trait object is made from `(mut place)`; from anything else (a raw
-          ; pointer, which may point anywhere) only inside `unsafe`
+          (dyn-value? arg) (eval (mut cx) arg (WShared))
+          ; eval checks the origin even for an inferred parameter.
+          (primitive/code-dyn-coercion? arg) (eval (mut cx) arg (WExcl))
           (dyn-type? param)
-            (do (need-unsafe! cx arg "a trait object made from anything but (mut PLACE) or another trait object")
-                (eval (mut cx) arg (WValue)))
+            (do (check-dyn-source! (mut cx) arg) (eval (mut cx) arg (WExcl)))
           ; a raw pointer passed for a reference parameter becomes a reference
           (raw-type? content)
             (cond (not (ref-type? param)) (eval (mut cx) arg (WValue))
@@ -1491,7 +1515,11 @@
               (fail! arg (text3 "safe: a linear type is given to `" (meta/source (get own-tparams j))
                                 "`, which the callee may drop (it is bounded Droppable)")))))))
     (for [i 1 (len e)]
-      (when (primitive/code-keyword? (get e i)) (set! positional false))
+      ; A keyword used as a value has a checked type. Only an argument
+      ; label lacks one, as in a call written with named arguments.
+      (when (and (primitive/code-keyword? (get e i))
+                 (primitive/code-eq (type-of (get e i)) `unknown-type))
+        (set! positional false))
       (when (type-arguments? (get e i)) (set! skipped (+ skipped 1))))
     (let [; `(+ a b c)` is the two-parameter method folded over its arguments:
           ; every argument past the first is taken as the second parameter is
@@ -1534,7 +1562,7 @@
                                         (closure-accepts? cx closure-params param arg)))
               (check-crossing! cx e name arg)
               (check-par-result! cx e arg)
-              (check-dyn-argument! (mut cx) arg param
+              (check-dyn-argument! arg param
                                    (and (match kind (primitive/MethodDecl [] true) (_ false))
                                         (= (- i 1 before) 0)
                                         (self-param? param)))
@@ -1571,9 +1599,7 @@
     (when (view-type? cx (type-of e)) (refuse-copied-exclusive! cx e (type-of e) all))
     (check-arena-contents! cx e)
     ; a reference that is thrown away still may not outlive what it refers to
-    (cond (dyn-type? (callee-result kind name signature)) (carrying all)
-          ; a trait object a generic call gives back, `(Own::get-mut (mut o))`
-          (dyn-type? (type-of e)) (carrying all)
+    (cond (dyn-value? e) (carrying all)
           (ref-type? (type-of e))
             (match want
               (WValue [] (fresh))
@@ -1611,7 +1637,7 @@
         (while (and (< at (len e)) (type-arguments? (get e at))) (set! at (+ at 1)))
         (if (< at (len e))
             (let [arg (get e at)]
-              (if (or (head-is? arg `mut) (dyn-value? (mut cx) arg) (trusted-base? (mut cx) arg))
+              (if (or (head-is? arg `mut) (dyn-value? arg) (trusted-base? (mut cx) arg))
                   0
                   (need-unsafe! cx arg "a raw pointer given to a trait's method as what it works on")))
             0))
@@ -1653,8 +1679,8 @@
 
 ;;; A trait object is never stored, nor passed for a type parameter (which could
 ;;; store it): it is an exclusive reference.
-(defn refuse-stored-dyn! [(cx (mut Cx)) (value Code)] (-> i64)
-  (if (dyn-value? (mut cx) value)
+(defn refuse-stored-dyn! [(value Code)] (-> i64)
+  (if (dyn-type? (type-of value))
       (fail! value "safe: a trait object is stored; it is an exclusive reference: a local, an argument or a result")
       0))
 
@@ -1666,8 +1692,8 @@
 ;;; A trait object goes only where a `(dyn …)` is asked for. The receiver of a
 ;;; method called through one (RECEIVER) is the exception: the call dispatches
 ;;; on it, and the method is given the object it holds, not the trait object.
-(defn check-dyn-argument! [(cx (mut Cx)) (arg Code) (param Code) (receiver bool)] (-> i64)
-  (if (and (dyn-value? (mut cx) arg) (not receiver) (not (dyn-type? param)) (not (primitive/code-eq param `unknown)))
+(defn check-dyn-argument! [(arg Code) (param Code) (receiver bool)] (-> i64)
+  (if (and (dyn-type? (type-of arg)) (not receiver) (not (dyn-type? param)) (not (primitive/code-eq param `unknown)))
       (fail! arg "safe: a trait object is passed where it could be stored; it can only be a local, an argument declared (dyn …), or a result")
       0))
 
@@ -1694,7 +1720,7 @@
     (for [i 1 (len e)]
       (unless (primitive/code-keyword? (get e i))
         (guard-raw-flow! cx e (get e i))
-        (refuse-stored-dyn! (mut cx) (get e i))
+        (refuse-stored-dyn! (get e i))
         (unless view (refuse-stored-view! cx (get e i)))
         (let [r (eval (mut cx) (get e i) (WValue))]
           (when view
@@ -1711,7 +1737,7 @@
           ; a call that dispatches through a trait object: on a local holding
           ; one, or on one a call made (`(area (Own::get-mut (mut s)))`)
           (and (> (len e) 1)
-               (or (dyn-local? (mut cx) (get e 1)) (dyn-type? (type-of (get e 1))))
+               (dyn-value? (get e 1))
                (match (primitive/code-decl e) (primitive/Declared [_ _ _ _] false) (_ true))))
       (eval-dyn-call (mut cx) e want)
   (match (primitive/code-decl e)
@@ -1756,7 +1782,10 @@
 
 (defn eval-list [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (let [head (get e 0)]
-    (cond (not (primitive/code-sym? head))
+    (cond ; The reader gives the colon in (: value Type) an empty keyword.
+          (and (= (len e) 3) (primitive/code-keyword? head) (primitive/code-eq head `:))
+            (eval (mut cx) (get e 1) want)
+          (not (primitive/code-sym? head))
             (do (need-unsafe! cx e "a call of a computed function")
                 (eval-parts (mut cx) e 0))
           (> (primitive/binding-of head) 0)
@@ -1764,10 +1793,10 @@
                 (eval-parts (mut cx) e 1))
           (head-is? e `let*) (eval-let (mut cx) e want)
           (head-is? e `do) (eval-seq (mut cx) e 1 want)
-          (head-is? e `if) (eval-if (mut cx) e want)
-          (head-is? e `match) (eval-match (mut cx) e want)
-          (head-is? e `loop) (eval-loop (mut cx) e want)
-          (head-is? e `block*) (eval-block (mut cx) e want)
+          (head-is? e `if) (eval-if (mut cx) e (join-want cx e want))
+          (head-is? e `match) (eval-match (mut cx) e (join-want cx e want))
+          (head-is? e `loop) (eval-loop (mut cx) e (join-want cx e want))
+          (head-is? e `block*) (eval-block (mut cx) e (join-want cx e want))
           (head-is? e `break) (eval-break (mut cx) e)
           (head-is? e `continue) (fresh)
           (or (head-is? e `and) (head-is? e `or) (head-is? e `not)) (eval-parts (mut cx) e 1)
@@ -1812,6 +1841,7 @@
 ;;; Check E, whose consumer wants WANT.
 (defn eval [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (push! (mut (.path cx)) e)
+  (when (primitive/code-dyn-coercion? e) (check-dyn-source! (mut cx) e))
   (let [r (eval-form (mut cx) e want)]
     (pop! (mut (.path cx)))
     r))
@@ -2129,7 +2159,6 @@
                      :path (ArrayList::new [Code] a)
                      :pinned (ArrayList::new [i64] a)
                      :trusted (ArrayList::new [i64] a)
-                     :dyns (ArrayList::new [i64] a)
                      :closures (if (and (>= (- arrow 2) 0) (primitive/code-vector? (get form (- arrow 2))))
                                    (union outer-closures (closure-tparams form (- arrow 2) (- arrow 1) `()))
                                    outer-closures)
@@ -2150,7 +2179,6 @@
                         excl (or (head-is? t `mut) (dyn-type? t) self)
                         serial (push-local! (mut cx) (get p 0) (or (ref-type? t) (dyn-type? t) self))]
                     (when self (push! (mut (.trusted cx)) serial))
-                    (when (dyn-type? t) (push! (mut (.dyns cx)) serial))
                     (match keeps
                       (Some [text]
                             (when (and (word-of? text (meta/source (get p 0))) (ref-type? t))
@@ -2169,6 +2197,9 @@
                   (fail! p "safe: this parameter form is not covered by the rules"))))
           (let [want (cond (head-is? result `mut) (WExcl)
                            (head-is? result `ref) (WShared)
+                           ; The result holds the object's loans. Returning
+                           ; it does not borrow the temporary object itself.
+                           (dyn-type? result) (WBind true)
                            (primitive/code-eq result `void) (WDiscard)
                            :else (WValue))
                 _whole (push! (mut (.path cx)) form)
@@ -2190,6 +2221,10 @@
                 _drops (when (and (or (head-is? form `defn*) (head-is? form `defn))
                                   (match destroys (Some [_] false) (None [] true)))
                          (check-drops! (generics-of cx) form))
+                ; A conversion of a multi-expression body belongs to the
+                ; definition itself. Its last form supplies the value.
+                _dyn (when (primitive/code-dyn-coercion? form)
+                       (check-dyn-source! (mut cx) (get form (- (len form) 1))))
                 r (eval-seq (mut cx) form (+ arrow 1) want)
                 left (exit-scopes! (mut cx) form 0 0 (.loans r))]
             (for l (iter left)
@@ -2628,7 +2663,6 @@
         :path (ArrayList::new [Code] a)
         :pinned (ArrayList::new [i64] a)
         :trusted (ArrayList::new [i64] a)
-        :dyns (ArrayList::new [i64] a)
         :closures `()
         :droppable `())))
 
@@ -2700,17 +2734,21 @@
 (defn refuse-own-unsafe! [(checked Code) (vouchers Code) (form Code)] (-> i64)
   (when (primitive/code-list? form)
     (if (expanded-by? form `(safe.core.unsafe))
-        (when (written-here? checked vouchers form)
+        (when (written-here? checked vouchers form true)
           (fail! form "safe: (unsafe …) vouches for code the checker cannot, and this module may not vouch: only the platform and the safe library may"))
         (for part (iter form) (refuse-own-unsafe! checked vouchers part))))
   0)
 
 ;;; Is something in FORM, an `unsafe`'s expansion, written by hand or by a macro of
 ;;; a module that may not vouch?
-(defn written-here? [(checked Code) (vouchers Code) (form Code)] (-> bool)
+;;; A bare name or literal can itself be the body of an unsafe. Inside
+;;; another macro's generated calls, the identifiers and type arguments
+;;; it splices in do not determine who wrote the call.
+(defn written-here? [(checked Code) (vouchers Code) (form Code) (body bool)] (-> bool)
   (block :found
-    (for part (iter form)
-      (when (primitive/code-list? part)
+    ; The first element of the expansion is the macro's own `do`.
+    (for part (iter (if body (primitive/code-rest form) form))
+      (when (or body (primitive/code-list? part))
         (when (match (primitive/code-macro-of part)
                 (primitive/Handwritten [] true)
                 (primitive/ExpandedBy [q]
@@ -2718,7 +2756,8 @@
                     (and (name-in? home checked) (not (name-in? home vouchers)))))
                 (_ false))
           (return-from :found true))
-        (when (written-here? checked vouchers part) (return-from :found true))))
+        (when (and (primitive/code-list? part) (written-here? checked vouchers part false))
+          (return-from :found true))))
     false))
 
 ;;; The module of the qualified name Q: everything before its last `.`.

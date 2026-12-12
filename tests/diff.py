@@ -10,8 +10,9 @@ of a moved value) is set aside: the checker never saw it. For the rest, the
 checker must accept exactly what the model accepts. build/diff/results.txt lists
 every program with both verdicts.
 
-Exit status 1 if the checker accepts a program the model refuses. COIL names the
-compiler to use when it is not the `coil` on PATH.
+Exit status 1 if the checker accepts a program the model refuses or the compiler
+fails without giving a verdict. COIL names the compiler to use when it is not
+the `coil` on PATH.
 """
 import concurrent.futures, os, subprocess, sys
 
@@ -27,12 +28,17 @@ def coil(name):
     r = subprocess.run([os.environ.get("COIL", "coil"), "check", os.path.join(out, name + ".coil"), "--use", "safe.check"],
                        cwd=root, capture_output=True, text=True)
     text = r.stdout + r.stderr
-    errors = [l for l in text.splitlines() if l.startswith("error:")]
     if r.returncode == 0:
         return name, "accept", ""
+    errors = [l for l in text.splitlines() if l.startswith("error:")]
+    # Only a normal diagnostic is a refusal. A panic can happen even after
+    # the compiler has reported a type error.
+    if r.returncode != 1 or not errors:
+        reason = text.strip().partition("\n")[0]
+        return name, "failure", f"exit {r.returncode} {reason[:200]}"
     if any(l.startswith("error: safe:") for l in errors):
         return name, "reject", next(l for l in errors if l.startswith("error: safe:"))
-    return name, "compiler", errors[0] if errors else text[:200]
+    return name, "compiler", errors[0]
 
 model, skipped = {}, {}
 for line in open(os.path.join(out, "verdicts.txt")):
@@ -44,9 +50,13 @@ for line in open(os.path.join(out, "verdicts.txt")):
 
 table, reasons, unsound, strict, refused, details, reborrow = {}, {}, [], [], {}, [], {}
 closure_kind = {}
+failures = []
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     for name, verdict, why in pool.map(coil, sorted(model)):
         details.append(f"{name} model={model[name]} checker={verdict} {why}")
+        if verdict == "failure":
+            failures.append((name, why))
+            continue
         if model[name] == "reborrow":
             reborrow[verdict] = reborrow.get(verdict, 0) + 1
             continue
@@ -88,4 +98,8 @@ if strict:
     print("    e.g. " + " ".join(name for name, _ in strict[:12]))
 if unsound:
     print("THE CHECKER ACCEPTS WHAT THE MODEL REFUSES: " + " ".join(unsound[:40]))
-sys.exit(1 if unsound else 0)
+if failures:
+    print(f"compiler failures without a verdict: {len(failures)}")
+    for name, why in failures[:40]:
+        print(f"    {name}: {why}")
+sys.exit(1 if unsound or failures else 0)

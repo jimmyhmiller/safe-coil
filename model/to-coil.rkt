@@ -9,7 +9,6 @@
 ;;     has no rule for it, and Coil would lend through it again instead;
 ;;   - `match-mut` on a sum with a plain-data payload: Coil copies such a
 ;;     payload into the arm and lends only the parts that own something;
-;;   - an out parameter, or a variable made with nothing in it: Coil has neither;
 ;;   - a closure capture that is not a borrow of a place or a variable holding a
 ;;     reference.
 ;;
@@ -363,16 +362,16 @@
      (parameterize ([lambda-bound #f])
        (format "(lambda ~a [~a] ~a)" (closure-name τps τr)
                (string-join (for/list ([x xs] [τc τcs] [e1 es]) (capture Σ Γ x τc e1)))
-               (closure-body Σ (append (map cons xs τcs) (map cons ps τps)) ps τps body)))]
+               (closure-body Σ (map cons xs τcs) (map cons ps τps) body)))]
     [`(lamo ([,xs ,τcs ,es] ...) ((,ps ,τps) ...) ,τr ,body)
      (format "(~a-own-of (lambda-own ~a [~a] ~a))" (closure-name τps τr) (closure-name τps τr)
              (string-join (for/list ([x xs] [e1 es]) (format "(~a ~a)" (var-name x) (plain Σ Γ e1))))
-             (closure-body Σ (append (map cons xs τcs) (map cons ps τps)) ps τps body))]
+             (closure-body Σ (map cons xs τcs) (map cons ps τps) body))]
     [`(lam1 ([,xs ,τcs ,es] ...) ((,ps ,τps) ...) ,τr ,body)
      (when (second-class? τr) (bail "a closure that returns a reference"))
      (format "(lambda-once ~a [~a] ~a)" (closure-name τps τr)
              (string-join (for/list ([x xs] [e1 es]) (format "(~a ~a)" (var-name x) (plain Σ Γ e1))))
-             (closure-body Σ (append (map cons xs τcs) (map cons ps τps)) ps τps body))]
+             (closure-body Σ (map cons xs τcs) (map cons ps τps) body #:once? #t))]
     [`(apply1 ,e1 ,es ...)
      (match (type-of Σ Γ e1)
        [`(fn1 ,_ ,τas ,τr)
@@ -534,13 +533,18 @@
     [(`(mut ,_) (? symbol? y)) #:when (mut? (lookup Γ y)) (format "(~a (mut ~a))" (var-name x) (var-name y))]
     [(_ _) (bail "a closure capture that is not a borrow")]))
 
-;; `[PARAM…] BODY` of a closure over Γb: parameters taken by value are rebound so
-;; that the body can change them, and a `return` leaves the block `:ret`.
-(define (closure-body Σ Γb ps τps body)
+;; A lambda-once takes its captures by value just as it takes its parameters.
+;; Give those values mutable locals. Other closures use the captured places
+;; directly so changes reach the borrowed place or the closure's own copy.
+(define (closure-body Σ captures params body #:once? [once? #f])
+  (define Γb (append captures params))
   (define rebound
-    (string-append* (for/list ([p ps] [t τps] #:unless (or (ref? t) (closure? t)))
-                      (format "(mut ~a) ~a " (var-name p) (var-name p)))))
-  (format "[~a] ~a" (string-join (map var-name ps))
+    (string-append*
+     (for/list ([binding (if once? Γb params)]
+                #:unless (or (ref? (cdr binding)) (closure? (cdr binding))))
+       (define name (var-name (car binding)))
+       (format "(mut ~a) ~a " name name))))
+  (format "[~a] ~a" (string-join (map (compose var-name car) params))
           (returning body (format "(let [~a] ~a)" rebound (value Σ Γb body)))))
 
 (define (mentions-return? e)

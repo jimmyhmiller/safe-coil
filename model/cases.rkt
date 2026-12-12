@@ -252,6 +252,25 @@
     (reject "a place that holds a value is not passed as an out parameter"
      ,(prog '((defn fill () ((r (out (box int)))) unit (set! (* r) (box 4))))
             '(let ([x (box 1)]) (seq (call fill () (out x)) (* x)))))
+    (reject "an exclusive borrow of a global still refers to a live box"
+     ,(prog '((defn fill () ((r (out (box int)))) unit (set! (* r) (box 4))))
+            '(with mut g1 r (call fill () (out (* r))))))
+    (reject "a box moved on only one path cannot be filled through out"
+     ,(prog '((defn fill () ((r (out (box int)))) unit (set! (* r) (box 4)))
+              (defn eat () ((b (box int))) int (* b)))
+            '(let ([x (box 1)])
+               (seq (if0 1 (call eat () x) 0) (call fill () (out x))))))
+    (reject "a field moved on only one path cannot be filled through out"
+     ,(prog '((defn fill () ((r (out (box int)))) unit (set! (* r) (box 4)))
+              (defn eat () ((b (box int))) int (* b)))
+            '(let ([p (new (Pair) (box 1) (box 2))])
+               (seq (if0 1 (call eat () (: p a)) 0) (call fill () (out (: p a)))))))
+    (accept "out can fill the field moved on both paths while another may still be live"
+     ,(prog '((defn fill () ((r (out (box int)))) unit (set! (* r) (box 4)))
+              (defn eat () ((b (box int))) int (* b)))
+            '(let ([p (new (Pair) (box 1) (box 2))])
+               (seq (if0 1 (seq (call eat () (: p b)) (call eat () (: p a))) (call eat () (: p a)))
+                    (seq (call fill () (out (: p a))) (* (: p a)))))))
     (accept "a part moved out is filled again through an out parameter"
      ,(prog '((defn fill () ((r (out (box int)))) unit (set! (* r) (box 4)))
               (defn eat () ((b (box int))) int (* b)))
@@ -436,8 +455,10 @@
                      (apply1 f (new (Tx) 2))))))
     (accept "a closure called once that captured nothing linear may be dropped uncalled"
      ,(prog '() '(let ([f (lam1 ([c (box int) (box 5)]) () int (* c))]) 0)))
-    (accept "a closure called once may move out what it captured and give it back"
-     ,(prog '() '(let ([f (lam1 ([c (box int) (box 5)]) () (box int) c)]) (unbox (apply1 f)))))
+    (accept "a closure called once may reassign its captures and move one out"
+     ,(prog '() '(let ([f (lam1 ([c (box int) (box 5)] [n int 1]) () (box int)
+                           (seq (set! n 0) (seq (set! c c) c)))])
+                   (unbox (apply1 f)))))
     (reject "a closure called once that captured something linear is not dropped uncalled"
      ,(prog '() '(let ([t (new (Tx) 1)]) (let ([f (lam1 ([c (Tx) t]) () int (seq (destroy c) 0))]) 0))))
     (accept "a closure called once that captured only plain data is copied, so called again"
@@ -452,6 +473,10 @@
      ,(prog '() '(let ([t (new (Tx) 1)]) (let ([u t]) (seq (destroy t) (seq (destroy u) 0))))))
     (reject "a linear struct taken apart in part still holds the rest"
      ,(prog '() '(let ([d (new (Deal) (box 3) (box 4))]) (let ([a (: d amt)]) (* a)))))
+    (reject "a loop that takes every field can still leave the linear struct intact"
+     ,(prog '() '(let ([d (new (Deal) (box 3) (box 4))])
+                   (while 0 (seq (let ([a (: d amt)]) (let ([f (: d fee)]) (+ (* a) (* f))))
+                                 (break))))))
     (accept "a linear struct taken apart on one way and destroyed on the other"
      ,(prog '() '(let ([d (new (Deal) (box 3) (box 4))])
                    (if0 0 (let ([a (: d amt)]) (let ([f (: d fee)]) (+ (* a) (* f))))

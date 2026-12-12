@@ -7,7 +7,8 @@
 ;; when its scope ends or its owner is dropped.
 ;;
 ;; The machine is STUCK on what the rules exist to rule out: a read or write of
-;; a dead cell, a read of a moved value, a double free, a path into a variant or
+;; a dead cell, a read of a moved value, an out argument that still holds a
+;; value, a double free, a path into a variant or
 ;; pool element that is no longer there, and two accesses to one place from the
 ;; two sides of a `par` when one of them writes.
 ;;
@@ -347,7 +348,13 @@
        (match (read! (addr p env))
          [`(arena ,a) (log! a '() #t) (empty-arena! a) 'unit]
          [x (raise (stuck (format "reset of ~a" x)))])]
-      [`(,(or 'ref 'mut 'out 'addr) ,p) (let ([ad (addr p env)]) `(ptr ,(car ad) ,(cdr ad)))]
+      [`(,(and kind (or 'ref 'mut 'out 'addr)) ,p)
+       (define ad (addr p env))
+       ;; An out call initializes storage. An ordinary set! would drop the
+       ;; old value here and hide a caller that handed over live storage.
+       (when (and (eq? kind 'out) (not (eq? (peek ad "out argument") 'moved)))
+         (raise (stuck "out argument still holds a value")))
+       `(ptr ,(car ad) ,(cdr ad))]
       [`(set! ,p ,e1)
        (define v (ev e1 env))
        (define ad (addr p env))

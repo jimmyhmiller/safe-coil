@@ -8,4 +8,4 @@
   (unsafe (f p)))
 (defn main [] (-> i64)
   (let [(mut n) 3]
-    (apply-it (fn [p] (load p)) (unsafe (primitive/cast (ptr i64) (mut n))))))
+    (apply-it (fn [p] (: (load p) i64)) (unsafe (primitive/cast (ptr i64) (mut n))))))

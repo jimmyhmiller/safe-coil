@@ -163,9 +163,14 @@ adds the rest of the model:
   pointer is given to one only inside `unsafe`, and its fields are places behind
   that reference. One a call gives back keeps what the call took lent: `(Own::get-mut
   (mut s))` keeps `s`. An owned trait object is `safe.own`'s `(Own (dyn Trait))`.
+  The checker uses Coil's `code-dyn-coercion?` query at the conversion site.
+  It sees a raw pointer converted implicitly in an argument or on return,
+  including a named pointer and the last expression of a function body.
 - **Loads.** `(primitive/load …)` of an owner makes a second owner of the same
   thing, so safe code does not load one: it names a variable to move it, or
-  takes it out of a place with `replace!`.
+  takes it out of a place with `replace!`. Arithmetic on `i128`, `u128` and
+  SIMD values is ordinary value computation. A vector load through a raw
+  pointer still needs an `unsafe` block that justifies the whole read.
 - **Raw fields.** A struct or variant with a field that is itself raw memory is
   built only inside `unsafe`, and such a field is changed only there. So a type
   like `Box` holds the pointer its own code put in it, never one safe code made up.
@@ -319,6 +324,8 @@ An owner, or a part of one, may be moved on some ways through an `if`, a
 `match` or a loop's exits and not on others: after they meet it counts as moved,
 and on the ways that kept it Coil still drops it, at the end of its scope or when
 `set!` replaces it, by a flag set at run time (Rust's drop flags).
+An `(out T)` call skips that drop. Its destination must be empty on every
+path to the call. A local borrow of a live owner still points to a live value.
 
 ### Arenas
 
@@ -653,23 +660,31 @@ checker, and the checker must accept exactly what the model accepts. A program
 the compiler itself refuses is set aside, because the checker never saw it. The
 run fails if the checker accepts anything the model refuses.
 
-`tests/teeth.py` is the check on that check: it removes one rule from the
-checker at a time and requires `diff.py` to find a program the weakened checker
-wrongly accepts.
+`tests/teeth.py` changes one rule at a time in a private copy. The
+hand-written or differential tests catch all 51 weakenings by finding a
+program wrongly accepted. A separate mutation removes the diagnostic at a
+`par` call. The generated worker still rejects the dropped linear result,
+so that test requires both diagnostics on the unmodified checker.
 
-On the model's 241 hand-written cases and 4000 random programs (seed 7), 3432
-can be written as Coil; 809 use something Coil cannot express (most often a
-closure that borrows made where no name holds it, or one that returns a
-reference). The compiler refuses 1169 of them itself. On the other 2263 the
-checker accepts nothing the model refuses: 1396 accepted by both, 844 refused by
-both, 21 refused only by the checker, each for one of the differences below, and
-2 that the model refuses only for using an exclusive reference after moving it,
-which Coil never does (it lends again). 274 of the programs make a closure
-called once; of those the compiler takes, the two agree on every one. All 50
-weakenings of the checker are caught, by a hand-written case or the
-differential run.
+Of 246 hand-written model cases and 4000 random programs (seed 7), the
+translator wrote 3437 as Coil and set aside 809. The compiler itself
+refused 1079, including two that reuse an exclusive reference after a move.
+The remaining 2358 gave the following results.
 
-`tests/run.py` has 223 hand-written cases. The programs in `examples/` run clean
+| Model | Checker | Programs |
+| --- | --- | ---: |
+| Accept | Accept | 1405 |
+| Reject | Reject | 933 |
+| Accept | Reject | 20 |
+| Reject | Accept | 0 |
+
+All four previously missed valid programs involving trait objects and
+closures compile. The compiler rejects the program that tried to initialize
+a live owner through an `out` parameter. Both test runners report compiler
+crashes separately from normal refusals. The differences below explain
+why the checker can reject programs accepted by the model.
+
+`tests/run.py` has 224 hand-written cases. The programs in `examples/` run clean
 under `--sanitize=address`, and the threaded ones under `--sanitize=thread`.
 
 ### Where Coil and the model differ
@@ -794,7 +809,7 @@ racket model/search.rkt teeth       # each rule weakened in turn: the search mus
 racket model/search.rkt teeth 20000 no-union par-split   # only those weakenings
 ```
 
-`teeth` is the check on the search itself. `rules.rkt` lists 51 ways to weaken
+`teeth` is the check on the search itself. `rules.rkt` lists 52 ways to weaken
 one rule (`mutants`), and the machine can drop its run-time check on globals.
 `teeth` fails unless a hand-written case or the search finds a program that goes
 wrong under each one.
@@ -803,7 +818,7 @@ rules refuse is generated again, so `teeth` looks through four seeds before it
 says a weakening was not found.
 
 Four seeds of 20000 programs find no counterexample under the rules as they
-are. All 52 weakenings are found at 5000 programs a seed. Two (an argument's
+are. All 53 weakenings are found at 5000 programs a seed. Two (an argument's
 loans not alive while later arguments run, a later branch's loans forgotten) are
 found only by a hand-written case that goes wrong when run: the search never
 writes a place inside an argument, and since it learned arenas it no longer

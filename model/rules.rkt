@@ -64,6 +64,7 @@
     (break-forgets "what a loop moved before a break is forgotten after the loop")
     (return-escape "a value returned early may hold a loan on the function's own storage")
     (out-unfilled "a function may leave its out parameter unfilled")
+    (out-maybe "a move on one path is enough to give a place to out")
     (borrows-unchecked "a function may return a loan from a parameter its borrows declaration leaves out")
     (two-phase-unchecked "an argument lent exclusively may be lent again by a later argument of the call")
     (abox-no-loan "a box in an arena carries no loan on the arena")
@@ -139,11 +140,11 @@
   (n ::= integer)
   (w ::= ref mut)
   (k ::= shr mut)
-  ;; what of a variable is still there: all of it, none of it, all but the
-  ;; parts at these paths (a path is fields and `*`s from the variable), or
-  ;; none of it on some of the ways that led here (`maybe`), the rest of it
-  ;; still there on the others
-  (s ::= live moved maybe (gone π ...))
+  ;; A whole value is live, moved, or moved on only some paths (maybe).
+  ;; For parts, the first list holds the paths moved on ANY way here, the
+  ;; second the paths moved on EVERY way. A read needs the first, an out
+  ;; argument the second.
+  (s ::= live moved maybe (gone (π ...) (π ...)))
   (π ::= (step ...))
   (step ::= * fld)
   ;; the same, joined over every `break` of the loop being checked; none when
@@ -337,7 +338,7 @@
     ['live (lin? Σ τ)]
     ;; moved on some ways: still there on the others
     ['maybe (and (not (mutant? 'linear-some-ways)) (lin? Σ τ))]
-    [`(gone ,πs ...)
+    [`(gone ,_ ,πs)
      (define fs (or (fields-of Σ τ) '()))
      (cond [(member '() πs) #f]
            ;; one declared linear is taken apart only when every field is gone
@@ -346,7 +347,7 @@
            [else
             (for/or ([f fs])
               (define in (for/list ([π πs] #:when (and (pair? π) (eq? (car π) (car f)))) (cdr π)))
-              (lin-left? Σ (cadr f) (if (null? in) 'live `(gone ,@in))))])]
+              (lin-left? Σ (cadr f) (gone-parts in in)))])]
     [_ (lin? Σ τ)]))
 
 ;; The type parameters f says it may drop.
@@ -644,25 +645,29 @@
   (match (state-of Γ x)
     ['live #t]
     [(or 'moved 'maybe) (mutant? 'no-moves)]
-    [`(gone ,πs ...) (not (for/or ([g πs]) (paths-overlap? g π)))]
+    [`(gone ,πs ,_) (not (for/or ([g πs]) (paths-overlap? g π)))]
     [#f #f]))
+
+(define (gone-parts possible certain)
+  (if (null? possible) 'live `(gone ,possible ,certain)))
+(define (outside π paths)
+  (filter (λ (g) (not (list-prefix? π g))) paths))
 
 ;; part π of a variable in state s is moved
 (define (state-minus s π)
+  (define (moved paths) (append (outside π paths) (list π)))
   (cond [(null? π) 'moved]
         [else (match s
                 [(or 'moved 'maybe) s]
-                ['live `(gone ,π)]
-                [`(gone ,πs ...) `(gone ,@(filter (λ (g) (not (list-prefix? π g))) πs) ,π)])]))
+                ['live (gone-parts (list π) (list π))]
+                [`(gone ,may ,must) (gone-parts (moved may) (moved must))])]))
 ;; part π is given a value again
 (define (state-plus s π)
   (cond [(null? π) 'live]
         [else (match s
                 ['live 'live]
                 [(or 'moved 'maybe) s]
-                [`(gone ,πs ...)
-                 (define left (filter (λ (g) (not (list-prefix? π g))) πs))
-                 (if (null? left) 'live `(gone ,@left))])]))
+                [`(gone ,may ,must) (gone-parts (outside π may) (outside π must))])]))
 ;; can the place p be assigned? Its variable and every part above it must be
 ;; there; p itself, or parts of it, may have been moved.
 (define (assignable? Γ p)
@@ -671,7 +676,7 @@
   (match (state-of Γ x)
     ['live #t]
     [(or 'moved 'maybe) (or (null? π) (mutant? 'set-inside-moved))]
-    [`(gone ,πs ...) (or (mutant? 'set-inside-moved)
+    [`(gone ,πs ,_) (or (mutant? 'set-inside-moved)
                          (not (for/or ([g πs]) (and (list-prefix? g π) (not (equal? g π))))))]
     [#f #f]))
 (define (mark-moved Γ p)
@@ -691,8 +696,9 @@
   (define path (path-of p))
   (and path
        (match (state-of Γ (car path))
-         [(or 'moved 'maybe) (null? (cdr path))]
-         [`(gone ,πs ...) (and (member (cdr path) πs) #t)]
+         ['moved (null? (cdr path))]
+         ['maybe (and (mutant? 'out-maybe) (null? (cdr path)))]
+         [`(gone ,may ,must) (and (member (cdr path) (if (mutant? 'out-maybe) may must)) #t)]
          [_ #f])))
 
 ;; Does a variable of type τ in state s hold nothing at all: moved, or a struct
@@ -700,13 +706,13 @@
 (define (emptied? Σ τ s)
   (match s
     ['moved #t]
-    [`(gone ,πs ...)
+    [`(gone ,_ ,πs)
      (define fs (or (fields-of Σ τ) '()))
      (and (pair? fs)
           (for/and ([f fs])
             (define in (for/list ([π πs] #:when (and (pair? π) (eq? (car π) (car f)))) (cdr π)))
             (or (and (member '() in) #t)
-                (and (pair? in) (emptied? Σ (cadr f) `(gone ,@in))))))]
+                (and (pair? in) (emptied? Σ (cadr f) (gone-parts in in))))))]
     [_ #f]))
 
 ;; Moved on one way and not the other is `maybe`: as moved, except that what is
@@ -720,11 +726,13 @@
     [(_ 'maybe) 'maybe]
     [('moved s) (if (emptied? Σ τ s) 'moved 'maybe)]
     [(s 'moved) (if (emptied? Σ τ s) 'moved 'maybe)]
-    [('live s) s]
-    [(s 'live) s]
-    [(`(gone ,xs ...) `(gone ,ys ...))
+    [('live `(gone ,xs ,_)) (gone-parts xs '())]
+    [(`(gone ,xs ,_) 'live) (gone-parts xs '())]
+    [(`(gone ,xs ,as) `(gone ,ys ,bs))
      (define all (remove-duplicates (append xs ys)))
-     `(gone ,@(filter (λ (g) (not (for/or ([h all]) (and (list-prefix? h g) (not (equal? h g)))))) all))]))
+     (define (covered? g)
+       (for/or ([h all]) (and (list-prefix? h g) (not (equal? h g)))))
+     (gone-parts (filter-not covered? all) (filter (λ (g) (member g bs)) as))]))
 (define (break-join Σ τ a b)
   (cond [(eq? a 'none) b] [(eq? b 'none) a] [else (state-join Σ τ a b)]))
 
@@ -771,7 +779,7 @@
   (match τ
     [`(,(or 'mut 'out) ,_)
      (match s
-       [`(gone ,πs ...) (or (mutant? (if (eq? (car τ) 'out) 'out-unfilled 'no-restore))
+       [`(gone ,πs ,_) (or (mutant? (if (eq? (car τ) 'out) 'out-unfilled 'no-restore))
                             (not (for/or ([g πs]) (and (pair? g) (eq? (car g) '*)))))]
        [_ #t])]
     [`(fnb . ,_) #t]
@@ -1439,7 +1447,7 @@
 (define (check-body decls Ts params τr body [only 'all] [lin-Ts '()])
   (define Σ (make-Σ decls Ts (list τr (map car params) only) lin-Ts))
   (define Γ (for/list ([p params])
-              (list (car p) (cadr p) (match (cadr p) [`(out ,_) '(gone (*))] [_ 'live]) 'none)))
+              (list (car p) (cadr p) (match (cadr p) [`(out ,_) (state-minus 'live '(*))] [_ 'live]) 'none)))
   (define Λ (for/list ([p params] #:when (second-class? (cadr p)))
               (list (car p) `(ext ,(car p)) (kind-of Σ (cadr p)))))
   (and (distinct? (map car params))
@@ -1464,7 +1472,7 @@
        (andmap (λ (c) (wf? Σ (cadr c))) caps)
        (let ([Σb (make-Σ decls (tparams Σ) (list τr (map car all) 'all) (Σ-lin-Ts Σ))]
              [Γ (for/list ([p all])
-                  (list (car p) (cadr p) (match (cadr p) [`(out ,_) '(gone (*))] [_ 'live]) 'none))]
+                  (list (car p) (cadr p) (match (cadr p) [`(out ,_) (state-minus 'live '(*))] [_ 'live]) 'none))]
              [Λ (for/list ([p all] #:when (second-class? (cadr p)))
                   (list (car p) `(ext ,(car p)) (kind-of Σ (cadr p))))])
          (and (andmap (λ (p) (wf? Σb (cadr p))) params)

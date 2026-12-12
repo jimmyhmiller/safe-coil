@@ -2,6 +2,7 @@
 ;;; reach what they work on through `(ptr Self)` with no `unsafe`: every call
 ;;; gives it an exclusive reference.
 (module ok_dyn)
+(import "safe.own" :use [Own own])
 (deftrait Counter [Self]
   (bump [(self (ptr Self))] (-> i64))
   (twice [(self (ptr Self))] (-> i64)))
@@ -16,8 +17,17 @@
 (defn use-it [(c (dyn Counter))] (-> i64)
   (bump c)
   (twice c))
+(defn as-counter [(c (mut Clicks))] (-> (dyn Counter))
+  (.n c)
+  (mut c))
 (defn main [] (-> i64)
   (let [(mut c) (Clicks :n 0)]
     (println "{}" (use-it (mut c)))
-    (println "{}" (bump (mut c)))
+    (println "{}" (bump (as-counter (mut c))))
+    ; The result type of get-mut is the impl's D, here (dyn Counter).
+    (let [(mut owner) (own Counter (Clicks :n 10))]
+      (println "{}" (bump (Own::get-mut (mut owner))))
+      (println "{}" (use-it (Own::get-mut (mut owner))))
+      (let [lent (Own::get-mut (mut owner))]
+        (println "{}" (twice lent))))
     0))

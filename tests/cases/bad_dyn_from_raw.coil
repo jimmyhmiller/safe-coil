@@ -6,4 +6,7 @@
 (impl Counter Clicks (bump [(self (ptr Clicks))] (-> i64) (.n self)))
 (defn use-it [(c (dyn Counter))] (-> i64) (bump c))
 (defn main [] (-> i64)
-  (use-it (primitive/cast (ptr Clicks) 64)))
+  ; Naming the pointer does not make it a trait object. Its use below has
+  ; type Counter-dyn only because Coil implicitly builds one for use-it.
+  (let [p (primitive/cast (ptr Clicks) 64)]
+    (use-it p)))

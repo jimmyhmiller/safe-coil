@@ -168,7 +168,8 @@
          [(at (ptr u8)) (tramp (fnptr (cc/C) [(ptr u8) ~@params] ~result)) (free (fnptr (cc/C) [(ptr u8)] void))])
        (impl ~@(tparams tps) Drop ~own-self
          (drop [(self (mut ~own-self))] (-> void)
-           (unsafe (let [free (load (field self free))] (free (load (field self at)))) 0)))
+           (unsafe (let [free (load (field self free))] (free (load (field self at)))))
+           0))
        ;; what an owning closure captured is dropped with it: never a linear value
        (defn ~own-free [~@tps (~f-type ~trait-of Droppable)] [(p (ptr u8))] (-> void)
          (unsafe

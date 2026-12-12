@@ -2,7 +2,7 @@
 ;;; value, is given one as an argument too, and a generic takes any closure
 ;;; called once, one that owns what it captured included.
 (module case.ok-closure-once)
-(import "safe.core" :use [Linear destroy])
+(import "safe.core" :use [Linear Droppable destroy])
 (import "safe.fn" :use [deffn lambda-once lambda-own])
 (defstruct Tx :safe/ends "call `commit`" [(n i64)])
 (impl Drop Tx (drop [(self (mut Tx))] (-> void) 0))
@@ -11,6 +11,15 @@
 (defn commit [(t Tx)] (-> i64) (let [n (.n t)] (destroy t) n))
 (deffn Add [] [i64] i64)
 (defn run-once [(F Finish-once)] [(f F)] (-> i64) (Finish-once::call-once f))
+;;; Neither generic has a caller. The transform must still see both captures.
+(defn uncalled [(T Droppable)] [(x T)] (-> i64)
+  (let [f (lambda-once Finish [(t (Tx :n 4))] [] (commit t))]
+    (run-once f)))
+(defstruct Job [T] [(item T)])
+(impl [T] (Job T)
+  (finish [(job (ref (Job T)))] (-> i64)
+    (let [g (lambda-own Finish [(n 3)] [] n)]
+      (run-once g))))
 (defn main [] (-> i64)
   (let [t (Tx :n 4)
         f (lambda-once Finish [t] [] (commit t))

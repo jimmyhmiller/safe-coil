@@ -2,6 +2,13 @@
 (module ok_slice_read)
 (import "safe.core" :use [size nth])
 (import "safe.loop" :use [for])
+(import "coil.simd" :as simd)
+;;; A vector of bytes is a value. Its arithmetic and masks neither
+;;; point at the slice nor keep the slice alive.
+(defn letters [(c u8)] (-> u64)
+  (let [v (simd/vsplat [u8 16] c)
+        copy (simd/vbitcast [u8 16 u8 16] v)]
+    (simd/mask->bits (simd/ascii-alpha? copy))))
 (defn vowels [(text (slice u8))] (-> i64)
   (let [(mut n) 0]
     (for (ref c) text
@@ -9,5 +16,7 @@
     (println "{} has {}" text n)
     n))
 (defn main [] (-> i64)
+  (assert (= (letters (nth "hello" 1)) 65535))
+  (assert (= (letters (nth "123" 0)) 0))
   (println "{} {} {}" (size "hello") (nth "hello" 1) (vowels "a quiet afternoon"))
   0)
