@@ -11,9 +11,9 @@
 (import "safe.vec" :use [Vec])
 (import "safe.thread" :use [Task spawn])
 (import "safe.sync" :use [Arc Mutex with-lock])
-(import "race.io" :as io)
-(import "race.darwin" :as os)
-(import "race.entry" :as entry)
+(import "safe.mem" :as mem)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files)
 (import "race.walk" :as walk :use [Visitor Search Plan Job Continue Stop])
 (import "race.jobs" :as jobs :use [Jobs])
 (import "race.grepargs" :as args :use [Options FILES JSON WITH WITHOUT])
@@ -40,8 +40,8 @@
       (and (> base 0)
            (> n base)
            (= (Str::byte path base) #\/)
-           (entry/same? path 0 1 "/")
-           (= (entry/compare-range path 0 base cwd 0 base) 0))
+           (mem/same? path 0 1 "/")
+           (= (mem/compare-range path 0 base cwd 0 base) 0))
       (+ base 1)
       :else 0)))
 
@@ -50,7 +50,7 @@
       (filters/accepts? (.filters s) path (relative-start path (.cwd s)) (.. s options hidden))))
 
 (defn strip? [(s (ref Shared)) (path (ref Str))] (-> bool)
-  (and (.implicit s) (>= (Str::len path) 2) (entry/same? path 0 2 "./")))
+  (and (.implicit s) (>= (Str::len path) 2) (mem/same? path 0 2 "./")))
 
 (defn issue! [(total (mut Outcome)) (s (ref Shared)) (path (ref Str))] (-> void)
   (set! (.failed total) true)
@@ -62,30 +62,30 @@
    (total Outcome :default (Outcome))])
 
 (impl Visitor Listing
-  (leaf! [(v (mut Listing)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref entry/Attr))]
+  (leaf! [(v (mut Listing)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref files/Attr))]
     (-> bool)
-    (= (.kind a) entry/File))
+    (= (.kind a) files/File))
   (issue! [(v (mut Listing)) (path (ref Str)) (depth i64)] (-> void)
     (issue! (mut (.total v)) (Arc::get (.shared v)) path))
   (visit! [(v (mut Listing))
            (path (ref Str))
            (base i64)
            (depth i64)
-           (a (ref entry/Attr))
-           (dir (ref os/Directory))] (-> i64)
+           (a (ref files/Attr))
+           (dir (ref files/Directory))] (-> i64)
     ; A traversal error leaves sibling paths searchable. Only publication
     ; failure or an early successful quiet result should cancel the queue.
     (block
       :action
         (let [s (Arc::get (.shared v))
               o (borrow (.options s))]
-          (when (and (= (.kind a) entry/File) (wanted? s path))
+          (when (and (= (.kind a) files/File) (wanted? s path))
             (set! (.. v total selected) true)
             (unless (.quiet o)
               (let [start (if (strip? s path) 2 0)]
                 (if (and (not (.color o)) (= (.path-sep o) 47))
                     (do
-                      (io/append! (mut (.buf v)) path start (Str::len path))
+                      (mem/append! (mut (.buf v)) path start (Str::len path))
                       (Str::push! (mut (.buf v)) (if (.null o) 0 (.term o))))
                     (let [p (args/part path start (Str::len path))]
                       (out/path-line! (mut (.buf v)) o (out/display o p)))))
@@ -107,27 +107,27 @@
         result (engine/process! (mut (.worker v)) (.publisher s) (.options s) path false 0)]
     (account! (mut v) result)))
 
-(defn consume-at! [(v (mut Scanner)) (path (ref Str)) (base i64) (dir (ref os/Directory)) (size i64)]
+(defn consume-at! [(v (mut Scanner)) (path (ref Str)) (base i64) (dir (ref files/Directory)) (size i64)]
   (-> i64)
   (let [s (Arc::get (.shared v))
         result (engine/process-at! (mut (.worker v)) (.publisher s) (.options s) path base dir size)]
     (account! (mut v) result)))
 
 (impl Visitor Scanner
-  (leaf! [(v (mut Scanner)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref entry/Attr))]
+  (leaf! [(v (mut Scanner)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref files/Attr))]
     (-> bool)
-    (= (.kind a) entry/File))
+    (= (.kind a) files/File))
   (issue! [(v (mut Scanner)) (path (ref Str)) (depth i64)] (-> void)
     (issue! (mut (.total v)) (Arc::get (.shared v)) path))
   (visit! [(v (mut Scanner))
            (path (ref Str))
            (base i64)
            (depth i64)
-           (a (ref entry/Attr))
-           (dir (ref os/Directory))] (-> i64)
+           (a (ref files/Attr))
+           (dir (ref files/Directory))] (-> i64)
     (let [s (Arc::get (.shared v))]
       (cond
-        (or (!= (.kind a) entry/File) (not (wanted? s path))) Continue
+        (or (!= (.kind a) files/File) (not (wanted? s path))) Continue
         (and (= depth 1) (.defer-root s))
         (do
           (let [start (if (strip? s path) 2 0)
@@ -201,7 +201,7 @@
               (Some [task] (engine/combine! (mut total) (Task::join task)))))
       (when (and (!= (.. cfg options mode) FILES)
                  (or (.. cfg options stats) (= (.. cfg options mode) JSON)))
-        (unless (out/summary! (.stats total) (- (os/now-ns) started) (= (.. cfg options mode) JSON))
+        (unless (out/summary! (.stats total) (- (sys/now-ns) started) (= (.. cfg options mode) JSON))
           (set! (.failed total) true)))
       (cond
         (and (.. cfg options quiet) (.selected total)) 0
@@ -217,14 +217,14 @@
                (started i64)] (-> i64)
   (let [layout
           (cond
-            (or (.follow search) (.one-fs search)) entry/Details
-            (>= (.max-size search) 0) entry/Sizes
+            (or (.follow search) (.one-fs search)) files/Details
+            (>= (.max-size search) 0) files/Sizes
             (or (= (.mode options) FILES)
                 (.quiet options)
                 (= (.mode options) WITH)
                 (= (.mode options) WITHOUT))
-            entry/Names
-            :else entry/Sizes)
+            files/Names
+            :else files/Sizes)
         plan
           (Plan
             :search search
@@ -243,7 +243,7 @@
         cwd
           (if (filters/empty? filters)
               (Str::new)
-              (match (os/current-dir) (Some [s] s) (None [] (Str::new))))]
+              (match (files/current-dir) (Some [s] s) (None [] (Str::new))))]
     (match (if (.ignore-explicit options)
                (walk/start root plan (.ignore-files options))
                (walk/start root plan (Vec::new [Str])))

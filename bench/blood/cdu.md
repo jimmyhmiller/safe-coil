@@ -7,8 +7,8 @@ sparse file can have a large apparent size and occupy only a few blocks.
 
 ## Build and try it
 
-From `bench/blood` on Apple Silicon, with Coil and the package dependencies
-installed, build cdu and try the reports below.
+From `bench/blood` on Apple Silicon with Coil installed, build cdu and try
+the reports below.
 
 ~~~sh
 python3 -B build.py du
@@ -157,12 +157,12 @@ extension.
 
 ## Implementation and limits
 
-The package uses `race.checked` and the build script also runs
-`safe.check`. The checked scanner uses the shared Darwin adapter to
-read directory metadata in batches. Workers collect local results,
-reconcile hard links after joining and roll up directory totals from
-the leaves. For a bounded size ranking, each worker can retain just its
-best file candidates plus the entries that need link reconciliation.
+The package uses `safe.strict` and the build script also runs
+`safe.check`. The scanner uses `safe.fs` to read directory metadata in
+batches. Workers collect local results, reconcile hard links after joining
+and roll up directory totals from the leaves. For a bounded size ranking,
+each worker can retain just its best file candidates and entries that
+need link reconciliation.
 Tree reports, browsing, exports and unbounded listings can retain the
 whole hierarchy. Byte totals must fit a signed 64-bit integer.
 

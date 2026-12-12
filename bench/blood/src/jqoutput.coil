@@ -1,7 +1,8 @@
 ;;; Output mode is independent of parsing and execution. A streaming plan can
 ;;; supply a canonical span from the input, or hand a value to the renderer.
 (module race.jqoutput)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
 (import "race.jqtext" :as t)
 (import "safe.vec" :use [Vec])
 (import "race.jqjson" :as j :use [Value Doc])
@@ -38,7 +39,7 @@
 (defn flush! [(out (mut Output))] (-> void)
   (when (> (Str::len (.bytes out)) 0)
     (unless (io/write! 1 (.bytes out)) (set! (.failed out) true))
-    (io/clear! (mut (.bytes out)))))
+    (mem/clear! (mut (.bytes out)))))
 
 (defn complete! [(out (mut Output)) (truthy bool)] (-> void)
   (set! (.last out) (if truthy 0 1))
@@ -135,7 +136,7 @@
     (if (and (.. out opt raw) (= (j/kind v) j/StringValue))
         (do
           (when (and (.. out opt zero)
-                     (< (io/find-byte (j/text d v) (j/start v) (j/end v) 0) (j/end v)))
+                     (< (mem/find-byte (j/text d v) (j/start v) (j/end v) 0) (j/end v)))
             (error! (mut out)
                     5
                     (Str::from "error: Cannot dump a string containing NUL with --raw-output0 option"))

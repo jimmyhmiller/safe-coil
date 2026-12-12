@@ -7,9 +7,8 @@ or more explicit roots. A search returns the entries below each root.
 
 ## Build and verify
 
-Run these commands from `bench/blood` on Apple Silicon macOS. The build
-uses the installed Coil toolchain and the package's shared native dependencies.
-The tests use Python and Git to create temporary fixtures.
+Run these commands from `bench/blood` on Apple Silicon macOS with Coil
+installed. The tests use Python and Git to create temporary fixtures.
 
 ```sh
 python3 -B build.py fd
@@ -19,10 +18,11 @@ python3 -B tests/cfd.py --bin "$cfd" --reference /path/to/bfd
 
 With the pinned `bfd` 0.1.2 in `../../build/blood/reference`, run
 `python3 -B test.py fd` to include the package's checker tests. The build
-checks `src/cfd.coil` with `safe.check` and compiles with `race.checked`.
+checks `src/cfd.coil` with `safe.check` and compiles with `safe.strict`.
 The finder, matchers, Git index reader and command argument expansion run
-in checked Coil. Shared platform adapters provide filesystem access, I/O
-and process creation. Searches need no external `fd`, `find` or `git`.
+in checked Coil. `safe.fs`, `safe.io` and `safe.process` provide filesystem
+access, buffered I/O and process creation. Searches need no external `fd`,
+`find` or `git`.
 
 ## Examples
 

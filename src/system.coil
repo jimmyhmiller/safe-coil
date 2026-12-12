@@ -1,0 +1,109 @@
+;;; Process arguments, descriptor options, clocks and CPU count on Apple
+;;; silicon macOS. Copy borrowed system strings before returning them.
+(module safe.system)
+
+(export require-darwin
+        args
+        program-name
+        environment
+        stdin-data?
+        no-sigpipe!
+        now-ns
+        unix-seconds
+        cpus
+        last-error)
+
+(import "safe.core" :use [unsafe])
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc :use [Timespec])
+(import "coil.os" :as os)
+
+;;; File metadata, terminal state and descriptor options use the Darwin ABI.
+;;; Reject unsupported compilation targets before any native code is emitted.
+(defn require-darwin [] (-> Code)
+  (if (and (match (target-os) (Darwin [] true) (_ false))
+           (match (target-arch) (Aarch64 [] true) (_ false)))
+      `(do)
+      (primitive/error "this Safe Coil system interface requires arm64 macOS")))
+
+(require-darwin)
+
+(extern _NSGetArgv :cc (cc/C) [] (-> (ptr (ptr (ptr i8)))))
+
+;;; On arm64 Darwin, st_mode follows the 4-byte device number. The
+;;; remaining 136 bytes after st_nlink include the aligned 64-bit inode.
+(defstruct Stat [(device i32) (mode u16) (links u16) (rest (array i64 17))])
+
+(extern fstat :cc (cc/C) [i32 (ptr Stat)] (-> i32))
+
+;;; Darwin F_SETNOSIGPIPE makes write report EPIPE for this descriptor.
+;;; Keep the process signal disposition unchanged, including for children.
+(defn no-sigpipe! [(fd i64)] (-> bool)
+  (and (>= fd 0)
+       (<= fd 2147483647)
+       (unsafe (= (libc/fcntl (cast i32 fd) 73 (: 1 i32)) 0))))
+
+;;; Darwin supplies a NUL-terminated array of NUL-terminated strings. Copy
+;;; every string before exposing it to callers. Do not mutate environ concurrently.
+(defn strings [(items (ptr (ptr i8))) (start i64)] (-> (Vec Str))
+  (unsafe (let [(mut result) (Vec::new [Str])
+                (mut i) start]
+            (loop (let [p (load (primitive/index items i))]
+                    (when (= (primitive/cast i64 p) 0) (break))
+                    (Vec::push! (mut result)
+                                (Str::from (slice::new [u8]
+                                                       (primitive/cast (ptr u8) p)
+                                                       (primitive/cast i64 (libc/strlen p)))))
+                    (set! i (+ i 1))))
+            result)))
+
+(defn args [] (-> (Vec Str))
+  (unsafe (let [argv (load (_NSGetArgv))]
+            (if (= (primitive/cast i64 (load argv)) 0)
+                (Vec::new [Str])
+                (strings argv 1)))))
+
+(defn program-name [] (-> Str)
+  (unsafe (let [p (load (load (_NSGetArgv)))]
+            (if (= 0 (primitive/cast i64 p))
+                (Str::new)
+                (Str::from (slice::new [u8]
+                                       (primitive/cast (ptr u8) p)
+                                       (primitive/cast i64 (libc/strlen p))))))))
+
+(defn environment [] (-> (Vec Str))
+  (unsafe (strings (os/environment) 0)))
+
+;;; True for a regular file, pipe or socket on standard input.
+(defn stdin-data? [] (-> bool)
+  (unsafe (let [(mut st) (primitive/zeroed Stat)]
+            (and (= (fstat 0 (mut st)) 0)
+                 (let [kind (& (cast i64 (.mode st)) 0xf000)]
+                   (or (= kind 0x8000) (= kind 0x1000) (= kind 0xc000)))))))
+
+(extern sysctlbyname :cc (cc/C) [(ptr i8) (ptr i32) (ptr u64) (ptr i8) u64] (-> i32))
+
+(defn cpus [] (-> i64)
+  (unsafe (let [(mut n) (cast i32 1)
+                (mut size) (cast u64 4)]
+            (if (= 0 (sysctlbyname c"hw.logicalcpu" (mut n) (mut size) (primitive/cast (ptr i8) 0) 0))
+                (cast i64 n)
+                1))))
+
+(defn time-ns [(clock i32)] (-> i64)
+  (unsafe (let [(mut t) (Timespec :sec 0 :nsec 0)]
+            (if (= (libc/clock_gettime clock (mut t)) 0)
+                (+ (* (.sec t) 1000000000) (.nsec t))
+                0))))
+
+(defn now-ns [] (-> i64)
+  (time-ns 6))
+
+(defn unix-seconds [] (-> i64)
+  (/ (time-ns 0) 1000000000))
+
+(defn last-error [] (-> Str)
+  (unsafe (Str::from (cast (slice u8) (os/errno-message (os/errno))))))

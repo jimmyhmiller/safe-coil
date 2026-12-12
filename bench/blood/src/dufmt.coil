@@ -5,12 +5,12 @@
 (export human blocks ratio decimal pct! put! padded! row! indent! header! number!)
 
 (import "safe.str" :use [Str str-of])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.duargs" :use [Options])
 (import "race.dutree" :as tree :use [Tree])
 
 (defn put! :inline (Always) [(out (mut Str)) (s (ref Str))] (-> void)
-  (io/append! (mut out) s 0 (Str::len s)))
+  (mem/append! (mut out) s 0 (Str::len s)))
 
 (defn number! [(out (mut Str)) (n i64)] (-> void)
   (put! (mut out) (str-of "{}" n)))

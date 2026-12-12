@@ -7,18 +7,17 @@ cursor reaches them. Use `-v` for settings needed by `BEGIN`.
 
 ## Build and verify
 
-From `bench/blood` on Apple Silicon, with the installed Coil toolchain and
-the shared I/O dependencies, run
+Run these commands from `bench/blood` on Apple Silicon with Coil installed.
 
 ```sh
 python3 -B build.py awk
 python3 -B tests/cawk.py --bin ../../build/blood/release/cawk --reference /path/to/bawk
 ```
 
-The same code builds with `--use safe.check`. The stricter `race.checked`
-checker confines access to platform primitives to shared libraries. The
-parser, evaluator, optimizers, formatters and regular expression engine run
-inside the checked Coil program. The executable needs no external AWK.
+The package uses `safe.strict` to confine unsafe code to the Safe Coil
+library. The build script also checks the program with `safe.check`. The
+parser, evaluator, optimizers, formatters and regular expression engine
+run inside the checked Coil program. The executable needs no external AWK.
 
 Try these examples from the same directory.
 

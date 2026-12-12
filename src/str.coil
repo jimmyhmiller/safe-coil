@@ -1,6 +1,6 @@
 ;;; Text that owns its bytes.
 (module safe.str)
-(export StrIn Str Text str-of str-push!)
+(export StrIn Str Text str-of str-push! parse-i64)
 (import "coil.primitive" :as primitive)
 (import "coil.fmt" :use [Display Formatter display-fmt])
 (import "safe.core" :use [unsafe Each lend-mut])
@@ -224,3 +224,23 @@
     `(let [(mut ~out) (Str::new)]
        (str-push! (mut ~out) ~format ~@args)
        ~out)))
+
+;;; Read one signed decimal integer, or fallback for an invalid or overflowing value.
+;;; Accumulate a negative number so the most negative i64 is representable.
+(defn parse-i64 [(s (ref Str)) (fallback i64)] (-> i64)
+  (block
+    :value
+      (let [n (Str::len s)
+            neg (and (> n 0) (= (Str::byte s 0) #\-))
+            start (if (or neg (and (> n 0) (= (Str::byte s 0) #\+))) 1 0)
+            (mut v) 0]
+        (when (= n start) (return-from :value fallback))
+        (for i (range start n)
+          (let [d (- (cast i64 (Str::byte s i)) 48)]
+            (when (or (< d 0)
+                      (> d 9)
+                      (< v -922337203685477580)
+                      (and (= v -922337203685477580) (> d (if neg 8 7))))
+              (return-from :value fallback))
+            (set! v (- (* v 10) d))))
+        (if neg v (- 0 v)))))

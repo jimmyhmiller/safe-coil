@@ -8,7 +8,7 @@
 (import "safe.vec" :use [Vec])
 (import "safe.map" :use [Map])
 (import "safe.core" :use [borrow])
-(import "race.entry" :use [Folder])
+(import "safe.fs" :use [Folder])
 (import "race.order" :as order)
 (import "race.dutree" :as tree :use [Tree node bytes path])
 (import "race.duargs" :use [Options])

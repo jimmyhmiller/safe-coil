@@ -5,12 +5,13 @@
 
 (export read write!)
 
-(import "safe.str" :use [Str str-of])
+(import "safe.str" :use [parse-i64 Str str-of])
 (import "safe.vec" :use [Vec])
 (import "safe.core" :use [borrow])
-(import "race.io" :as io)
-(import "race.darwin" :as dar)
-(import "race.entry" :as ent :use [Attr Folder File Link])
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files :use [Attr Folder File Link])
 (import "race.duargs" :use [Options])
 (import "race.dutree" :as tree :use [Tree Part Flags Scan node])
 (import "race.durank" :use [View])
@@ -24,7 +25,7 @@
   (cond
     (= (j/kind v) j/Missing) fallback
     (= (j/kind v) j/Int) (.at v)
-    (= (j/kind v) j/Literal) (io/num (j/extract doc v) -1)
+    (= (j/kind v) j/Literal) (parse-i64 (j/extract doc v) -1)
     :else -1))
 
 ;;; Device and inode fields have the full unsigned width. Their bit
@@ -78,7 +79,7 @@
                 (cond
                   dir Folder
                   (= (j/kind (j/named doc item "symlink")) j/True) Link
-                  (= (j/kind (j/named doc item "notreg")) j/True) ent/Unknown
+                  (= (j/kind (j/named doc item "notreg")) j/True) files/Unknown
                   :else File)]
           (when (or (!= (j/kind label) j/StringValue)
                     (> (j/n label) 32768)
@@ -107,14 +108,14 @@
                           (* modified 1000000000)
                           0))]
             (when (or (= n 0)
-                      (< (io/find-byte name 0 n 0) n)
+                      (< (mem/find-byte name 0 n 0) n)
                       (and (> depth 0)
-                           (or (io/eq? name ".")
-                               (io/eq? name "..")
-                               (< (io/find-byte name 0 n 47) n))))
+                           (or (mem/eq? name ".")
+                               (mem/eq? name "..")
+                               (< (mem/find-byte name 0 n 47) n))))
               (return-from :answer false))
             (if dir
-                (let [path (if (= depth 0) (clone name) (ent/joined prefix name))
+                (let [path (if (= depth 0) (clone name) (files/joined prefix name))
                       id (tree/directory! (mut p) parent depth path a flags)]
                   (for i (range 1 (j/n v))
                     (unless (import-node! doc
@@ -133,7 +134,7 @@
 (defn read [(file (ref Str)) (o (ref Options))] (-> (Option Tree))
   (block
     :result
-      (let [start (dar/now-ns)
+      (let [start (sys/now-ns)
             raw
               (match (io/read-all file)
                 (Some [s] s)
@@ -166,7 +167,7 @@
                 (mut scan) (Scan :lca (.lca o))]
             (Vec::push! (mut (.parts t)) p)
             (tree/finish! (mut t) (mut scan))
-            (set! (.ms t) (/ (- (dar/now-ns) start) 1000000))
+            (set! (.ms t) (/ (- (sys/now-ns) start) 1000000))
             (Some t))))))
 
 (defn describe! [(out (mut Str)) (t (ref Tree)) (id i64)] (-> void)
@@ -204,7 +205,7 @@
       (describe! (mut out) t id)
       (when (> (Str::len out) 65536)
         (unless (io/write! fd out) (return-from :answer false))
-        (io/clear! (mut out)))
+        (mem/clear! (mut out)))
       (when dir
         (let [children (hierarchy/children family id)]
           (for i (range 0 (Vec::len children))
@@ -219,7 +220,7 @@
         root (.root t)
         family (hierarchy/build v false)
         (mut out) (Str::from "[1,2,{\"progname\":\"cdu\",\"progver\":\"0.1.0\",\"timestamp\":")]
-    (put! (mut out) (str-of "{}" (dar/unix-seconds)))
+    (put! (mut out) (str-of "{}" (sys/unix-seconds)))
     (Str::push-text! (mut out) "},")
     (when (!= (.kind (node t root)) Folder)
       (Str::push-text! (mut out) "[{\"name\":\".\"},"))
@@ -231,8 +232,8 @@
 
 (defn write! [(v (ref View)) (file (ref Str))] (-> bool)
   (and (>= (.root (.tree v)) 0)
-       (if (io/eq? file "-")
+       (if (mem/eq? file "-")
            (send! v 1)
            (match (io/open-output file false)
              (None [] false)
-             (Some [out] (send! v (.fd out)))))))
+             (Some [out] (send! v (io/output-fd out)))))))

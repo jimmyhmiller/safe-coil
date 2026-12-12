@@ -30,7 +30,8 @@
 (import "safe.core" :use [nth])
 (import "race.grepargs" :use [Options JSON NORMAL COUNT HITS WITH WITHOUT])
 (import "race.regex" :use [Match])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
 (import "race.regexchars" :as c)
 
 (defstruct Line [(start i64) (end i64) (next i64) (number i64) (offset i64)])
@@ -57,7 +58,7 @@
 
 (defn reset! [(batch (mut Batch))] (-> void)
   (set! (.count batch) 0)
-  (io/clear! (mut (.values batch))))
+  (mem/clear! (mut (.values batch))))
 
 (defn add-piece! [(batch (mut Batch)) (piece Piece)] (-> void)
   (let [i (.count batch)]
@@ -76,19 +77,19 @@
   (set! (.nanos a) (+ (.nanos a) (.nanos b))))
 
 (defn display [(o (ref Options)) (path (ref Str))] (-> Str)
-  (if (io/eq? path "-")
+  (if (mem/eq? path "-")
       (Str::from "<stdin>")
       (let [n (Str::len path)
             (mut result) (Str::with-capacity n)]
         (if (= (.path-sep o) #\/)
-            (io/append! (mut result) path 0 n)
+            (mem/append! (mut result) path 0 n)
             (for i (range 0 n)
               (let [ch (Str::byte path i)]
                 (Str::push! (mut result) (if (= ch #\/) (.path-sep o) ch)))))
         result)))
 
 (defn append! :inline (Always) [(b (mut Str)) (s (ref Str))] (-> void)
-  (io/append! (mut b) s 0 (Str::len s)))
+  (mem/append! (mut b) s 0 (Str::len s)))
 
 (defn path! [(b (mut Str)) (o (ref Options)) (path (ref Str))] (-> void)
   (when (and (.hyperlinks o) (.color o))
@@ -235,17 +236,17 @@
           (when (and (> stop start) (> stop at))
             (when (> start at)
               (when marked (mark! (mut b) true false) (set! marked false))
-              (io/append! (mut b) data at start)
+              (mem/append! (mut b) data at start)
               (set! at start))
             (unless marked
               (mark! (mut b) true true)
               (set! extra (+ extra 17))
               (set! marked true))
             (let [last (if (> stop end) end stop)]
-              (io/append! (mut b) data at last)
+              (mem/append! (mut b) data at last)
               (set! at last))))))
     (when marked (mark! (mut b) true false))
-    (io/append! (mut b) data at end)
+    (mem/append! (mut b) data at end)
     extra))
 
 (defn one-hit! [(b (mut Str))
@@ -272,7 +273,7 @@
         (omit! (mut b) true 0)
         (let [cut (if long (preview-end data lo hi (.columns o)) hi)]
           (mark! (mut b) marked true)
-          (io/append! (mut b) data lo cut)
+          (mem/append! (mut b) data lo cut)
           (mark! (mut b) marked false)
           (when long (preview! (mut b) 0))))
     (terminator! (mut b) o line true)
@@ -297,7 +298,7 @@
         (let [cut (if long (preview-end data lo end (.columns o)) end)]
           (if (and (.color o) (or selected (.invert o)))
               (set! extra (highlights! (mut b) data batch lo cut focus))
-              (io/append! (mut b) data lo cut))
+              (mem/append! (mut b) data lo cut))
           (when long
             (let [(mut more) -1]
               (when measured
@@ -352,14 +353,14 @@
   (let [(mut at) start]
     (for i (range 0 (.count batch))
       (let [piece (Vec::at (.items batch) i)]
-        (io/append! (mut output) data at (.. piece span start))
+        (mem/append! (mut output) data at (.. piece span start))
         (let [lo (Str::len output)]
-          (io/append! (mut output) (.values batch) (.. piece value start) (.. piece value end))
+          (mem/append! (mut output) (.values batch) (.. piece value start) (.. piece value end))
           (add-piece! (mut projected)
                       (Piece
                         :span (Match :start lo :end (Str::len output)))))
         (set! at (.. piece span end))))
-    (io/append! (mut output) data at end)))
+    (mem/append! (mut output) data at end)))
 
 (defn replaced! [(b (mut Str))
                  (o (ref Options))
@@ -402,13 +403,13 @@
             start (.. piece value start)
             stop (.. piece value end)]
         (while (< source lo)
-          (set! source (io/find-byte data source lo (.term o)))
+          (set! source (mem/find-byte data source lo (.term o)))
           (when (< source lo)
             (set! number (+ number 1))
             (set! source (+ source 1))))
         (let [(mut row) number
               (mut at) start]
-          (loop (let [end (io/find-byte (.values batch) at stop (.term o))
+          (loop (let [end (mem/find-byte (.values batch) at stop (.term o))
                       last (without-cr (.values batch) o at end)
                       physical
                         (Line
@@ -451,7 +452,7 @@
             column (+ 1 (- (.. (Vec::at (.items batch) 0) span start) (.start line)))]
         (project! (mut output) (mut projected) data (.start line) (.next line) batch)
         (while (< at (Str::len output))
-          (let [end (io/find-byte output at (Str::len output) (.term o))
+          (let [end (mem/find-byte output at (Str::len output) (.term o))
                 complete (< end (Str::len output))
                 hi (if complete (without-cr output o at end) end)
                 next (if complete (+ end 1) end)

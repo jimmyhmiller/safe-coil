@@ -7,7 +7,8 @@
 (import "coil.math" :as math)
 (import "coil.primitive" :as primitive)
 (import "coil.simd" :as simd)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
 (import "race.bytebits" :as bits)
 (import "race.regexliteral" :as literal)
 (import "race.awkio" :as stream)
@@ -59,11 +60,11 @@
   (let [lo (.start span)
         hi (.end span)]
     (if (and (= (.width f) 0) (< (.prec f) 0))
-        (io/append! (mut out) s lo hi)
+        (mem/append! (mut out) s lo hi)
         (let [end (if (< (.prec f) 0) hi (math/min hi (tx/char-index s lo (.prec f) utf)))
               pad (- (.width f) (tx/char-count s lo end utf))]
           (unless (.left f) (fmt/repeat-byte! (mut out) 32 pad))
-          (io/append! (mut out) s lo end)
+          (mem/append! (mut out) s lo end)
           (when (.left f) (fmt/repeat-byte! (mut out) 32 pad))))))
 
 (defn add-number! [(out (mut Str)) (x f64) (f fmt/Spec)] (-> void)
@@ -93,11 +94,11 @@
   (for i (range 0 (len (.pieces plan)))
     (let [part (Vec::at (.pieces plan) i)
           span (sc/field! s lo hi (.sep plan) (mut cursor) (.field part))]
-      (io/append! (mut out) (.literal part) 0 (Str::len (.literal part)))
+      (mem/append! (mut out) (.literal part) 0 (Str::len (.literal part)))
       (if (= (.verb (.format part)) 115)
           (add-string! (mut out) s span (.format part) utf)
           (add-number! (mut out) (sc/number s span) (.format part)))))
-  (io/append! (mut out) (.tail plan) 0 (Str::len (.tail plan))))
+  (mem/append! (mut out) (.tail plan) 0 (Str::len (.tail plan))))
 
 (defn delta! :inline (Always) [(u Update)
                                (sep u8)
@@ -129,7 +130,7 @@
 
 (defn last-line! [(m (mut Machine)) (s (ref Str)) (lo i64) (hi i64)] (-> void)
   (let [end (if (= (Str::byte s (- hi 1)) 10) (- hi 1) hi)
-        prev (io/find-last s lo end 10)]
+        prev (mem/find-last s lo end 10)]
     (last-record! (mut m) s (if (= prev end) lo (+ prev 1)) end)))
 
 (defn initial [(m (ref Machine)) (u Update)] (-> f64)
@@ -242,7 +243,7 @@
         (st/new-record! (mut m) (v/text text))))
     (if (.print-after plan)
         (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ors)))
-        (io/truncate! (mut (.out m)) before))
+        (mem/truncate! (mut (.out m)) before))
     (and last (> changed 0))))
 
 (defn output-records! [(plan (ref Plan)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
@@ -276,7 +277,7 @@
         (do
           (stream/flush! (mut m))
           (unless (io/put! 1 s from to) (st/fail! (mut m) "write error on standard output")))
-        (io/append! (mut (.out m)) s from to))
+        (mem/append! (mut (.out m)) s from to))
     (when (and (= to (Str::len s)) (!= (Str::byte s (- to 1)) 10)) (Str::push! (mut (.out m)) 10))
     (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m)))))
 
@@ -285,10 +286,10 @@
                                (offset i64)
                                (left (vec u8 16))
                                (right (vec u8 16))] (-> (mask 16))
-  (let [bytes (io/bytes16 s i)
+  (let [bytes (mem/bytes16 s i)
         newline (simd/v= bytes (simd/vsplat [u8 16] 10))
         a (simd/v= bytes left)
-        pair (if (= offset 0) a (simd/vand a (simd/v= (io/bytes16 s (+ i offset)) right)))]
+        pair (if (= offset 0) a (simd/vand a (simd/v= (mem/bytes16 s (+ i offset)) right)))]
     (simd/vor pair newline)))
 
 ;;; The last distinct byte removes false hits from a repeated first byte.
@@ -339,13 +340,13 @@
                   (set! row (+ 1 at)))
                 (when (or (and pair (<= n 2))
                           (if (<= n 8)
-                              (= (& (io/word s at) (.mask key)) (.bits key))
+                              (= (& (mem/word s at) (.mask key)) (.bits key))
                               (sc/same? s (Span :start at :end (+ at n)) (.needle key))))
                   (set! hit true))))
           (set! events (& events (- events 1)))))
       (set! i (+ i 64)))
     (while (< row end)
-      (let [hi (io/find-byte s row end 10)
+      (let [hi (mem/find-byte s row end 10)
             accepted (!= (or hit (< (search/find key s i hi) hi)) inverted)]
         (if accepted
             (when (< run 0) (set! run row))
@@ -386,9 +387,9 @@
     (while (< at end)
       (let [hit (literal/find s at end (.needle key) probe)]
         (when (= hit end) (break))
-        (let [prev (io/find-last s at hit 10)
+        (let [prev (mem/find-last s at hit 10)
               line (if (= prev hit) at (+ prev 1))
-              stop (io/find-byte s (+ hit n) end 10)
+              stop (mem/find-byte s (+ hit n) end 10)
               after (if (= stop end) end (+ 1 stop))]
           (if inverted
               (emit-range! (mut m) s at line)
@@ -414,7 +415,7 @@
          (<= n 128)
          (= (len (.tail (.filter plan))) 0)
          (= (len (.conditions plan)) 0)
-         (= (io/find-byte (.needle (.filter plan)) 0 n 10) n))))
+         (= (mem/find-byte (.needle (.filter plan)) 0 n 10) n))))
 
 ;;; A whole-record projection with the original terminator can copy a run of
 ;;; adjacent matches in one operation. A final partial line still gets ORS.
@@ -460,7 +461,7 @@
       (let [hi (sc/line-end s at end)
             (mut cursor) (Cursor :at at)
             span (sc/field! s at hi sep (mut cursor) id)]
-        (io/append! (mut (.out m)) s (.start span) (.end span))
+        (mem/append! (mut (.out m)) s (.start span) (.end span))
         (Str::push! (mut (.out m)) 10)
         (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m)))
         (set! count (+ 1 count))
@@ -514,8 +515,8 @@
             begin (sc/boundary! (mut marks) s hi skip)
             end (sc/boundary! (mut marks) s hi 0)]
         (if (and (< end (Str::len s)) (= (Str::byte s end) (.after col)))
-            (io/append! (mut out) s begin (+ 1 end))
-            (do (io/append! (mut out) s begin end) (Str::push! (mut out) (.after col))))
+            (mem/append! (mut out) s begin (+ 1 end))
+            (do (mem/append! (mut out) s begin end) (Str::push! (mut out) (.after col))))
         (set! prior (.field col))))))
 
 (defn plain-output! [(cols (ref (Vec Column)))
@@ -537,7 +538,7 @@
             (for i (range 0 (len cols))
               (let [col (get cols i)
                     span (sc/field! s at hi sep (mut cursor) (.field col))]
-                (io/append! (mut (.out m)) s (.start span) (.end span))
+                (mem/append! (mut (.out m)) s (.start span) (.end span))
                 (Str::push! (mut (.out m)) (.after col)))))
         (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m)))
         (set! count (+ 1 count))
@@ -550,7 +551,7 @@
 (defn projection! [(plan (ref Plan)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
   (let [plain
           (and (= (len (.pieces plan)) 1)
-               (io/eq? (.tail plan) "\n")
+               (mem/eq? (.tail plan) "\n")
                (= (Str::len (.literal (Vec::at (.pieces plan) 0))) 0)
                (= (.verb (.format (Vec::at (.pieces plan) 0))) 115)
                (= (.width (.format (Vec::at (.pieces plan) 0))) 0)
@@ -585,17 +586,17 @@
         len (Str::len (.expanded plan))]
     (while (< at end)
       (let [hit (search/find (.literal plan) s at end)]
-        (when (.print-after plan) (io/append! (mut (.out m)) s at hit))
+        (when (.print-after plan) (mem/append! (mut (.out m)) s at hit))
         (when (= hit end) (break))
         (when (.print-after plan)
-          (io/append! (mut (.out m)) (.expanded plan) 0 len)
+          (mem/append! (mut (.out m)) (.expanded plan) 0 len)
           (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m))))
         (set! at (+ hit size))))
     (when (and (.print-after plan) (!= (Str::byte s (- end 1)) 10))
       (Str::push! (mut (.out m)) 10))
     (when (.ending plan) (stream/advance-counts! (mut m) (sc/count-lines s start end)))
     (let [hi (if (= (Str::byte s (- end 1)) 10) (- end 1) end)
-          prev (io/find-last s start hi 10)
+          prev (mem/find-last s start hi 10)
           lo (if (= prev hi) start (+ prev 1))
           (mut out) (Str::new)
           n

@@ -3,7 +3,9 @@
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
 (import "safe.core" :use [borrow replace!])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
 (import "race.awktext" :as tx)
 (import "race.awkparse" :as p)
 (import "race.awkpattern" :use [Patterns])
@@ -41,20 +43,20 @@
     (for i (range 0 (len env))
       (let [item (Vec::at env i)
             end (Str::len item)
-            mark (io/find-byte item 0 end 61)]
+            mark (mem/find-byte item 0 end 61)]
         (when (< mark end)
           (let [name (tx/part item 0 mark)
                 rank
                   (cond
-                    (io/eq? name "LC_ALL") 3
-                    (io/eq? name "LC_CTYPE") 2
-                    (io/eq? name "LANG") 1
+                    (mem/eq? name "LC_ALL") 3
+                    (mem/eq? name "LC_CTYPE") 2
+                    (mem/eq? name "LANG") 1
                     :else 0)]
-            (when (io/eq? name "POSIXLY_CORRECT") (set! (.strict opts) true))
+            (when (mem/eq? name "POSIXLY_CORRECT") (set! (.strict opts) true))
             (when (and (> rank priority) (< (+ 1 mark) end))
               (let [locale (tx/part item (+ 1 mark) end)]
                 (set! priority rank)
-                (set! (.utf opts) (not (or (io/eq? locale "C") (io/eq? locale "POSIX"))))))))))))
+                (set! (.utf opts) (not (or (mem/eq? locale "C") (mem/eq? locale "POSIX"))))))))))))
 
 ;;; The parser sees a single program. Map a logical line back to its
 ;;; individual -f file, including boundaries after files without a final LF.
@@ -64,7 +66,7 @@
         (mut line) (if (= count 0) 1 (get (.file-lines opts) (- count 1)))
         (mut at) 0]
     (while (< at n)
-      (let [end (io/find-byte text at n 10)]
+      (let [end (mem/find-byte text at n 10)]
         (when (< end n) (set! line (+ line 1)))
         (set! at (+ end 1))))
     (Vec::push! (mut (.file-lines opts)) (+ line 1))
@@ -105,7 +107,7 @@
           (st/init! (mut m) pg (.argv opts) env)
           (let [fs (borrow (.fs opts))
                 value
-                  (if (and (not (.strict opts)) (io/eq? fs "t"))
+                  (if (and (not (.strict opts)) (mem/eq? fs "t"))
                       (Str::from "\t")
                       (tx/unescape fs 0 (Str::len fs) false))]
             (st/replace-var! (mut m) p/v-fs (v/text value)))
@@ -127,13 +129,13 @@
             (when (or (< (Str::len a) 2) (!= (Str::byte a 0) 45)) (break))
             (set! i (+ i 1))
             (cond
-              (io/eq? a "--") (break)
-              (or (io/eq? a "--help") (io/eq? a "-h")) (return-from :exit (help))
-              (or (io/eq? a "--version") (io/eq? a "-V"))
+              (mem/eq? a "--") (break)
+              (or (mem/eq? a "--help") (mem/eq? a "-h")) (return-from :exit (help))
+              (or (mem/eq? a "--version") (mem/eq? a "-V"))
               (return-from :exit (if (io/write! 1 (Str::from "cawk 0.1.0\n")) 0 2))
-              (or (io/eq? a "--safe") (io/eq? a "-safe")) (set! (.restricted opts) true)
-              (io/eq? a "--interpret") (set! (.optimize opts) false)
-              (io/eq? a "--posix") (set! (.strict opts) true)
+              (or (mem/eq? a "--safe") (mem/eq? a "-safe")) (set! (.restricted opts) true)
+              (mem/eq? a "--interpret") (set! (.optimize opts) false)
+              (mem/eq? a "--posix") (set! (.strict opts) true)
               (or (= flag 70) (= flag 118) (= flag 102))
               (let [value
                       (if (> (Str::len a) 2)
@@ -156,7 +158,7 @@
         (when (.restricted opts)
           (for j (range 0 (len (.files opts)))
             (let [name (Vec::at (.files opts) j)]
-              (unless (io/eq? name "-")
+              (unless (mem/eq? name "-")
                 (return-from :exit (report (Str::from "safe mode: -f requires standard input")))))))
         (if (= (len (.files opts)) 0)
             (do
@@ -168,7 +170,7 @@
                 (match (io/read-all name)
                   (None [] (return-from :exit (report (str-of "cannot open program file {}" name))))
                   (Some [text] (append-source! (mut opts) text))))))
-        (Vec::push! (mut (.argv opts)) (io/program-name))
+        (Vec::push! (mut (.argv opts)) (sys/program-name))
         (for j (range i (len args))
           (Vec::push! (mut (.argv opts)) (Str::copy (Vec::at args j))))
         (run! (mut opts) env))))
@@ -176,6 +178,6 @@
 (defn main [] (-> i64)
   ;; A closed output pipe is an I/O error like any other failed write.
   ;; Keep the process signal disposition intact for commands run by AWK.
-  (io/no-sigpipe! 1)
-  (io/no-sigpipe! 2)
-  (command (io/args) (io/environment)))
+  (sys/no-sigpipe! 1)
+  (sys/no-sigpipe! 2)
+  (command (sys/args) (sys/environment)))

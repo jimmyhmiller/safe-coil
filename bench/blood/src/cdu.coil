@@ -3,7 +3,8 @@
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
 (import "safe.sync" :use [Arc])
-(import "race.io" :as io)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
 (import "race.duargs" :as args :use [Options fail])
 (import "race.dutree" :as tree :use [Tree Scan])
 (import "race.duscan" :as fs)
@@ -86,5 +87,5 @@
 
 (defn main [] (-> i64)
   (let [(mut opts) (Options)
-        rc (args/parse! (mut opts) (io/args))]
+        rc (args/parse! (mut opts) (sys/args))]
     (if (>= rc 0) rc (run (Arc::new opts)))))

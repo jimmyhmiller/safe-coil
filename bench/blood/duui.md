@@ -50,7 +50,7 @@ The checked browser drives one scan task and reads progress through per-worker
 locks. Canceling a scan asks workers to stop between directories and detaches
 the task so a blocked filesystem call cannot delay terminal cleanup.
 
-The macOS adapter in `src/duterm.coil` is the browser's trusted interface.
+The browser uses [`safe.terminal`](../../src/terminal.coil) on macOS.
 It uses termios, a fixed-size window query, poll, one-byte reads and a
 signal mask. The terminal owner restores the cursor, alternate screen,
 input mode and previous signal mask on exit. The browser sanitizes control

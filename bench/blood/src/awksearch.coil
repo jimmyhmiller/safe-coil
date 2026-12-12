@@ -6,7 +6,7 @@
 (import "safe.core" :use [borrow])
 (import "safe.str" :use [Str])
 (import "safe.vec" :use [Vec])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.regex" :as rx)
 (import "race.regexparse" :as rp)
 (import "race.regexchars" :as rc)
@@ -79,13 +79,13 @@
       (let [n (Str::len (.needle search))
             limit (+ (- end n) 1)
             (mut at) start]
-        (when (= n 1) (return-from :hit (io/find-byte s at end (.first search))))
-        (when (> n 8) (return-from :hit (io/find-substr s at end (.needle search))))
+        (when (= n 1) (return-from :hit (mem/find-byte s at end (.first search))))
+        (when (> n 8) (return-from :hit (mem/find-substr s at end (.needle search))))
         (while (< at limit)
-          (let [candidate (io/find-byte s at limit (.first search))]
+          (let [candidate (mem/find-byte s at limit (.first search))]
             (when (= candidate limit) (break))
             (when (if (<= (+ candidate 8) (Str::len s))
-                      (= (& (io/word s candidate) (.mask search)) (.bits search))
+                      (= (& (mem/word s candidate) (.mask search)) (.bits search))
                       (scan/same? s (Span :start candidate :end (+ candidate n)) (.needle search)))
               (return-from :hit candidate))
             (set! at (+ 1 candidate))))

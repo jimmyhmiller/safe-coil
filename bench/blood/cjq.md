@@ -7,8 +7,7 @@ and a line can contain several values. The default filter is `.`.
 ## Build and verify
 
 Run these commands from `bench/blood` on Apple Silicon with Coil installed.
-The package uses the shared platform and compression dependencies even
-when building just this command.
+Building `cjq` requires no compression libraries.
 
 ```sh
 python3 -B build.py jq
@@ -17,9 +16,9 @@ python3 -B tests/cjq.py --bin "$bin" --reference /path/to/bjq
 ```
 
 The command, parser, filter compiler, interpreter, decimal conversion, time
-zone reader and shared regex engine use checked Coil. `race.checked` applies
-the `safe.check` rules and restricts unsafe code to the safety library and
-shared platform interfaces. Queries and JSON are processed in the executable.
+zone reader and shared regex engine use checked Coil. `safe.strict` applies
+the `safe.check` rules and confines unsafe code to the Safe Coil library.
+Queries and JSON are processed in the executable.
 
 The local suite uses Python's standard library. It compares exact stdout,
 exit status and the presence of diagnostics with `bjq` 0.1.1 on generated

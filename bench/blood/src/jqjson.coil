@@ -4,7 +4,7 @@
 ;;; escapes, and constants live in a second, append-only byte buffer. All links
 ;;; are checked indices, so either buffer may grow while a filter is running.
 (module race.jqjson)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.jqtext" :as t)
 (import "race.decimal" :as decimal)
 (import "safe.str" :use [Str str-of])
@@ -73,7 +73,7 @@
   (while (> (Vec::len v) n) (Vec::pop! (mut v))))
 
 (defn reset! [(d (mut Doc)) (m Mark)] (-> void)
-  (io/truncate! (mut (.pool d)) (.bytes m))
+  (mem/truncate! (mut (.pool d)) (.bytes m))
   (trim! (mut (.cells d)) (.cells m))
   (trim! (mut (.numbers d)) (.numbers m))
   (Vec::clear! (mut (.scratch d))))
@@ -160,7 +160,7 @@
 
 (defn save! [(d (mut Doc)) (s (ref Str)) (lo i64) (hi i64)] (-> Value)
   (let [at (Str::len (.pool d))]
-    (io/append! (mut (.pool d)) s lo hi)
+    (mem/append! (mut (.pool d)) s lo hi)
     (pooled d at)))
 
 (defn string! [(d (mut Doc)) (s (ref Str))] (-> Value)
@@ -175,7 +175,7 @@
   (t/part (text d v) (start v) (end v)))
 
 (defn append! [(d (ref Doc)) (out (mut Str)) (v Value)] (-> void)
-  (io/append! (mut out) (text d v) (start v) (end v)))
+  (mem/append! (mut out) (text d v) (start v) (end v)))
 
 (defn equal-text? :inline (Always) [(d (ref Doc)) (x Value) (y Value)] (-> bool)
   (and (= (n x) (n y))
@@ -394,11 +394,11 @@
                 (set! (.pos p) (+ i 1))
                 (when (and (not (.copy p)) (= base (Str::len (.pool d))))
                   (return-from :out (from-input segment i)))
-                (io/append! (mut (.pool d)) (.input d) segment i)
+                (mem/append! (mut (.pool d)) (.input d) segment i)
                 (return-from :out (pooled d base)))
               (= b 92)
               (do
-                (io/append! (mut (.pool d)) (.input d) segment i)
+                (mem/append! (mut (.pool d)) (.input d) segment i)
                 (set! i (t/escape! (.input d) i end (mut (.pool d))))
                 (when (< i 0) (return-from :out (missing)))
                 (set! segment i))
@@ -478,7 +478,7 @@
           (let [(mut at) lo]
             (when (.copy p)
               (set! at (- -1 (Str::len (.pool d))))
-              (io/append! (mut (.pool d)) (.input d) lo stop))
+              (mem/append! (mut (.pool d)) (.input d) lo stop))
             (number-token (.input d) lo stop at))))))
 
 (defn read! [(d (mut Doc)) (p (mut Cursor)) (depth i64)] (-> Value)

@@ -1,7 +1,9 @@
 ;;; jq's expression language. The parser resolves names and checks arities
 ;;; once per query. Variable slots are unique even across shadowing bindings.
 (module race.jqsyntax)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
 (import "race.jqlibrary" :as lib)
 (import "race.jqtext" :as t)
 (import "race.jqjson" :as j :use [Doc Value])
@@ -444,7 +446,7 @@
       (unless (= (Str::byte (Str::from name) 0) 95)
         (for i (range lo (+ hi 1))
           (Vec::push! (mut (.names r)) (str-of "{}/{}" name i))))
-      (and (< (.op r) 0) (>= n lo) (<= n hi) (io/eq? (.query r) name)) (set! (.op r) op)
+      (and (< (.op r) 0) (>= n lo) (<= n hi) (mem/eq? (.query r) name)) (set! (.op r) op)
       :else 0)))
 
 (defn registry [(name Str) (arity i64)] (-> Registry)
@@ -615,16 +617,16 @@
 
 (defn format-op [(s (ref Str))] (-> i64)
   (cond
-    (io/eq? s "csv") CSV
-    (io/eq? s "tsv") TSV
-    (io/eq? s "json") JSON
-    (io/eq? s "text") Text
-    (io/eq? s "base64") Base64
-    (io/eq? s "base64d") UnBase64
-    (io/eq? s "uri") URI
-    (io/eq? s "urid") UnURI
-    (io/eq? s "html") HTML
-    (io/eq? s "sh") Shell
+    (mem/eq? s "csv") CSV
+    (mem/eq? s "tsv") TSV
+    (mem/eq? s "json") JSON
+    (mem/eq? s "text") Text
+    (mem/eq? s "base64") Base64
+    (mem/eq? s "base64d") UnBase64
+    (mem/eq? s "uri") URI
+    (mem/eq? s "urid") UnURI
+    (mem/eq? s "html") HTML
+    (mem/eq? s "sh") Shell
     :else -1))
 
 (defstruct Node [(op i64) (a i64) (b i64) (c i64) (slot i64) (v Value)])
@@ -801,7 +803,7 @@
       ; An odd number of backslashes continues a comment through
       ; another physical line, including in a jq script's first lines.
       (while (and (< i end) (= (Str::byte (.source p) i) 35))
-        (loop (let [stop (io/find-byte (.source p) i end 10)
+        (loop (let [stop (mem/find-byte (.source p) i end 10)
                     line (if (and (> stop i) (= (Str::byte (.source p) (- stop 1)) 13)) (- stop 1) stop)
                     (mut k) line]
                 (while (and (> k i) (= (Str::byte (.source p) (- k 1)) 92)) (set! k (- k 1)))
@@ -893,12 +895,12 @@
 ;;; Read the process environment only when the query references it.
 (defn environment! [(p (mut Parser))] (-> i64)
   (when (= (j/kind (.environment p)) j/Missing)
-    (let [entries (io/environment)
+    (let [entries (sys/environment)
           (mut obj) (j/object-room! (mut (.doc p)) (len entries))]
       (for i (range (len entries))
         (let [entry (Vec::at entries i)
               end (Str::len entry)
-              eq (io/find-byte entry 0 end 61)]
+              eq (mem/find-byte entry 0 end 61)]
           (when (and (< eq end) (t/valid? entry 0 end))
             (let [name (j/save! (mut (.doc p)) entry 0 eq)
                   value (j/save! (mut (.doc p)) entry (+ eq 1) end)]
@@ -1054,15 +1056,15 @@
             (cond
               (= c 34)
               (do
-                (io/append! (mut s) (.source p) start i)
+                (mem/append! (mut s) (.source p) start i)
                 (set! (.pos p) (+ i 1))
                 (next! (mut p))
                 (return-from :out (string-piece! (mut p) result s)))
               (and (= c 92) (< (+ i 1) end) (= (Str::byte (.source p) (+ i 1)) 40))
               (do
-                (io/append! (mut s) (.source p) start i)
+                (mem/append! (mut s) (.source p) start i)
                 (set! result (string-piece! (mut p) result s))
-                (io/clear! (mut s))
+                (mem/clear! (mut s))
                 (set! (.pos p) (+ i 2))
                 (next! (mut p))
                 (let [value (expr! (mut p) 1 true true)
@@ -1075,7 +1077,7 @@
                 (set! start i))
               (= c 92)
               (do
-                (io/append! (mut s) (.source p) start i)
+                (mem/append! (mut s) (.source p) start i)
                 (set! i (t/escape! (.source p) i end (mut s)))
                 (when (< i 0) (return-from :out (reject! (mut p) "invalid string escape")))
                 (set! start i))
@@ -1340,7 +1342,7 @@
     (let [v
             (if (= (Str::byte (.source p) (.lo p)) 46)
                 (let [(mut s) (Str::from "0")]
-                  (io/append! (mut s) (.source p) (.lo p) (.pos p))
+                  (mem/append! (mut s) (.source p) (.lo p) (.pos p))
                   (j/save-number! (mut (.doc p)) s 0 (Str::len s)))
                 (j/save-number! (mut (.doc p)) (.source p) (.lo p) (.pos p)))]
       (next! (mut p))
@@ -1515,7 +1517,7 @@
           (return-from :out (j/missing)))
         (when negative (Str::push! (mut number) 45))
         (when (= (Str::byte (.source p) (.lo p)) 46) (Str::push! (mut number) 48))
-        (io/append! (mut number) (.source p) (.lo p) (.pos p))
+        (mem/append! (mut number) (.source p) (.lo p) (.pos p))
         (next! (mut p))
         (j/save-number! (mut (.doc p)) number 0 (Str::len number)))
       (match! (mut p) 40)

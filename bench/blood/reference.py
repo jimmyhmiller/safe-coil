@@ -33,9 +33,10 @@ def sha(path):
 
 
 def source_hash():
-    """Identify both Coil packages, independent of the checkout location."""
+    """Identify the tools and their Safe Coil packages, independent of the checkout location."""
     digest = hashlib.sha256()
-    for root in (HERE.parents[1], HERE):
+    safe = HERE.parents[1]
+    for root in (safe, safe / "optional/compression", HERE):
         for file in [root / "Coil.toml", *sorted((root / "src").glob("*.coil"))]:
             digest.update(str(file.relative_to(HERE.parents[1])).encode() + b"\0" + bytes.fromhex(sha(file)))
     return digest.hexdigest()

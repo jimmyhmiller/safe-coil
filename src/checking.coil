@@ -15,7 +15,7 @@
 ;;; - raw memory is followed only inside `(unsafe …)`, and a form the rules do not
 ;;;   cover is refused outside it.
 (module safe.checking)
-(export check-modules own-modules)
+(export check-modules check-interface own-modules)
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :as slice)
 (import "coil.meta" :as meta)
@@ -2715,12 +2715,11 @@
       (fail! form "safe: only safe.alloc implements Alloc; give a collection another allocator through a Lease")
       0))
 
-;;; Is the module record M one of the program's own? This module and `safe.check`
-;;; are the compiler's code: they run while the program is compiled, never in
-;;; it. So does any function that takes or returns `Code` (see `check-function!`).
+;;; This module is the implementation of the checker. Its clients, including
+;;; the policy modules, are checked in the usual way. Functions that take or
+;;; return Code run at compile time (see check-function!).
 (defn own? [(m Code)] (-> bool)
   (and (meta/user-module? m)
-       (not (primitive/code-eq (get m 0) `safe.check))
        (not (primitive/code-eq (get m 0) `safe.checking))))
 
 ;;; The names of the program's own modules, of the records MODULES.
@@ -2735,25 +2734,80 @@
 ;;; `unsafe` its own code wrote is refused. One a macro of a module that may
 ;;; vouch wrote, around code that macro wrote, is that module's to vouch for.
 (defn check-modules [(modules Code) (checked Code) (vouchers Code)] (-> Code)
+  (check-interface modules checked vouchers `()))
+
+;;; A policy can also keep representations and low-level helpers private to
+;;; the modules that vouch. HIDDEN names types whose constructors and fields
+;;; are private, and functions shared only by the library's implementation.
+(defn check-interface [(modules Code) (checked Code) (vouchers Code) (hidden Code)] (-> Code)
   (for m (iter modules)
     (when (name-in? (get m 0) checked)
       (let [vouches (name-in? (get m 0) vouchers)]
         (for form (iter (primitive/code-rest m))
           (when (primitive/code-from-user? form)
             (check-top! checked (get m 0) form)
-            (unless vouches (refuse-own-unsafe! checked vouchers form)))))))
+            (unless vouches (check-access! checked vouchers hidden form)))))))
   `0)
 
-;;; Refuse each `(unsafe …)` in FORM that the module's own code wrote: one with
-;;; something inside it that was written by hand, or by a macro of a module
-;;; CHECKED names that VOUCHERS does not.
-(defn refuse-own-unsafe! [(checked Code) (vouchers Code) (form Code)] (-> i64)
+;;; Inspect resolved identities so aliases, type arguments and qualification
+;;; do not change access. Field selection needs the type of the base, including
+;;; when the whole expression is the destination of a store.
+(defn internal-use? [(vouchers Code) (hidden Code) (form Code)] (-> bool)
+  (if (field-form? form)
+      (let [t (pointee (type-of (field-base form)))]
+        (name-in? (if (primitive/code-list? t) (get t 0) t) hidden))
+      (match (primitive/code-decl form)
+        (primitive/Declared [home kind name signature]
+          (match kind
+            ; A type application, e.g. (Map Key bool), resolves to
+            ; the same declaration, but only a construction has a value type.
+            (primitive/StructDecl []
+              (and (name-in? name hidden)
+                   (match (primitive/type-of form) (primitive/TypeIs [_] true) (_ false))))
+            (primitive/FunctionDecl [] (name-in? name hidden))
+            ; A borrowing method may return a checked view, never a raw
+            ; slice of an owner's storage that could outlive that owner.
+            (primitive/MethodDecl []
+              (and (name-in? home vouchers)
+                   (primitive/code-list? signature) (> (len signature) 1)
+                   (head-is? (get signature 1) `slice)))
+            (_ false)))
+        (_ false))))
+
+;;; A library macro may use a private helper, but any code supplied by its
+;;; caller is still checked. The same distinction applies to unsafe blocks.
+(defn check-access! [(checked Code) (vouchers Code) (hidden Code) (form Code)] (-> i64)
   (when (primitive/code-list? form)
     (if (expanded-by? form `(safe.core.unsafe))
         (when (written-here? checked vouchers form true)
-          (fail! form "safe: (unsafe …) vouches for code the checker cannot, and this module may not vouch: only the platform and the safe library may"))
-        (for part (iter form) (refuse-own-unsafe! checked vouchers part))))
+          (fail! form "safe: (unsafe …) vouches for code the checker cannot, and this module may not vouch: only the designated library modules may"))
+        (do
+          (when (and (> (len hidden) 0) (internal-use? vouchers hidden form)
+                     (not (match (primitive/code-macro-of form)
+                            (primitive/ExpandedBy [q] (name-in? (module-of-name q) vouchers))
+                            (_ false))))
+            (fail! form "safe: this is private to the library; use the public operations of its type"))
+          (for part (iter form) (check-access! checked vouchers hidden part)))))
   0)
+
+;;; A library macro may specialize a generated call at a type provided by
+;;; its caller, e.g. a deflocal of (Vec (Box i64)). Only skip type vectors
+;;; in a call's type argument position. Other vectors, such as the bindings
+;;; of a let, can contain executable expressions supplied by the caller.
+(defn call-types? [(form Code) (i i64) (part Code)] (-> bool)
+  (and (type-arguments? part)
+       (or (and (= i 1)
+                (match (primitive/code-decl form)
+                  (primitive/Declared [_ kind _ _]
+                    (match kind
+                      (primitive/FunctionDecl [] true)
+                      (primitive/MethodDecl [] true)
+                      (primitive/StructDecl [] true)
+                      (primitive/VariantDecl [] true)
+                      (_ false)))
+                  (_ false)))
+           (and (= i 2) (primitive/code-sym? (get form 0))
+                (primitive-named? (get form 0) `(fnptr-of))))))
 
 ;;; Is something in FORM, an `unsafe`'s expansion, written by hand or by a macro of
 ;;; a module that may not vouch?
@@ -2763,17 +2817,18 @@
 (defn written-here? [(checked Code) (vouchers Code) (form Code) (body bool)] (-> bool)
   (block :found
     ; The first element of the expansion is the macro's own `do`.
-    (for part (iter (if body (primitive/code-rest form) form))
-      (when (or body (primitive/code-list? part))
-        (when (match (primitive/code-macro-of part)
-                (primitive/Handwritten [] true)
-                (primitive/ExpandedBy [q]
-                  (let [home (module-of-name q)]
-                    (and (name-in? home checked) (not (name-in? home vouchers)))))
-                (_ false))
-          (return-from :found true))
-        (when (and (primitive/code-list? part) (written-here? checked vouchers part false))
-          (return-from :found true))))
+    (for i (range (if body 1 0) (len form))
+      (let [part (get form i)]
+        (when (or body (and (primitive/code-list? part) (not (call-types? form i part))))
+          (when (match (primitive/code-macro-of part)
+                  (primitive/Handwritten [] true)
+                  (primitive/ExpandedBy [q]
+                    (let [home (module-of-name q)]
+                      (and (name-in? home checked) (not (name-in? home vouchers)))))
+                  (_ false))
+            (return-from :found true))
+          (when (and (primitive/code-list? part) (written-here? checked vouchers part false))
+            (return-from :found true)))))
     false))
 
 ;;; The module of the qualified name Q: everything before its last `.`.

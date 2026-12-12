@@ -1,0 +1,116 @@
+;;; A client of the Darwin filesystem and process interfaces. The
+;;; harness provides a file, a directory and a symbolic link in tree/.
+(module client.system)
+
+(import "safe.str" :use [Str])
+(import "safe.vec" :use [Vec])
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.fs" :as fs)
+(import "safe.process" :as proc)
+(import "safe.system" :as sys)
+(import "safe.terminal" :as term)
+
+(defn scan [(dir (ref fs/Directory)) (layout i64)] (-> void)
+  (let [(mut data) (Str::new)
+        end (fs/read! dir (mut data) layout)
+        (mut i) 0
+        (mut found) 0]
+    (assert (> end 0))
+    (while (< i end)
+      (let [entry (fs/record data i layout end)
+            attr (fs/attributes data i layout (.kind entry))]
+        (assert (and (> (.next entry) i) (<= (.next entry) end)))
+        (set! i (.next entry))
+        (unless (= (.kind entry) fs/Skip)
+          (let [name (mem/copy-range data (.lo entry) (.hi entry))]
+            (cond
+              (mem/eq? name "one")
+              (do
+                (assert (= (.kind attr) fs/File))
+                (unless (= layout fs/Names) (assert (= (.bytes attr) 5)))
+                (set! found (| found 1)))
+              (mem/eq? name "other") (do (assert (= (.kind attr) fs/Folder)) (set! found (| found 2)))
+              (mem/eq? name "link") (do (assert (= (.kind attr) fs/Link)) (set! found (| found 4)))
+              :else (panic "unexpected directory entry"))))))
+    (assert (= found 7)))
+  0)
+
+(defn paths [] (-> void)
+  (let [tree (Str::from "tree")
+        path (fs/joined tree (Str::from "one"))
+        link (Str::from "tree/link")
+        (mut scratch) (Str::new)]
+    (assert (= (.bytes (fs/stat! (mut scratch) path fs/Details true)) 5))
+    (assert (= (.kind (fs/stat! (mut scratch) path -1 true)) 0))
+    (assert (= (fs/kind link false) fs/Link))
+    (assert (= (fs/kind link true) fs/File))
+    (assert (not (fs/exists? (Str::from "tree/one\x00;hidden"))))
+    (match (fs/absolute (Str::from "tree/one\x00;hidden"))
+      (Some [_] (panic "accepted embedded NUL"))
+      (None [] 0))
+    (match (fs/open-directory tree false)
+      (None [] (panic "missing directory"))
+      (Some [d]
+            (assert (= (fs/read! d (mut scratch) 999) -1))
+            (scan d fs/Names)
+            (match (fs/open-relative d path (fs/basename path))
+              (None [] (panic "missing file"))
+              (Some [f]
+                    (let [(mut file) f
+                          (mut s) (Str::new)]
+                      (assert (= (io/read-chunk! (mut file) (mut s)) 5))
+                      (assert (mem/eq? s "hello")))))
+            (match (fs/open-relative d path -9223372036854775808)
+              (None [] 0)
+              (Some [_] (panic "accepted negative offset")))
+            (match (fs/open-child d path 9223372036854775807 false)
+              (None [] 0)
+              (Some [_] (panic "accepted excessive offset")))))
+    (match (fs/open-directory tree false)
+      (None [] (panic "could not reopen directory"))
+      (Some [d] (scan d fs/Details))))
+  0)
+
+(defn pipes [] (-> void)
+  (let [(mut args) (Vec::new [Str])]
+    (Vec::push! (mut args) (Str::from "/usr/bin/printf"))
+    (Vec::push! (mut args) (Str::from "%s"))
+    (Vec::push! (mut args) (Str::from "a b $USER *"))
+    (match (proc/pipe! args true)
+      (None [] (panic "could not start printf"))
+      (Some [reader]
+            (let [(mut p) reader
+                  (mut s) (Str::new)]
+              (assert (not (proc/emit! (mut p) (Str::from "no"))))
+              (assert (= (proc/read-chunk! (mut p) (mut s)) 11))
+              (assert (mem/eq? s "a b $USER *"))
+              (assert (= (proc/close! (mut p)) 0))
+              (assert (= (proc/close! (mut p)) -1))
+              (assert (= (proc/read-block! (mut p) (mut s) 1) -1)))))
+    (Vec::push! (mut args) (Str::from "embedded\x00;nul"))
+    (assert (= (proc/run! args) -1)))
+  (match (proc/shell-pipe! (Str::from "cat > output") false)
+    (None [] (panic "could not start writer"))
+    (Some [writer]
+          (let [(mut p) writer]
+            (assert (proc/emit! (mut p) (Str::from "piped")))
+            (assert (= (proc/close! (mut p)) 0)))))
+  (match (io/read-file (Str::from "output"))
+    (None [] (panic "no child output"))
+    (Some [s] (assert (mem/eq? s "piped"))))
+  (assert (= (proc/system! (Str::from "exit 23")) 23))
+  0)
+
+(defn main [] (-> i64)
+  (let [argv (sys/args)]
+    (assert (= (Vec::len argv) 1))
+    (assert (mem/eq? (Vec::at argv 0) "one argument")))
+  (assert (> (sys/cpus) 0))
+  (match (term/open)
+    (Some [_] (panic "non-tty accepted"))
+    (None [] 0))
+  (paths)
+  (pipes)
+  (println "system ok")
+  0)

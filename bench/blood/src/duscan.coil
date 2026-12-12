@@ -10,9 +10,10 @@
 (import "safe.thread" :use [spawn Task])
 (import "safe.sync" :use [Arc])
 (import "safe.core" :use [borrow replace!])
-(import "race.entry" :as ent :use [Attr File Folder Link])
-(import "race.io" :as io)
-(import "race.darwin" :as dar)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files :use [Attr File Folder Link])
 (import "race.glob" :as glob)
 (import "race.jobs" :use [Jobs Local])
 (import "race.duargs" :as args :use [Options])
@@ -23,30 +24,30 @@
    (info Attr)
    (parent i64)
    (depth i64)
-   (anchor ent/Anchor :default (ent/Anchor))
+   (anchor files/Anchor :default (files/Anchor))
    (parents (Vec Key) :default (Vec::new [Key]))])
 
 (defstruct Scratch
   [(children (Local Job) :default (Local :stack (Vec::new [Job])))
-   (limit i64 :default (dar/parent-limit))
+   (limit i64 :default (files/parent-limit))
    (seen (Map Key bool) :default (Map::new [Key bool]))
-   (data Str :default (dar/buffer 65536))
-   (stat Str :default (dar/buffer 4096))
+   (data Str :default (mem/zeroed 65536))
+   (stat Str :default (mem/zeroed 4096))
    (path Str :default (Str::with-capacity 256))])
 
 (defn cache? [(path (ref Str))] (-> bool)
-  (let [tag (ent/joined path (Str::from "CACHEDIR.TAG"))]
-    (and (= (ent/kind tag false) File)
+  (let [tag (files/joined path (Str::from "CACHEDIR.TAG"))]
+    (and (= (files/kind tag false) File)
          (match (io/open-input tag)
            (None [] false)
            (Some [input]
                  (let [(mut f) input
                        (mut prefix) (Str::new)]
                    (and (= (io/read-block! (mut f) (mut prefix) 43) 43)
-                        (io/eq? prefix "Signature: 8a477f597d28d172789f06886806bc55"))))))))
+                        (mem/eq? prefix "Signature: 8a477f597d28d172789f06886806bc55"))))))))
 
 (defn kernel? [(path (ref Str))] (-> bool)
-  (or (io/eq? path "/proc") (io/eq? path "/sys") (io/eq? path "/dev")))
+  (or (mem/eq? path "/proc") (mem/eq? path "/sys") (mem/eq? path "/dev")))
 
 (defn excluded? [(o (ref Options)) (path (ref Str)) (base i64) (folder bool)] (-> bool)
   (block :answer
@@ -58,11 +59,11 @@
         (when (and (> hi 0) (or (not dir) folder))
           (let [from
                   (cond
-                    (= (io/find-byte pat 0 hi 47) hi) base
-                    (and (>= base 2) (ent/same? path 0 2 "./")) 2
+                    (= (mem/find-byte pat 0 hi 47) hi) base
+                    (and (>= base 2) (mem/same? path 0 2 "./")) 2
                     :else 0)]
             (when (if dir
-                      (glob/test? (ent/copy-range pat 0 hi) path from (Str::len path) false)
+                      (glob/test? (mem/copy-range pat 0 hi) path from (Str::len path) false)
                       (glob/test? pat path from (Str::len path) false))
               (return-from :answer true))))))
     false))
@@ -89,7 +90,7 @@
                 (parent i64)
                 (o (ref Options))
                 (info (ref Attr))
-                (handle (ref (Arc dar/Directory)))
+                (handle (ref (Arc files/Directory)))
                 (base i64)] (-> void)
   (block :done
     (let [key (Key :dev (.dev info) :ino (.ino info))]
@@ -102,7 +103,7 @@
               (Job
                 :path (clone (.path work))
                 :info info
-                :anchor (ent/anchor handle base (.limit work))
+                :anchor (files/anchor handle base (.limit work))
                 :parent parent
                 :depth (+ (.depth dir) 1))]
         (when (and (.follow o) (.links o))
@@ -122,31 +123,31 @@
     (let [id (tree/directory! (mut part) (.parent dir) (.depth dir) (.path dir) (.info dir) f)
           depth (+ 1 (.depth dir))
           handle
-            (match (ent/open-at (.anchor dir) (.path dir) (or (.follow o) (= (.depth dir) 0)))
+            (match (files/open-at (.anchor dir) (.path dir) (or (.follow o) (= (.depth dir) 0)))
               (None [] (issue! (mut part) o (.path dir)) (return-from :done 0))
               (Some [d] (Arc::new d)))
-          end (ent/read! (Arc::get handle) (mut (.data work)) layout)
+          end (files/read! (Arc::get handle) (mut (.data work)) layout)
           (mut at) 0]
       (when (< end 0) (issue! (mut part) o (.path dir)) (return-from :done 0))
-      (io/clear! (mut (.path work)))
-      (io/append! (mut (.path work)) (.path dir) 0 (Str::len (.path dir)))
-      (ent/slash! (mut (.path work)))
+      (mem/clear! (mut (.path work)))
+      (mem/append! (mut (.path work)) (.path dir) 0 (Str::len (.path dir)))
+      (files/slash! (mut (.path work)))
       (let [base (Str::len (.path work))
             exclusions (> (Vec::len (.exclude o)) 0)]
         (while (< at end)
           (let [pos at
-                rec (ent/record (.data work) at layout end)
+                rec (files/record (.data work) at layout end)
                 k (.kind rec)
-                (mut a) (ent/attributes (.data work) pos layout k)]
+                (mut a) (files/attributes (.data work) pos layout k)]
             (set! at (.next rec))
             (when (= k 0) (issue! (mut part) o (.path dir)) (continue))
             (when (and (.one-fs o) (!= (.dev a) (.dev (.info dir)))) (continue))
             (when (or exclusions (= k Folder) (and (= k Link) (.follow o)))
-              (io/truncate! (mut (.path work)) base)
-              (io/append! (mut (.path work)) (.data work) (.lo rec) (.hi rec))
+              (mem/truncate! (mut (.path work)) base)
+              (mem/append! (mut (.path work)) (.data work) (.lo rec) (.hi rec))
               (when (and exclusions (excluded? o (.path work) base (= k Folder))) (continue))
               (when (and (= k Link) (.follow o))
-                (set! a (ent/stat! (mut (.stat work)) (.path work) layout true))
+                (set! a (files/stat! (mut (.stat work)) (.path work) layout true))
                 (when (= (.kind a) 0)
                   (set! (.links part) (+ (.links part) 1))
                   (issue! (mut part) o (.path work))
@@ -165,10 +166,10 @@
         ; JSON, interactive and ranked reports retain both byte counts.
         layout
           (cond
-            (.meta f) ent/Times
-            (.keep f) ent/Usage
-            (.apparent f) ent/Apparent
-            :else ent/Disk)
+            (.meta f) files/Times
+            (.keep f) files/Usage
+            (.apparent f) files/Apparent
+            :else files/Disk)
         (mut part) (Part :worker index)
         (mut bytes) 0]
     (loop (match (Jobs::next! queue (mut (.children scratch)))
@@ -229,15 +230,15 @@
 (defn scan [(config (ref (Arc Options))) (root (ref Str)) (state (mut Scan))] (-> Tree)
   (let [o (Arc::get config)
         f (tree/flags o)
-        (mut data) (dar/buffer 4096)
-        start (dar/now-ns)
-        a (ent/stat! (mut data) root (if (.meta f) ent/Times ent/Usage) (.follow o))
+        (mut data) (mem/zeroed 4096)
+        start (sys/now-ns)
+        a (files/stat! (mut data) root (if (.meta f) files/Times files/Usage) (.follow o))
         key (Key :dev (.dev a) :ino (.ino a))
         (mut t) (Tree)]
     (cond
       (= (.kind a) 0)
       (do
-        (set! (.error t) (dar/last-error))
+        (set! (.error t) (sys/last-error))
         (unless (or (.json o) (.tty o)) (io/write! 2 (str-of "cdu: {}: {}\n" root (.error t))))
         (set! (.errors t) 1))
       (and (not (.links o)) (Map::has? (.roots state) key)) 0
@@ -250,5 +251,5 @@
         (tree/leaf! (mut p) -1 0 root 0 (Str::len root) a f)
         (Vec::push! (mut (.parts t)) p)))
     (tree/finish! (mut t) (mut state))
-    (set! (.ms t) (/ (- (dar/now-ns) start) 1000000))
+    (set! (.ms t) (/ (- (sys/now-ns) start) 1000000))
     t))

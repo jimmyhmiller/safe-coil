@@ -2,7 +2,7 @@
 ;;; static field paths to slots and folds constant output fragments. The
 ;;; scanner must validate the whole record before any result is observed.
 (module race.jqplan)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.jqtext" :as t)
 (import "race.jqjson" :as j :use [Doc Value])
 (import "race.jqsyntax" :as q :use [Program Parser Node])
@@ -465,7 +465,7 @@
       (let [value (scan/decode! (mut d) v)]
         (j/render! d value (mut dst) true false 0))
       (let [quotes (if (quoted? v) 1 0)]
-        (io/append! (mut dst) (.input d) (- (j/start v) quotes) (+ (j/end v) quotes)))))
+        (mem/append! (mut dst) (.input d) (- (j/start v) quotes) (+ (j/end v) quotes)))))
 
 (defn emit! [(code (ref Program))
              (m (mut Machine))
@@ -475,7 +475,7 @@
              (hi i64)] (-> void)
   (block :done
     (case (.kind s)
-      Whole (io/append! (mut (.. m out bytes)) (.. m d input) lo hi)
+      Whole (mem/append! (mut (.. m out bytes)) (.. m d input) lo hi)
       Scalar
         (let [v (deref slots (.leaf s))]
           (if (or (< (.. s leaf slot) 0) (and (.. m out opt raw) (quoted? v)))
@@ -487,9 +487,9 @@
         (do
           (for i (range (len (.parts s)))
             (let [part (Vec::at (.parts s) i)]
-              (io/append! (mut (.. m out bytes)) (.prefix part) 0 (Str::len (.prefix part)))
+              (mem/append! (mut (.. m out bytes)) (.prefix part) 0 (Str::len (.prefix part)))
               (copy-token! (mut (.. m out bytes)) (mut (.d m)) (get slots (.slot part)))))
-          (io/append! (mut (.. m out bytes)) (.tail s) 0 (Str::len (.tail s))))
+          (mem/append! (mut (.. m out bytes)) (.tail s) 0 (Str::len (.tail s))))
       Edit
         (let [raw (deref slots (.leaf s))
               old (scan/decode! (mut (.d m)) raw)
@@ -499,9 +499,9 @@
               value (run/replacement! code (mut m) node -1 old rhs)
               quotes (if (quoted? raw) 1 0)]
           (when (run/failed? m) (run/report! (mut m)) (return-from :done 0))
-          (io/append! (mut (.. m out bytes)) (.. m d input) lo (- (j/start raw) quotes))
+          (mem/append! (mut (.. m out bytes)) (.. m d input) lo (- (j/start raw) quotes))
           (j/render! (.d m) value (mut (.. m out bytes)) true false 0)
-          (io/append! (mut (.. m out bytes)) (.. m d input) (+ (j/end raw) quotes) hi))
+          (mem/append! (mut (.. m out bytes)) (.. m d input) (+ (j/end raw) quotes) hi))
       (run/error! (mut m) "invalid stream operation"))
     (out/complete! (mut (.out m)) true)
     0))
@@ -509,8 +509,8 @@
 (defn remember! [(saved (mut (Vec Str))) (index i64) (text (ref Str)) (lo i64) (hi i64)] (-> void)
   (when (= index (len saved)) (Vec::push! (mut saved) (Str::new)))
   (let [target (Vec::at-mut (mut saved) index)]
-    (io/clear! (mut target))
-    (io/append! (mut target) text lo hi)))
+    (mem/clear! (mut target))
+    (mem/append! (mut target) text lo hi)))
 
 (defn pick! [(plan (mut Plan)) (text (ref Str)) (lo i64) (hi i64)] (-> void)
   (let [at (.index plan)
@@ -550,7 +550,7 @@
     Pick (pick! (mut plan) (.. m d input) start end)
     Gather
       (do
-        (io/append! (mut (.packed plan)) (.. m d input) start end)
+        (mem/append! (mut (.packed plan)) (.. m d input) start end)
         (Vec::push! (mut (.ends plan)) (Str::len (.packed plan))))
     (let [shape (Vec::at (.shapes plan) i)]
       (when (= (.mode plan) Each) (set! (.. m out error) 0))
@@ -628,7 +628,7 @@
                 lo (if (= k 0) 0 (get (.ends batch) (- k 1)))
                 hi (get (.ends batch) k)]
             (when (or (> block-id 0) (> i 0)) (Str::push! (mut (.bytes out)) 44))
-            (io/append! (mut (.bytes out)) (.bytes batch) lo hi)
+            (mem/append! (mut (.bytes out)) (.bytes batch) lo hi)
             (when (>= (Str::len (.bytes out)) 65536) (out/flush! (mut out)))))))
     (Str::push! (mut (.bytes out)) 93)
     (out/complete! (mut out) true)))

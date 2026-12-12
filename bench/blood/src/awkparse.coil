@@ -6,7 +6,7 @@
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
 (import "safe.map" :use [Map])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.awktext" :as tx)
 
 ;;; The single-byte operators have their ASCII codes. Compound assignments
@@ -379,48 +379,48 @@
 
 (defn keyword-op [(name (ref Str))] (-> i64)
   (cond
-    (io/eq? name "BEGIN") k-begin
-    (io/eq? name "END") k-end
-    (io/eq? name "function") k-function
-    (io/eq? name "func") k-function
-    (io/eq? name "if") k-if
-    (io/eq? name "else") k-else
-    (io/eq? name "do") k-do
-    (io/eq? name "while") k-while
-    (io/eq? name "for") k-for
-    (io/eq? name "in") k-in
-    (io/eq? name "break") k-break
-    (io/eq? name "continue") k-continue
-    (io/eq? name "next") k-next
-    (io/eq? name "nextfile") k-nextfile
-    (io/eq? name "exit") k-exit
-    (io/eq? name "return") k-return
-    (io/eq? name "delete") k-delete
-    (io/eq? name "print") k-print
-    (io/eq? name "printf") k-printf
-    (io/eq? name "getline") k-getline
-    (io/eq? name "length") fn-length
-    (io/eq? name "int") fn-int
-    (io/eq? name "log") fn-log
-    (io/eq? name "exp") fn-exp
-    (io/eq? name "sqrt") fn-sqrt
-    (io/eq? name "sin") fn-sin
-    (io/eq? name "cos") fn-cos
-    (io/eq? name "atan2") fn-atan2
-    (io/eq? name "rand") fn-rand
-    (io/eq? name "srand") fn-srand
-    (io/eq? name "index") fn-index
-    (io/eq? name "substr") fn-substr
-    (io/eq? name "match") fn-match
-    (io/eq? name "sub") fn-sub
-    (io/eq? name "gsub") fn-gsub
-    (io/eq? name "split") fn-split
-    (io/eq? name "tolower") fn-tolower
-    (io/eq? name "toupper") fn-toupper
-    (io/eq? name "sprintf") fn-sprintf
-    (io/eq? name "close") fn-close
-    (io/eq? name "fflush") fn-fflush
-    (io/eq? name "system") fn-system
+    (mem/eq? name "BEGIN") k-begin
+    (mem/eq? name "END") k-end
+    (mem/eq? name "function") k-function
+    (mem/eq? name "func") k-function
+    (mem/eq? name "if") k-if
+    (mem/eq? name "else") k-else
+    (mem/eq? name "do") k-do
+    (mem/eq? name "while") k-while
+    (mem/eq? name "for") k-for
+    (mem/eq? name "in") k-in
+    (mem/eq? name "break") k-break
+    (mem/eq? name "continue") k-continue
+    (mem/eq? name "next") k-next
+    (mem/eq? name "nextfile") k-nextfile
+    (mem/eq? name "exit") k-exit
+    (mem/eq? name "return") k-return
+    (mem/eq? name "delete") k-delete
+    (mem/eq? name "print") k-print
+    (mem/eq? name "printf") k-printf
+    (mem/eq? name "getline") k-getline
+    (mem/eq? name "length") fn-length
+    (mem/eq? name "int") fn-int
+    (mem/eq? name "log") fn-log
+    (mem/eq? name "exp") fn-exp
+    (mem/eq? name "sqrt") fn-sqrt
+    (mem/eq? name "sin") fn-sin
+    (mem/eq? name "cos") fn-cos
+    (mem/eq? name "atan2") fn-atan2
+    (mem/eq? name "rand") fn-rand
+    (mem/eq? name "srand") fn-srand
+    (mem/eq? name "index") fn-index
+    (mem/eq? name "substr") fn-substr
+    (mem/eq? name "match") fn-match
+    (mem/eq? name "sub") fn-sub
+    (mem/eq? name "gsub") fn-gsub
+    (mem/eq? name "split") fn-split
+    (mem/eq? name "tolower") fn-tolower
+    (mem/eq? name "toupper") fn-toupper
+    (mem/eq? name "sprintf") fn-sprintf
+    (mem/eq? name "close") fn-close
+    (mem/eq? name "fflush") fn-fflush
+    (mem/eq? name "system") fn-system
     :else ident))
 
 (defn double-op [(a i64) (b i64)] (-> i64)
@@ -453,7 +453,7 @@
       (let [c (tx/byte-at (.src r) i)]
         (cond
           (or (= c 32) (= c 9) (= c 13) (= c 12)) (set! i (+ i 1))
-          (= c 35) (set! i (io/find-byte (.src r) i n 10))
+          (= c 35) (set! i (mem/find-byte (.src r) i n 10))
           (and (= c 92) (= (tx/byte-at (.src r) (+ i 1)) 10))
           (do (set! i (+ i 2)) (set! (.line r) (+ (.line r) 1)))
           (and (= c 92)

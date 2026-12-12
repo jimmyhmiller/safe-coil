@@ -4,12 +4,11 @@
 (export parse)
 
 (import "safe.str" :use [Str])
-(import "race.entry" :as ent)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.options" :as opt)
 
 (defn part [(s (ref Str)) (i i64) (end i64)] (-> i64)
-  (opt/number (ent/copy-range s i end)))
+  (opt/number (mem/copy-range s i end)))
 
 (defn leap? [(y i64)] (-> bool)
   (and (= (% y 4) 0) (or (!= (% y 100) 0) (= (% y 400) 0))))
@@ -53,13 +52,13 @@
 
 (defn unit [(name (ref Str))] (-> i64)
   (cond
-    (or (io/eq? name "s") (io/eq? name "sec") (io/eq? name "second")) 1
-    (or (io/eq? name "m") (io/eq? name "min") (io/eq? name "minute")) 60
-    (or (io/eq? name "h") (io/eq? name "hr") (io/eq? name "hour")) 3600
-    (or (io/eq? name "d") (io/eq? name "day")) 86400
-    (or (io/eq? name "w") (io/eq? name "week")) 604800
-    (or (io/eq? name "mo") (io/eq? name "month")) 2592000
-    (or (io/eq? name "y") (io/eq? name "year")) 31536000
+    (or (mem/eq? name "s") (mem/eq? name "sec") (mem/eq? name "second")) 1
+    (or (mem/eq? name "m") (mem/eq? name "min") (mem/eq? name "minute")) 60
+    (or (mem/eq? name "h") (mem/eq? name "hr") (mem/eq? name "hour")) 3600
+    (or (mem/eq? name "d") (mem/eq? name "day")) 86400
+    (or (mem/eq? name "w") (mem/eq? name "week")) 604800
+    (or (mem/eq? name "mo") (mem/eq? name "month")) 2592000
+    (or (mem/eq? name "y") (mem/eq? name "year")) 31536000
     :else 0))
 
 (defn parse [(s (ref Str)) (now i64)] (-> (Option i64))
@@ -76,7 +75,7 @@
           (while (and (< at n) (= (Str::byte s at) 32)) (set! at (+ at 1)))
           (when (and (> (- end at) 1) (= (Str::byte s (- end 1)) 115))
             (set! end (- end 1)))
-          (let [scale (unit (opt/lower (ent/copy-range s at end)))]
+          (let [scale (unit (opt/lower (mem/copy-range s at end)))]
             (if (or (< count 0) (= scale 0) (> count (/ 9223372036854775807 scale)))
                 (None [i64])
                 (Some (- now (* count scale)))))))))

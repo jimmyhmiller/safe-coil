@@ -2,7 +2,9 @@
 ;;; transition table and its POSIX extension in checked code, loading it
 ;;; only on explicit use of local time. See RFC 9636 sections 3.1 to 3.3.
 (module race.jqzone)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
 (import "race.jqtext" :as t)
 (import "race.jqformat" :as calendar)
 (import "safe.str" :use [Str])
@@ -88,7 +90,7 @@
 
 (defn setting [] (-> (Option Str))
   (block :out
-    (let [env (io/environment)]
+    (let [env (sys/environment)]
       (for i (range (len env))
         (let [entry (Vec::at env i)]
           (when (and (>= (Str::len entry) 3) (t/matches? entry 0 "TZ="))
@@ -117,7 +119,7 @@
         (match (setting)
           (None [] 0)
           (Some [name]
-                (when (or (= (Str::len name) 0) (io/eq? name "UTC") (io/eq? name "GMT"))
+                (when (or (= (Str::len name) 0) (mem/eq? name "UTC") (mem/eq? name "GMT"))
                   (set! (.rules z) (Str::from "UTC0"))
                   (return-from :out true))
                 (unless (zone-name? name)
@@ -128,7 +130,7 @@
                 (set! (.rules z) name)))
         (match (io/read-all path)
           (None [] (> (Str::len (.rules z)) 0))
-          (Some [data] (io/clear! (mut (.rules z))) (parse! (mut z) data))))))
+          (Some [data] (mem/clear! (mut (.rules z))) (parse! (mut z) data))))))
 
 (defstruct Cursor [(at i64 :default 0) (ok bool :default true)])
 
@@ -240,7 +242,7 @@
               start (+ (.names table) (cast i64 (Str::byte data (+ base 5))))]
           (when (or (>= start (.end table)) (< offset -86400) (> offset 86400))
             (return-from :out (None [Info])))
-          (let [end (io/find-byte data start (.end table) 0)]
+          (let [end (mem/find-byte data start (.end table) 0)]
             (unless (and (< end (.end table)) (t/valid? data start end))
               (return-from :out (None [Info])))
             (Some (Info :offset offset :name (t/part data start end)))))))))

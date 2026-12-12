@@ -4,7 +4,7 @@
 (export matches? test?)
 
 (import "safe.str" :use [Str])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.regexchars" :use [byte rune width lower-ascii])
 
 (defn folded :inline (Always) [(c i64) (fold bool)] (-> i64)
@@ -94,7 +94,7 @@
         (continue))
       (when (or (< deep 0) (>= next to)) (break false))
       (if dirs
-          (let [slash (io/find-byte s next to #\/)]
+          (let [slash (mem/find-byte s next to #\/)]
             (when (= slash to) (break false))
             (set! next (+ slash 1)))
           (set! next (advance s next to)))
@@ -141,9 +141,9 @@
           (set! remaining (- remaining 1))
           (let [end (separator pat pos close false true)
                 (mut part) (Str::with-capacity n)]
-            (io/append! (mut part) pat 0 open)
-            (io/append! (mut part) pat pos end)
-            (io/append! (mut part) pat (+ close 1) n)
+            (mem/append! (mut part) pat 0 open)
+            (mem/append! (mut part) pat pos end)
+            (mem/append! (mut part) pat (+ close 1) n)
             (when (alternatives? part s from to fold (+ depth 1) (mut remaining))
               (return-from :done true))
             (set! pos (+ end 1))))))
@@ -154,7 +154,7 @@
        (<= from to)
        (<= to (Str::len s))
        (let [n (Str::len pat)]
-         (if (= (io/find-byte pat 0 n 123) n)
+         (if (= (mem/find-byte pat 0 n 123) n)
              (plain? pat s from to fold)
              (let [(mut trials) 65536] (alternatives? pat s from to fold 0 (mut trials)))))))
 

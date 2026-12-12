@@ -6,7 +6,8 @@
 
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
 (import "race.glob" :as glob)
 (import "race.grepargs" :as args :use [Options GLOB IGLOB TYPE EXCLUDE TYPE-ADD TYPE-CLEAR part])
 (import "race.greptypes" :use [standard])
@@ -57,12 +58,12 @@
         n (Str::len data)
         (mut at) 0]
     (while (< at n)
-      (let [end (io/find-byte data at n 10)
-            colon (io/find-byte data at end #\:)
+      (let [end (mem/find-byte data at n 10)
+            colon (mem/find-byte data at end #\:)
             (mut defn) (Definition :name (part data at colon))
             (mut start) (+ colon 2)]
         (while (< start end)
-          (let [stop (io/find-byte data start end #\,)]
+          (let [stop (mem/find-byte data start end #\,)]
             (Vec::push! (mut (.globs defn)) (part data start stop))
             (set! start (+ stop 2))))
         (Vec::push! (mut defs) defn)
@@ -74,16 +75,16 @@
 (defn add-type! [(defs (mut (Vec Definition))) (spec (ref Str))] (-> bool)
   (block :ok
     (let [n (Str::len spec)
-          colon (io/find-byte spec 0 n #\:)]
+          colon (mem/find-byte spec 0 n #\:)]
       (when (or (= colon 0) (>= (+ colon 1) n))
         (return-from :ok (args/error! (str-of "invalid file type definition: {}" spec))))
       (let [name (part spec 0 colon)
             start (+ colon 1)
-            sep (io/find-byte spec start n #\:)]
-        (if (and (< sep n) (io/eq? (part spec start sep) "include"))
+            sep (mem/find-byte spec start n #\:)]
+        (if (and (< sep n) (mem/eq? (part spec start sep) "include"))
             (let [(mut at) (+ sep 1)]
               (while (<= at n)
-                (let [end (io/find-byte spec at n #\,)
+                (let [end (mem/find-byte spec at n #\,)
                       other (part spec at end)
                       id (find defs other)]
                   (when (< id 0) (return-from :ok (unknown! other)))
@@ -137,7 +138,7 @@
       :positive positive
       :fold fold
       :directory dir
-      :path (or anchored (< (io/find-byte spec lo hi #\/) hi)))))
+      :path (or anchored (< (mem/find-byte spec lo hi #\/) hi)))))
 
 (defn type-rules! [(f (mut Filters)) (o (ref Options))] (-> bool)
   (block
@@ -149,7 +150,7 @@
                 (let [arg (Vec::at (.filters o) i)
                       positive (= (.kind arg) TYPE)]
                   (when (or positive (= (.kind arg) EXCLUDE))
-                    (let [all (io/eq? (.value arg) "all")
+                    (let [all (mem/eq? (.value arg) "all")
                           id (find defs (.value arg))]
                       (when (and (not all) (< id 0)) (return-from :ok (unknown! (.value arg))))
                       (when positive (set! (.type-positive f) true))
@@ -184,7 +185,7 @@
     (unless (.positive r)
       (let [(mut pos) from]
         (while (< pos leaf)
-          (let [slash (io/find-byte s pos leaf #\/)]
+          (let [slash (mem/find-byte s pos leaf #\/)]
             (when (glob/test? (.pat r) s (if (.path r) from pos) slash (.fold r))
               (return-from :matched true))
             (set! pos (+ slash 1))))))
@@ -194,7 +195,7 @@
   (block
     :allowed
       (let [n (Str::len path)
-            slash (io/find-last path from n #\/)
+            slash (mem/find-last path from n #\/)
             leaf (if (= slash n) from (+ 1 slash))]
         (for i (range 0 (Vec::len (.globs f)))
           (let [rule (Vec::at (.globs f) (- (Vec::len (.globs f)) i 1))]

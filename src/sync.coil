@@ -8,7 +8,7 @@
 (import "coil.sync" :as sync)
 (import "coil.thread" :as thread)
 (import "safe.core" :use [unsafe lend lend-mut View Droppable])
-(import "safe.mem" :as mem)
+(import "safe.alloc" :use [Heap room-in release-in])
 (import "safe.end" :use [Ending])
 
 (defn must [T] [(memory (Option (slice T)))] (-> (slice T))
@@ -305,7 +305,7 @@
 (defstruct Channel [T] [(queue (ptr (Queue T)))])
 
 (defn slots [T] [(count i64)] (-> (slice T))
-  (mem/room [T] count))
+  (room-in [T Heap] (Heap) count))
 
 ;;; Take the oldest value. The caller holds the lock and has seen `count` > 0.
 (defn take-oldest [T] [(q (ptr (Queue T)))] (-> T)
@@ -356,7 +356,7 @@
                     (for i (range 0 n)
                       (store! (primitive/index (data bigger) i)
                               (take! [T] (primitive/index (data old) (% (+ (load (field q head)) i) n)))))
-                    (mem/release old)
+                    (release-in (Heap) old)
                     (store! (field q items) bigger)
                     (store! (field q head) 0)))
                 (let [items (load (field q items))]
@@ -419,7 +419,7 @@
         (when (= (atomic/sub (field q handles) 1) 1)
           (when (> (load (field q count)) 0)
             (panic "safe: a queue of linear values was ended still holding some"))
-          (mem/release (load (field q items)))
+          (release-in (Heap) (load (field q items)))
           (sure (sync/Condition::destroy! (field q ready)))
           (sure (sync/Mutex::destroy! (field q lock)))
           (free-one q))
@@ -433,7 +433,7 @@
         (when (= (atomic/sub (field q handles) 1) 1)
           (while (> (load (field q count)) 0)
             (let [left (take-oldest q)] 0))
-          (mem/release (load (field q items)))
+          (release-in (Heap) (load (field q items)))
           (sure (sync/Condition::destroy! (field q ready)))
           (sure (sync/Mutex::destroy! (field q lock)))
           (free-one q))

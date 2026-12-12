@@ -9,7 +9,7 @@
 (import "safe.vec" :use [Vec])
 (import "race.regexchars" :as c :use [BYTES FOLD Charset])
 (import "race.regexparse" :use [Program Instruction ACCEPT CHAR CLASS SPLIT SAVE BOUNDARY BACKREF LOOK])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.bytebits" :use [bitmap])
 (import "coil.simd" :as v)
 (import "coil.primitive" :as primitive)
@@ -303,13 +303,13 @@
         ; For long repeats, skip whole rejected windows in the scalar loop
         ; instead of revisiting more than half the block.
         (when (and (>= n 16) (or (<= n 64) (<= minimum 32)) (<= (+ lo 64) (Str::len s)))
-          (loop (let [x0 (io/bytes16 s base)
-                      x1 (io/bytes16 s (+ base 16))
-                      x2 (io/bytes16 s (+ base 32))
-                      x3 (io/bytes16 s (+ base 48))
+          (loop (let [x0 (mem/bytes16 s base)
+                      x1 (mem/bytes16 s (+ base 16))
+                      x2 (mem/bytes16 s (+ base 32))
+                      x3 (mem/bytes16 s (+ base 48))
                       high (v/vor (v/vor x0 x1) (v/vor x2 x3))]
                   (when (v/mask-any? (v/v>= high (v/vsplat [u8 16] 128))) (break))
-                  (let [bits (classify x0 x1 x2 x3 (io/bytes16 (.tables plan) 0) (- hi base))]
+                  (let [bits (classify x0 x1 x2 x3 (mem/bytes16 (.tables plan) 0) (- hi base))]
                     (when (run-bits? bits minimum) (return-from :result true))))
             (when (>= (+ base 64) hi) (return-from :result false))
             (set! base (- (+ base 65) minimum))
@@ -396,7 +396,7 @@
   (block :equal
     (let [(mut i) 0]
       (while (<= (+ i 8) len)
-        (when (!= (io/word s (+ a i)) (io/word s (+ b i))) (return-from :equal false))
+        (when (!= (mem/word s (+ a i)) (mem/word s (+ b i))) (return-from :equal false))
         (set! i (+ i 8)))
       (while (< i len)
         (when (!= (Str::byte s (+ a i)) (Str::byte s (+ b i))) (return-from :equal false))
@@ -545,7 +545,7 @@
 (defn prior-end [(s (ref Str)) (lo i64) (before i64) (last u8)] (-> i64)
   (if (>= lo before)
       -1
-      (let [at (io/find-last s (- lo 1) (- before 1) last)]
+      (let [at (mem/find-last s (- lo 1) (- before 1) last)]
         (if (= at (- before 1)) -1 (+ at 1)))))
 
 ;;; The trailing boundary fixes the right end of the backreference at
@@ -631,15 +631,15 @@
         ; prefix if this is the final short block of the input buffer.
         (let [pos (if (<= (+ base 64) (Str::len s)) base (- hi 64))
               shift (cast u64 (- base pos))
-              x0 (io/bytes16 s pos)
-              x1 (io/bytes16 s (+ pos 16))
-              x2 (io/bytes16 s (+ pos 32))
-              x3 (io/bytes16 s (+ pos 48))
+              x0 (mem/bytes16 s pos)
+              x1 (mem/bytes16 s (+ pos 16))
+              x2 (mem/bytes16 s (+ pos 32))
+              x3 (mem/bytes16 s (+ pos 48))
               high (v/vor (v/vor x0 x1) (v/vor x2 x3))]
           (when (v/mask-any? (v/v>= high (v/vsplat [u8 16] 128)))
             (return-from :result (words? plan p s lo hi)))
-          (let [word (>> (classify x0 x1 x2 x3 (io/bytes16 (.tables plan) 0) (- hi pos)) shift)
-                gap (>> (classify x0 x1 x2 x3 (io/bytes16 (.tables plan) 16) (- hi pos)) shift)
+          (let [word (>> (classify x0 x1 x2 x3 (mem/bytes16 (.tables plan) 0) (- hi pos)) shift)
+                gap (>> (classify x0 x1 x2 x3 (mem/bytes16 (.tables plan) 16) (- hi pos)) shift)
                 (mut candidates) (& gap (| (<< word 1) carry))]
             (set! carry (>> word 63))
             (while (!= candidates 0)

@@ -37,7 +37,7 @@
 (import "coil.string" :use *)
 (import "coil.cc" :as cc)
 (import "safe.core" :use [unsafe lend lend-mut View QuietDrop SharedView Droppable])
-(import "safe.mem" :as mem)
+(import "safe.alloc" :use [Heap room-in release-in])
 
 ;;; The address of what R refers to, as a raw pointer: a capture's place.
 (defn place-of :inline (Always) [T] [(r (ref T))] (-> (ptr T))
@@ -175,7 +175,7 @@
          (unsafe
            (let [at (primitive/cast (ptr ~f-type) p)
                  gone (take! [~f-type] at)]
-             (mem/release (slice::new [~f-type] at 1))
+             (release-in (Heap) (slice::new [~f-type] at 1))
              0)))
        ;;; Call the closure F once and drop it: an ordinary function, so that a
        ;;; pointer can be taken to it, as `(spawn (NAME-call-once f))` does.
@@ -184,7 +184,7 @@
        ;;; The owning closure F, erased, on the heap.
        (defn ~(name+ name "-own-of") [~@tps (~f-type ~trait-of Droppable)] [(f ~f-type)] (-> ~own-self)
          (unsafe
-           (let [at (data (mem/room [~f-type] 1))]
+           (let [at (data (room-in [~f-type Heap] (Heap) 1))]
              (store! at f)
              (~own-name ~@(tparams tps)
                :at (primitive/cast (ptr u8) at)

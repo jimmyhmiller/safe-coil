@@ -1,6 +1,8 @@
 ;;; Streaming JSON queries in checked Coil.
 (module race.cjq)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
 (import "race.jqtext" :as t)
 (import "race.jqtape" :as tape)
 (import "race.jqsyntax" :as q :use [Parser Program])
@@ -77,13 +79,13 @@ With no FILE, or for a path of -, read standard input.
           (return-from :out true)))
       (let [v
               (cond
-                (io/eq? flag "--arg") (j/string! (mut (.. args query doc)) s)
-                (io/eq? flag "--argjson") (j/external! (mut (.. args query doc)) (Str::copy s) false)
+                (mem/eq? flag "--arg") (j/string! (mut (.. args query doc)) s)
+                (mem/eq? flag "--argjson") (j/external! (mut (.. args query doc)) (Str::copy s) false)
                 :else
                 (match (io/read-all s)
                   (None [] (return-from :out false))
                   (Some [data]
-                        (if (io/eq? flag "--rawfile")
+                        (if (mem/eq? flag "--rawfile")
                             (j/string! (mut (.. args query doc)) (format/clean data))
                             (j/external! (mut (.. args query doc)) data true)))))]
         (when (= (j/kind v) j/Missing) (return-from :out false))
@@ -127,19 +129,19 @@ With no FILE, or for a path of -, read standard input.
 
 (defn long-option [(s (ref Str))] (-> i64)
   (cond
-    (io/eq? s "--compact-output") 99
-    (io/eq? s "--raw-output") 114
-    (io/eq? s "--join-output") 106
-    (io/eq? s "--sort-keys") 83
-    (io/eq? s "--slurp") 115
-    (io/eq? s "--raw-input") 82
-    (io/eq? s "--null-input") 110
-    (io/eq? s "--exit-status") 101
-    (io/eq? s "--monochrome-output") 77
-    (io/eq? s "--color-output") 67
-    (io/eq? s "--ascii-output") 97
-    (io/eq? s "--help") 104
-    (io/eq? s "--version") 86
+    (mem/eq? s "--compact-output") 99
+    (mem/eq? s "--raw-output") 114
+    (mem/eq? s "--join-output") 106
+    (mem/eq? s "--sort-keys") 83
+    (mem/eq? s "--slurp") 115
+    (mem/eq? s "--raw-input") 82
+    (mem/eq? s "--null-input") 110
+    (mem/eq? s "--exit-status") 101
+    (mem/eq? s "--monochrome-output") 77
+    (mem/eq? s "--color-output") 67
+    (mem/eq? s "--ascii-output") 97
+    (mem/eq? s "--help") 104
+    (mem/eq? s "--version") 86
     :else -1))
 
 (defn parse-options! [(args (mut Arguments)) (argv (ref (Vec Str)))] (-> i64)
@@ -155,27 +157,27 @@ With no FILE, or for a path of -, read standard input.
                      (or (q/name-start? (Str::byte s 1)) (= (Str::byte s 1) 45)))]
           (set! i (+ i 1))
           (cond
-            (and option (io/eq? s "--")) (set! flags false)
-            (and option (or (io/eq? s "--args") (io/eq? s "--jsonargs")))
-            (set! (.mode args) (if (io/eq? s "--args") 1 2))
+            (and option (mem/eq? s "--")) (set! flags false)
+            (and option (or (mem/eq? s "--args") (mem/eq? s "--jsonargs")))
+            (set! (.mode args) (if (mem/eq? s "--args") 1 2))
             (and option
-                 (or (io/eq? s "--arg")
-                     (io/eq? s "--argjson")
-                     (io/eq? s "--rawfile")
-                     (io/eq? s "--slurpfile")))
+                 (or (mem/eq? s "--arg")
+                     (mem/eq? s "--argjson")
+                     (mem/eq? s "--rawfile")
+                     (mem/eq? s "--slurpfile")))
             (do
               (when (> (+ i 2) (len argv)) (return-from :out 2))
               (unless (named! (mut args) s (Vec::at argv i) (Vec::at argv (+ i 1)))
                 (return-from :out 2))
               (set! i (+ i 2)))
-            (and option (or (t/matches? s 0 "-L") (io/eq? s "--library-path")))
+            (and option (or (t/matches? s 0 "-L") (mem/eq? s "--library-path")))
             (let [separate (or (= (Str::len s) 2) (= (Str::byte s 1) 45))]
               (when (and separate (>= i (len argv))) (return-from :out 2))
               (let [root (if separate (Str::copy (Vec::at argv i)) (t/part s 2 (Str::len s)))]
                 (when (= (Str::len root) 0) (return-from :out 2))
                 (Vec::push! (mut (.. args query code roots)) root))
               (when separate (set! i (+ i 1))))
-            (and option (or (io/eq? s "-f") (io/eq? s "--from-file")))
+            (and option (or (mem/eq? s "-f") (mem/eq? s "--from-file")))
             (do
               (when (or (.filter args) (>= i (len argv))) (return-from :out 2))
               (match (io/read-all (Vec::at argv i))
@@ -186,11 +188,11 @@ With no FILE, or for a path of -, read standard input.
                         (set! (.. args query source) file))))
               (set! (.filter args) true)
               (set! i (+ i 1)))
-            (and option (io/eq? s "--raw-output0"))
+            (and option (mem/eq? s "--raw-output0"))
             (do (set! (.. args opt raw) true) (set! (.. args opt zero) true))
-            (and option (io/eq? s "--unbuffered")) (set! (.. args opt unbuffered) true)
-            (and option (io/eq? s "--tab")) (set! (.. args opt indent) -1)
-            (and option (io/eq? s "--indent"))
+            (and option (mem/eq? s "--unbuffered")) (set! (.. args opt unbuffered) true)
+            (and option (mem/eq? s "--tab")) (set! (.. args opt indent) -1)
+            (and option (mem/eq? s "--indent"))
             (do
               (when (>= i (len argv)) (return-from :out 2))
               (let [width (Vec::at argv i)]
@@ -200,10 +202,10 @@ With no FILE, or for a path of -, read standard input.
                   (return-from :out 2))
                 (set! (.. args opt indent) (- (cast i64 (Str::byte width 0)) 48)))
               (set! i (+ i 1)))
-            (and option (io/eq? s "--stream")) (set! (.. args opt stream) true)
-            (and option (io/eq? s "--stream-errors"))
+            (and option (mem/eq? s "--stream")) (set! (.. args opt stream) true)
+            (and option (mem/eq? s "--stream-errors"))
             (do (set! (.. args opt stream) true) (set! (.. args opt stream-errors) true))
-            (and option (io/eq? s "--seq")) (set! (.. args opt sequence) true)
+            (and option (mem/eq? s "--seq")) (set! (.. args opt sequence) true)
             (and option (= (Str::byte s 1) 45))
             (let [result (option! (mut (.opt args)) (long-option s))]
               (when (>= result 0) (return-from :out result)))
@@ -250,7 +252,7 @@ With no FILE, or for a path of -, read standard input.
                   (let [bom (t/bom s)]
                     (if (= lo 0)
                         (set! (.. m d input) s)
-                        (io/append! (mut (.. m d input)) s 0 (Str::len s)))
+                        (mem/append! (mut (.. m d input)) s 0 (Str::len s)))
                     (unless (.. m out opt lines)
                       (let [(mut p) (j/cursor (+ lo bom) false)
                             (mut repeated) (tape/cache (.d m) (+ lo bom))]
@@ -270,7 +272,7 @@ With no FILE, or for a path of -, read standard input.
   (let [end (Str::len (.. m d input))
         (mut i) 0]
     (while (and (< i end) (not (.. m out failed)))
-      (let [hi (io/find-byte (.. m d input) i end 10)
+      (let [hi (mem/find-byte (.. m d input) i end 10)
             v (raw! (mut (.d m)) i hi)]
         (run/process! code (mut m) (.root code) v)
         (j/reset! (mut (.d m)) base)
@@ -319,7 +321,7 @@ With no FILE, or for a path of -, read standard input.
           (when (< n 0) (io-error! (mut m) path) (return-from :out false))
           (when (= n 0) (break))
           (set! depth (balance extra 0 depth))
-          (io/append! (mut (.. m d input)) extra 0 n)))
+          (mem/append! (mut (.. m d input)) extra 0 n)))
       (unless (= depth 0) (parse-error! (mut m)) (return-from :out false)))
     true))
 
@@ -406,7 +408,7 @@ With no FILE, or for a path of -, read standard input.
 
 (defn main [] (-> i64)
   (let [(mut args) (arguments)
-        status (parse-options! (mut args) (io/args))]
+        status (parse-options! (mut args) (sys/args))]
     (cond
       (>= status 0)
       (do (when (= status 2) (io/write! 2 (Str::from "cjq: usage error, try --help\n"))) status)

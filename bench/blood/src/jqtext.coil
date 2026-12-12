@@ -2,7 +2,7 @@
 (module race.jqtext)
 (import "safe.str" :use [Str str-of])
 (import "safe.core" :use [size nth])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "coil.primitive" :as p)
 
 (defn digit? :inline (Always) [(c u8)] (-> bool)
@@ -27,7 +27,7 @@
 
 (defn part [(s (ref Str)) (lo i64) (hi i64)] (-> Str)
   (let [(mut text) (Str::with-capacity (- hi lo))]
-    (io/append! (mut text) s lo hi)
+    (mem/append! (mut text) s lo hi)
     text))
 
 (defn matches? :inline (Always) [(s (ref Str)) (lo i64) (text (slice u8))] (-> bool)
@@ -41,7 +41,7 @@
   (block :out
     (let [(mut i) 0]
       (while (<= (+ i 8) n)
-        (unless (= (io/word a (+ x i)) (io/word b (+ y i))) (return-from :out false))
+        (unless (= (mem/word a (+ x i)) (mem/word b (+ y i))) (return-from :out false))
         (set! i (+ i 8)))
       (while (< i n)
         (unless (= (Str::byte a (+ x i)) (Str::byte b (+ y i))) (return-from :out false))
@@ -208,10 +208,10 @@
     (for i (range lo hi)
       (let [c (Str::byte text i)]
         (when (or (= c 34) (= c 92) (< c 32) (= c 127))
-          (io/append! (mut out) text start i)
+          (mem/append! (mut out) text start i)
           (escaped-byte! (mut out) c)
           (set! start (+ i 1)))))
-    (io/append! (mut out) text start hi))
+    (mem/append! (mut out) text start hi))
   (Str::push! (mut out) 34))
 
 (defn escaped-unit! [(out (mut Str)) (x i64)] (-> void)
@@ -299,7 +299,7 @@
       (when computed (set! power 0)))
     (when computed
       (while (and (> (Str::len digits) 1) (= (Str::byte digits (- (Str::len digits) 1)) 48))
-        (io/truncate! (mut digits) (- (Str::len digits) 1))
+        (mem/truncate! (mut digits) (- (Str::len digits) 1))
         (set! power (+ power 1))))
     (let [n (Str::len digits)
           point (+ n power)
@@ -314,7 +314,7 @@
           (Str::push! (mut out) (Str::byte digits 0))
           (when (> n 1)
             (Str::push! (mut out) 46)
-            (io/append! (mut out) digits 1 n))
+            (mem/append! (mut out) digits 1 n))
           (Str::push! (mut out) (if computed 101 69))
           (Str::push! (mut out) (if (< exponent 0) 45 43))
           (let [e (if (< exponent 0) (- exponent) exponent)]
@@ -324,13 +324,13 @@
         (do
           (Str::push-text! (mut out) "0.")
           (zeroes! (mut out) (- point))
-          (io/append! (mut out) digits 0 n))
+          (mem/append! (mut out) digits 0 n))
         (< point n)
         (do
-          (io/append! (mut out) digits 0 point)
+          (mem/append! (mut out) digits 0 point)
           (Str::push! (mut out) 46)
-          (io/append! (mut out) digits point n))
-        :else (do (io/append! (mut out) digits 0 n) (zeroes! (mut out) power))))))
+          (mem/append! (mut out) digits point n))
+        :else (do (mem/append! (mut out) digits 0 n) (zeroes! (mut out) power))))))
 
 (defn float! [(out (mut Str)) (x f64)] (-> void)
   (cond

@@ -4,6 +4,9 @@ A memory-safe mode for Coil, as a metaprogram that restricts the language.
 
 - `src/checking.coil` holds the rules, as a library: `check-modules` checks the
   modules it is given, and names those that may vouch with `(unsafe …)`.
+- [`safe.strict`](src/strict.coil) applies those rules to an application and
+  its libraries. Only designated Safe Coil library modules may vouch. The
+  [five command-line tools](bench/blood) use this policy for every build.
 - `src/check.coil` is the checker that applies them to a whole program. A
   program compiled with `--use safe.check` (or that lists it under
   `[metaprograms] use` in its `Coil.toml`) has every function of its own modules
@@ -195,7 +198,82 @@ adds the rest of the model:
 Inside `(unsafe …)` every rule about loans still applies. Only the raw
 operations are allowed.
 
-## The library
+## Using the library
+
+For an application next to a checkout of this repository, put this in
+`Coil.toml` and run `coil build`. The library is a source dependency.
+
+```toml
+[package]
+name = "reader"
+entry = "src/main.coil"
+
+[dependencies]
+safe = { path = "../safe-coil" }
+
+[metaprograms]
+use = ["safe.strict"]
+```
+
+This `src/main.coil` reads stdin and prints the first line's byte length,
+excluding the newline. A failed read returns status 1.
+
+```coil
+(module reader.main)
+(import "safe.str" :use [Str])
+(import "safe.io" :as io)
+(import "safe.mem" :as mem)
+
+(defn main [] (-> i64)
+  (match (io/read-all (Str::from "-"))
+    (None [] 1)
+    (Some [s]
+          (println "{}" (mem/find-byte s 0 (Str::len s) #\newline))
+          0)))
+```
+
+`safe.strict` checks the source location and name of each module that can
+vouch. It also keeps buffer representations, native handles and low-level
+allocation helpers private to the library. The compiler checks borrowing
+and ownership inside the library too. Memory accessed through `unsafe`,
+native calls and their implementations remain trusted.
+
+### Buffers and system interfaces
+
+| Module | Public operations |
+|---|---|
+| [`safe.mem`](src/mem.coil) | Reuse an owned `Str` as a byte buffer. Append, truncate, copy, compare and search half-open ranges. `word`, `u32-at`, `i64-at` and `bytes16` check the entire unaligned read against the initialized length. |
+| [`safe.io`](src/io.coil) | Read literal paths with `open-file` and `read-file`. `open-input` and `read-all` also recognize an empty operand or `-` as standard input. File owners close on drop. Use `open-output` and `emit!` for files, or `write!` for an existing descriptor. |
+| [`safe.fs`](src/fs.coil) | Open directories, read batches of names or metadata, query a path with `stat!`, open a file relative to a live directory, join paths and resolve absolute paths. |
+| [`safe.system`](src/system.coil) | Owned argument and environment strings, clocks, CPU count, input detection and per-descriptor handling of broken pipes. |
+| [`safe.process`](src/process.coil) | `run!` and `pipe!` take literal arguments including the program name. `system!` and `shell-pipe!` explicitly invoke a shell. `close!` closes the pipe and returns the child's status. |
+| [`safe.terminal`](src/terminal.coil) | Enter raw mode and the alternate screen on a tty. Read individual bytes and sizes. Drop the owner on the opening thread to restore the terminal and signal mask. |
+| [`safe.compression`](optional/compression/src/compression.coil) | Optional in-process decoding of gzip, bzip2, xz, LZ4 and Zstandard into an owned `Str`. Check `Decoded.status` before using the data. A damaged stream can produce a partial result. |
+
+The system, filesystem and terminal implementations currently require arm64
+macOS. Plain I/O, process execution and byte operations have no codec
+dependency. To use compression add this **under `[dependencies]`** in the
+same manifest and provide pkg-config entries for `zlib`, `bzip2`, `liblzma`,
+`liblz4` and `libzstd`.
+
+```toml
+safe-compression = { path = "../safe-coil/optional/compression" }
+```
+
+You can also use a Git dependency. In the `safe` entry, replace `path`
+with `git = "https://github.com/jimmyhmiller/safe-coil.git"` and `sha`
+set to the full commit ID. For `safe-compression`, use the same URL and
+commit with `subdir = "optional/compression"`. Both packages must come
+from the same checkout for `safe.strict` to recognize the library.
+
+The [standalone clients](tests/library) show how to mix line and block
+reads, scan a directory, start a child process and handle decoding errors.
+`read-block!` and `read-size!` return a byte count, zero at EOF or -1 on
+error. The latter keeps complete lines together and can grow past the
+requested read size. The bytes returned by `buffered` stay borrowed until
+the caller is done with them.
+
+### Collections, ownership and concurrency
 
 | Module | What it gives |
 |---|---|
@@ -210,7 +288,7 @@ operations are allowed.
 | `safe.pool` | `(Pool T)`, a collection that owns its elements, and `(Handle T)`, plain data checked when it is used: `insert!`, `remove!`, `at`, `at-mut`, `live?`, `len`, `handles` |
 | `safe.global` | `defglobal`, `with-ref`, `with-mut`: a global lent for a scope, with exclusivity checked when the scope is entered |
 | `safe.vec` | `(Vec T)`, a growable list that owns its elements: `push!`, `pop!`, `at`, `at-mut`, `swap!`, `insert!`, `remove!`, `clear!`; `(len v)`, `(get v i)` (a copy, for plain data) and `(set! (mut v) i x)` as for Coil's own collections. A list may hold linear values: what drops none of its elements (`push!`, `pop!`, `at`, `remove!`, …) takes any T, and such a list is ended as `safe.end` says. `(Vec::slice v from to)` is a `(Slice T)`, part of the list lent shared: `len`, `at`, `part`. `(Vec::slice-mut (mut v) from to)` is a `(SliceMut T)`, part of it lent exclusively: `len`, `at`, `at-mut`, `get`, `part`, `part-mut`, and `split`, which gives `(Halves T)`: `left` and `right`, both lent exclusively at once. An index out of range stops the program. `(VecIn T A)` is a list in memory from the allocator A, with the same methods: `VecIn::new-in [T A] a`, `(VecIn::in-arena [T] arena)`. `(Vec T)` holds a `(VecIn T Heap)`. A list takes no memory until something is put in it |
-| `safe.str` | `Str`, text that owns its bytes: `Str::from "…"`, `len`, `byte`, `push!`, `push-text!`, `push-int!`, `append!`, `eq?`, `copy`; `Str::slice` is a `(Slice u8)` of its bytes, with `from-slice` and `push-slice!` to copy one. It prints with `{}`. `(str-of "x={} y={}" x y)` is a new `Str` formatted as `println` formats, and `(str-push! (mut s) "…" args…)` adds to one |
+| `safe.str` | `Str`, text that owns its bytes: `Str::from "…"`, `len`, `byte`, `push!`, `push-text!`, `push-int!`, `append!`, `eq?` and `copy`. `parse-i64` reads a signed decimal integer and returns a caller-provided fallback for invalid input or overflow. `Str::slice` is a `(Slice u8)` of its bytes, with `from-slice` and `push-slice!` to copy one. It prints with `{}`. `(str-of "x={} y={}" x y)` is a new `Str` formatted as `println` formats, and `(str-push! (mut s) "…" args…)` adds to one |
 | `safe.map` | `(Map K V)`, a hash table that owns its keys and values; K needs `Hash` and `Eq`: `insert!` (which gives back the value it replaces), `remove!`, `has?`, `at`, `at-mut`, `len`; `(each-entry [key value table] …)` walks it, as `first`/`next`/`key-at`/`value-at` do by hand. Its values may be linear: a table of them is ended as `safe.end` says, the keys dropped with their pairs |
 | `safe.end` | Ending what holds linear values: `(end-each c (mut f))` gives each element of a list, each value of a table or what is left in a queue to an `(Ends T)` closure and ends the collection; `(end-empty c)` ends one emptied by hand, and stops the program if it is not. A collection is one of these by implementing `Ending` |
 | `safe.par` | `(par (f a…) (g b…))`: two calls at once, on two threads |
@@ -226,10 +304,12 @@ for by the thread that holds it, and a global or a thread-local entered while it
 is already lent stop the program with a message. They are the checks made at
 run time.
 
-Each module exports only what safe code may call. The functions it uses inside
-(the ones that trust their arguments) cannot be named from outside it. Every
-type works for an element with no size, such as a struct with no fields: such a
-type is given an address nothing is read from, and no memory.
+The raw `room` and `release` functions previously in `safe.mem` were
+internal allocation helpers. The library now uses `safe.alloc` for those
+operations and `safe.strict` keeps them private.
+
+Collections support zero-sized elements such as a struct with no fields.
+Each has an address and requires no storage.
 
 ### Loops
 
@@ -677,6 +757,8 @@ lock, as `safe.sync` and `safe.global` do.
 ```sh
 python3 tests/run.py            # hand-written Coil cases: ok_* must pass, bad_* must be refused by the checker, no_* by the compiler
 python3 tests/runtime.py        # run checked programs in release and sanitizer builds
+python3 tests/library.py        # independent application builds and checked failure paths
+python3 tests/library.py --compression  # include the five codecs (also needs lz4 and zstd commands)
 python3 tests/diff.py 4000 7    # the checker against the model, on N random programs from a seed
 python3 tests/teeth.py          # each checker rule weakened in turn: diff.py must notice
 ```
@@ -715,7 +797,7 @@ a live owner through an `out` parameter. Both test runners report compiler
 crashes separately from normal refusals. The differences below explain
 why the checker can reject programs accepted by the model.
 
-`tests/run.py` has 227 hand-written cases. `tests/runtime.py` checks output and
+`tests/run.py` has 228 hand-written cases. `tests/runtime.py` checks output and
 exit status for trait objects, closures, literals, locks and map collisions. It also
 compares each example's release output with its output under the address and
 undefined behavior sanitizers. Programs that use the concurrency libraries run

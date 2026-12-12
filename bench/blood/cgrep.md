@@ -8,20 +8,20 @@ Without a path it reads piped input or searches the working directory. Pass
 ## Build and verify
 
 Run these commands from `bench/blood` with the installed Coil toolchain on
-Apple Silicon. The shared I/O layer uses pkg-config for zlib, libzstd,
-bzip2, liblzma and liblz4. The test suite and corpus generator use Python
+Apple Silicon. The optional `safe.compression` package uses pkg-config for
+zlib, libzstd, bzip2, liblzma and liblz4. The tests and corpus use Python
 3.14 or later for `compression.zstd`. The reference program also needs
 the bzip2, xz and lz4 commands on PATH for the compression tests.
 
 ```sh
 mkdir -p ../../build/blood
-coil build src/cgrep.coil --release --use race.checked -o ../../build/blood/cgrep
+coil build src/cgrep.coil --release --use safe.strict -o ../../build/blood/cgrep
 python3 -B tests/cgrep.py --bin ../../build/blood/cgrep --reference /path/to/bgrep
 ```
 
 For the benchmark, run `python3 -B build.py grep`. The helper checks the
 source with `safe.check`, builds `../../build/blood/release/cgrep` with the
-package's `race.checked` policy and prefers local static archives for the
+package's `safe.strict` policy and prefers local static archives for the
 Homebrew codecs. Pass `--dynamic` to use the dynamic libraries. For
 instrumented builds use `python3 -B build.py grep --sanitize address`,
 `--sanitize undefined` or `--sanitize thread`. Run the tests with the
@@ -29,8 +29,8 @@ corresponding binary under `../../build/blood/address`,
 `../../build/blood/undefined` or `../../build/blood/thread`.
 The test harness passes sanitizer options through to child processes.
 
-The same sources build with `--use safe.check`. The stricter `race.checked`
-checker restricts unsafe code to the shared platform and safety libraries.
+The same sources build with `--use safe.check`. The stricter `safe.strict`
+checker confines unsafe code to the Safe Coil library.
 The searcher, command-line parser, output formatters and regex engine use
 checked Coil. The executable runs the search itself, including `-P`. It does
 not launch another search program or link a regex engine.
@@ -182,7 +182,7 @@ allows byte matching.
   compressed and transcoded inputs are buffered in memory per active file.
 * `-z` decodes gzip, bzip2, XZ, LZ4 frames and Zstandard streams, including
   concatenated members. Header bytes take priority over file extensions.
-  Uncompressed input is accepted. The shared compression adapter checks
+  Uncompressed input is accepted. The compression library checks
   window bounds and decoder progress and releases each native context.
   XZ permits up to 1 GiB of decoder working memory. A damaged stream can
   report a decoded prefix and still exit 2. `--mmap` and `--no-mmap` are

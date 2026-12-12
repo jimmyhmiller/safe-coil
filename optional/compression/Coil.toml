@@ -1,0 +1,12 @@
+[package]
+name = "safe-compression"
+
+[dependencies]
+safe = { path = "../.." }
+
+[native-dependencies]
+zlib = { pkg-config = "zlib" }
+libzstd = { pkg-config = "libzstd" }
+bzip2 = { pkg-config = "bzip2" }
+liblzma = { pkg-config = "liblzma" }
+liblz4 = { pkg-config = "liblz4" }

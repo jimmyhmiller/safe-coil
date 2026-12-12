@@ -4,7 +4,7 @@
 ;;; that the ordered scanner uses. A successful scan must visit every
 ;;; member exactly once, with exact punctuation and valid scalar values.
 (module race.jqmembers)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.jqjson" :as j :use [Doc Value])
 (import "race.jqscan" :as scan :use [Step Layout])
 (import "safe.core" :use [replace!])
@@ -91,14 +91,14 @@
       index)))
 
 (defn lookup :inline (Always) [(index (ref Index)) (s (ref Str)) (at i64)] (-> Member)
-  (let [word (io/word s at)
+  (let [word (mem/word s at)
         (mut bucket-id) (bucket word)]
     (loop (let [entry (get (.buckets index) bucket-id)
                 prefix (.prefix entry)
                 size (cast i64 (.size prefix))]
             (when (or (< (.id entry) 0)
                       (and (= (& word (.mask prefix)) (.first prefix))
-                           (or (<= size 8) (= (io/word s (- (+ at size) 8)) (.tail prefix)))))
+                           (or (<= size 8) (= (mem/word s (- (+ at size) 8)) (.tail prefix)))))
               (break entry)))
       (set! bucket-id (& (+ bucket-id 1) 255)))))
 

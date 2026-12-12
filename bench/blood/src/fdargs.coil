@@ -5,9 +5,10 @@
 (import "safe.core" :use [borrow])
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
-(import "race.io" :as io)
-(import "race.darwin" :as dar)
-(import "race.entry" :as ent)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files)
 (import "race.options" :as opt :use [is?])
 (import "race.fdtime" :as dt)
 (import "race.walk" :use [Search])
@@ -52,27 +53,27 @@
 
 (defn layout [(o (ref Options))] (-> i64)
   (cond
-    (or (!= (.after o) -9223372036854775808) (!= (.before o) 9223372036854775807)) ent/Times
+    (or (!= (.after o) -9223372036854775808) (!= (.before o) 9223372036854775807)) files/Times
     ; Following links and crossing devices only affect a tree walk.
     ; Requesting metadata for either in index mode would hide paths
     ; deleted from the work tree but still present in the index.
     (or (.executable o)
         (and (not (.tracked o)) (or (.follow (.search o)) (.one-fs (.search o)))))
-    ent/Details
+    files/Details
     ; Only a directory emptiness test needs the child count.
-    (and (.empty o) (!= (& (.types o) 6) 2)) ent/Sizes
-    (or (.empty o) (>= (.min-size o) 0) (>= (.max-size o) 0)) ent/FileSizes
-    :else ent/Names))
+    (and (.empty o) (!= (& (.types o) 6) 2)) files/Sizes
+    (or (.empty o) (>= (.min-size o) 0) (>= (.max-size o) 0)) files/FileSizes
+    :else files/Names))
 
 (defn kind [(s (ref Str))] (-> i64)
   (cond
-    (is? s "f" "file") ent/File
-    (or (is? s "d" "directory") (io/eq? s "dir")) ent/Folder
-    (is? s "l" "symlink") ent/Link
-    (is? s "s" "socket") ent/Socket
-    (is? s "p" "pipe") ent/Pipe
-    (is? s "b" "block-device") ent/Block
-    (is? s "c" "char-device") ent/Character
+    (is? s "f" "file") files/File
+    (or (is? s "d" "directory") (mem/eq? s "dir")) files/Folder
+    (is? s "l" "symlink") files/Link
+    (is? s "s" "socket") files/Socket
+    (is? s "p" "pipe") files/Pipe
+    (is? s "b" "block-device") files/Block
+    (is? s "c" "char-device") files/Character
     :else 0))
 
 (defn bound! [(o (mut Options)) (s (ref Str))] (-> bool)
@@ -98,7 +99,7 @@
             (mut exact) false
             (mut limits) false
             (mut exec) false
-            now (dar/unix-seconds)]
+            now (sys/unix-seconds)]
         (for i (range 0 (Vec::len args))
           (let [a (Vec::at args i)
                 key (borrow (.opt a))
@@ -115,14 +116,14 @@
               (is? key "-V" "--version") (do (println "cfd 0.1.0") (return-from :done 0))
               (is? key "-H" "--hidden") (set! (.hidden (.search o)) true)
               (is? key "-I" "--no-ignore") (set! (.ignore (.search o)) false)
-              (io/eq? key "--no-ignore-vcs") (set! (.no-ignore-vcs (.search o)) true)
+              (mem/eq? key "--no-ignore-vcs") (set! (.no-ignore-vcs (.search o)) true)
               (is? key "-u" "--unrestricted")
               (do (set! (.hidden (.search o)) true) (set! (.ignore (.search o)) false))
               (is? key "-L" "--follow") (set! (.follow (.search o)) true)
-              (io/eq? key "--no-follow") (set! (.follow (.search o)) false)
-              (io/eq? key "--tracked") (set! (.tracked o) true)
-              (io/eq? key "--prune") (set! (.prune o) true)
-              (io/eq? key "--one-file-system") (set! (.one-fs (.search o)) true)
+              (mem/eq? key "--no-follow") (set! (.follow (.search o)) false)
+              (mem/eq? key "--tracked") (set! (.tracked o) true)
+              (mem/eq? key "--prune") (set! (.prune o) true)
+              (mem/eq? key "--one-file-system") (set! (.one-fs (.search o)) true)
               (is? key "-F" "--fixed-strings") (set! (.fixed o) true)
               (is? key "-g" "--glob") (set! (.glob o) true)
               (is? key "-p" "--full-path") (set! (.full o) true)
@@ -130,31 +131,31 @@
               (is? key "-i" "--ignore-case") (set! (.sensitive o) -1)
               (is? key "-s" "--case-sensitive") (set! (.sensitive o) 1)
               (is? key "-0" "--print0") (set! (.zero o) true)
-              (or (is? key "-q" "--quiet") (io/eq? key "--has-results")) (set! (.quiet o) true)
-              (io/eq? key "--show-errors") (set! (.errors o) true)
-              (io/eq? key "-1") (set! (.max o) 1)
-              (io/eq? key "--strip-cwd-prefix")
+              (or (is? key "-q" "--quiet") (mem/eq? key "--has-results")) (set! (.quiet o) true)
+              (mem/eq? key "--show-errors") (set! (.errors o) true)
+              (mem/eq? key "-1") (set! (.max o) 1)
+              (mem/eq? key "--strip-cwd-prefix")
               (do
                 (set! specified true)
                 (cond
-                  (or (not (.has-value a)) (io/eq? value "always")) (set! strip 1)
-                  (io/eq? value "never") (set! strip -1)
-                  (io/eq? value "auto") (set! strip 0)
+                  (or (not (.has-value a)) (mem/eq? value "always")) (set! strip 1)
+                  (mem/eq? value "never") (set! strip -1)
+                  (mem/eq? value "auto") (set! strip 0)
                   :else (return-from :done (invalid key value))))
               (is? key "-c" "--color")
               (cond
-                (io/eq? value "never") (set! (.color o) false)
-                (io/eq? value "always") (set! (.color o) true)
-                (io/eq? value "auto") (set! (.color o) (io/is-tty? 1))
+                (mem/eq? value "never") (set! (.color o) false)
+                (mem/eq? value "always") (set! (.color o) true)
+                (mem/eq? value "auto") (set! (.color o) (io/is-tty? 1))
                 :else (return-from :done (invalid key value)))
               (is? key "-e" "--extension")
               (let [lo (if (and (> (Str::len value) 0) (= (Str::byte value 0) 46)) 1 0)]
                 (when (= lo (Str::len value)) (return-from :done (invalid key value)))
                 (Vec::push! (mut (.extensions o))
-                            (opt/lower (ent/copy-range value lo (Str::len value)))))
+                            (opt/lower (mem/copy-range value lo (Str::len value)))))
               (is? key "-E" "--exclude") (Vec::push! (mut (.exclude o)) (clone value))
               (is? key "-C" "--base-directory") (set! (.base o) (clone value))
-              (io/eq? key "--and") (Vec::push! (mut (.patterns o)) (clone value))
+              (mem/eq? key "--and") (Vec::push! (mut (.patterns o)) (clone value))
               (is? key "-t" "--type")
               (cond
                 (is? value "e" "empty") (set! (.empty o) true)
@@ -165,16 +166,16 @@
                   (set! (.types o) (| (.types o) (<< 1 k)))))
               (is? key "-S" "--size")
               (unless (bound! (mut o) value) (return-from :done (invalid key value)))
-              (or (io/eq? key "--changed-within") (io/eq? key "--changed-before"))
+              (or (mem/eq? key "--changed-within") (mem/eq? key "--changed-before"))
               (match (dt/parse value now)
                 (None [] (return-from :done (fail (str-of "invalid date or duration '{}'" value) 1)))
                 (Some [t]
-                      (if (io/eq? key "--changed-within") (set! (.after o) t) (set! (.before o) t))))
+                      (if (mem/eq? key "--changed-within") (set! (.after o) t) (set! (.before o) t))))
               (or (is? key "-j" "--threads")
                   (is? key "-d" "--max-depth")
-                  (io/eq? key "--min-depth")
-                  (io/eq? key "--exact-depth")
-                  (io/eq? key "--max-results"))
+                  (mem/eq? key "--min-depth")
+                  (mem/eq? key "--exact-depth")
+                  (mem/eq? key "--max-results"))
               (let [n (opt/number value)]
                 (when (< n 0) (return-from :done (invalid key value)))
                 (cond
@@ -182,8 +183,8 @@
                   (do
                     (when (> n 256) (return-from :done (invalid key value)))
                     (set! (.jobs (.search o)) n))
-                  (io/eq? key "--max-results") (set! (.max o) n)
-                  (io/eq? key "--exact-depth")
+                  (mem/eq? key "--max-results") (set! (.max o) n)
+                  (mem/eq? key "--exact-depth")
                   (do
                     (set! exact true)
                     (set! (.min-depth o) n)
@@ -191,7 +192,7 @@
                   :else
                   (do
                     (set! limits true)
-                    (if (io/eq? key "--min-depth")
+                    (if (mem/eq? key "--min-depth")
                         (set! (.min-depth o) n)
                         (set! (.depth (.search o)) n)))))
               (or (is? key "-x" "--exec")
@@ -221,7 +222,7 @@
           (for i (range 0 (Vec::len (.patterns o)))
             (let [pat (Vec::at (.patterns o) i)
                   end (Str::len pat)]
-              (when (< (io/find-byte pat 0 end 47) end)
+              (when (< (mem/find-byte pat 0 end 47) end)
                 (return-from :done (fail (Str::from "a pattern with / needs --full-path") 1))))))
         -1)))
 

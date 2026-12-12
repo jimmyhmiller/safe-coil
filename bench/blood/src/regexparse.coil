@@ -26,7 +26,7 @@
         NEWLINE
         GRAPHEME)
 
-(import "safe.str" :use [Str])
+(import "safe.str" :use [parse-i64 Str])
 (import "safe.vec" :use [Vec])
 (import "safe.core" :use [replace! nth])
 (import "race.regexchars"
@@ -35,7 +35,7 @@
         :use
         [FOLD MULTI DOTALL BYTES EXTENDED UNGREEDY Classes Member K-INVALID K-LITERAL K-WORD-CHAR
          K-DIGIT-CHAR K-SPACE-CHAR K-NESTED K-AND K-SUBTRACT K-XOR])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.regexgrapheme" :as grapheme)
 (import "race.regexliteral" :as literal :use [Probe])
 
@@ -320,7 +320,7 @@
   (let [start (.at p)
         (mut s) (Str::new)]
     (while (and (>= (peek p) 0) (!= (peek p) close)) (take! (mut p)))
-    (io/append! (mut s) (.s p) start (.at p))
+    (mem/append! (mut s) (.s p) start (.at p))
     (expect! (mut p) close)
     s))
 
@@ -528,10 +528,10 @@
         (take! (mut p))
         (let [name (read-until! (mut p) #\})]
           (cond
-            (io/eq? name "start") 2
-            (io/eq? name "end") 3
-            (io/eq? name "start-half") 4
-            (io/eq? name "end-half") 5
+            (mem/eq? name "start") 2
+            (mem/eq? name "end") 3
+            (mem/eq? name "start-half") 4
+            (mem/eq? name "end-half") 5
             :else (fail! (mut p)))))
       (case ch #\b 0 #\B 1 #\< 2 3)))
 
@@ -581,7 +581,7 @@
       (and (.pcre p) (= ch #\g))
       (if (eat! (mut p) #\{)
           (let [name (read-until! (mut p) #\})
-                number (io/num name 0)
+                number (parse-i64 name 0)
                 id
                   (cond
                     (> number 0) number
@@ -1010,7 +1010,7 @@
                   (set! (.anchored program) true)))
               :else (break))
             (set! pc (.next inst)))))
-  (io/append! (mut (.required program)) (.prefix program) 0 (Str::len (.prefix program))))
+  (mem/append! (mut (.required program)) (.prefix program) 0 (Str::len (.prefix program))))
 
 ;;; Instructions are emitted backwards, with ACCEPT at zero. Find a
 ;;; prefix of that array in which every instruction steps to the preceding
@@ -1047,10 +1047,10 @@
 ;;; bytes in a tentative ASCII run until it is committed.
 (defn consider! [(best (mut Str)) (run (mut Str))] (-> void)
   (when (> (Str::len run) (Str::len best))
-    (io/clear! (mut best))
+    (mem/clear! (mut best))
     (for i (range 0 (Str::len run))
       (Str::push! (mut best) (Str::byte run (- (Str::len run) i 1)))))
-  (io/clear! (mut run)))
+  (mem/clear! (mut run)))
 
 (defn required! [(nodes (ref (Vec Node))) (id i64) (best (mut Str))] (-> void)
   (let [n (get nodes id)
@@ -1106,7 +1106,7 @@
 ;;; Leave all other backslash pairs together, including escaped delimiters.
 (defn source [(s (ref Str)) (pcre bool)] (-> Str)
   (let [n (Str::len s)]
-    (if (or (not pcre) (= (io/find-byte s 0 n #\Q) n))
+    (if (or (not pcre) (= (mem/find-byte s 0 n #\Q) n))
         (Str::copy s)
         (let [(mut out) (Str::new)
               (mut i) 0
@@ -1117,7 +1117,7 @@
               (cond
                 (and slash (= (Str::byte s (+ i 1)) (if quoted #\E #\Q)))
                 (do (set! quoted (not quoted)) (set! i (+ i 1)))
-                (and (not quoted) slash) (do (io/append! (mut out) s i (+ i 2)) (set! i (+ i 1)))
+                (and (not quoted) slash) (do (mem/append! (mut out) s i (+ i 2)) (set! i (+ i 1)))
                 (and quoted (< ch 128) (not (c/alpha? (cast i64 ch))) (not (c/digit? (cast i64 ch))))
                 (do
                   (Str::push-text! (mut out) "\\x")

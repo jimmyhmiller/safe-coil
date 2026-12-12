@@ -1,0 +1,527 @@
+;;; Directory traversal and metadata on arm64 macOS. A Directory owns
+;;; its descriptor. A scan writes records into an owned Str, then exposes
+;;; byte offsets into it. Native attribute requests remain private.
+(module safe.fs)
+
+(export Names
+        Details
+        Times
+        Usage
+        Sizes
+        FileSizes
+        Disk
+        Apparent
+        File
+        Folder
+        Link
+        Pipe
+        Socket
+        Block
+        Character
+        Skip
+        Unknown
+        Attr
+        Name
+        read!
+        record
+        attributes
+        stat!
+        exists?
+        kind
+        joined
+        slash!
+        basename
+        Anchor
+        anchor
+        open-at
+        Directory
+        open-directory
+        open-child
+        parent-limit
+        open-relative
+        current-dir
+        change-dir!
+        absolute)
+
+(import "safe.io" :as io)
+(import "safe.mem" :as buf :use [u32-at i64-at])
+(import "safe.system" :as system)
+(import "safe.sync" :use [Arc])
+(import "safe.core" :use [unsafe stop-range borrow])
+(import "safe.str" :use [Str])
+(import "coil.libc" :as libc)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.mem" :as mem)
+(import "coil.path" :as paths)
+(import "coil.fs" :as fs)
+(import "coil.primitive" :as primitive)
+
+(system/require-darwin)
+
+;;; sys/attr.h lists a 16-bit bitmapcount and a zero 16-bit reserved
+;;; field, then five 32-bit attribute masks.
+(defstruct Attributes
+  [(count u16)
+   (reserved u16)
+   (common u32)
+   (vol u32)
+   (dir u32)
+   (file u32)
+   (fork u32)])
+
+(extern getattrlistbulk :cc (cc/C) [i32 (ptr Attributes) (ptr u8) u64 u64] (-> i32))
+
+(extern __getdirentries64 :cc (cc/C) [i32 (ptr u8) u64 (ptr i64)] (-> i64))
+
+(extern getattrlist :cc (cc/C) [(ptr i8) (ptr Attributes) (ptr u8) u64 u32] (-> i32))
+
+(extern getdtablesize :cc (cc/C) [] (-> i32))
+
+(defn ptr :inline (Always) [(s (ref Str))] (-> (ptr u8))
+  (unsafe (data (.items (.bytes (.in s))))))
+
+(defn path-z [(path (ref Str))] (-> Str)
+  (let [n (Str::len path)
+        (mut z) (Str::with-capacity (+ n 1))]
+    ; An embedded NUL is an invalid path, so hand the kernel an empty name.
+    (when (= (buf/find-byte path 0 n 0) n) (buf/append! (mut z) path 0 n))
+    (Str::push! (mut z) 0)
+    z))
+
+(defn current-dir [] (-> (Option Str))
+  (unsafe (let [(mut s) (Str::with-capacity 4096)
+                value (libc/getcwd (primitive/cast (ptr i8) (ptr s)) 4096)]
+            (if (= 0 (primitive/cast i64 value))
+                (None [Str])
+                (do
+                  (set! (.count (.bytes (.in s))) (cast i64 (libc/strlen value)))
+                  (Some s))))))
+
+(defn change-dir! [(path (ref Str))] (-> bool)
+  (let [z (path-z path)]
+    (unsafe (= (libc/chdir (primitive/cast (ptr i8) (ptr z))) 0))))
+
+;;; Darwin realpath uses at most PATH_MAX (1024) bytes in a caller buffer.
+(defn absolute [(path (ref Str))] (-> (Option Str))
+  (let [z (path-z path)]
+    (if (= (Str::len z) 1)
+        (None [Str])
+        (unsafe (let [(mut s) (Str::with-capacity 1024)
+                      value
+                        (paths/realpath-rooted (primitive/cast (ptr i8) (ptr z))
+                                               (primitive/cast (ptr i8) (ptr s)))]
+                  (if (= 0 (primitive/cast i64 value))
+                      (None [Str])
+                      (do
+                        (set! (.count (.bytes (.in s))) (cast i64 (libc/strlen value)))
+                        (Some s))))))))
+
+(defstruct Directory [(fd i32)])
+
+(impl Drop Directory
+  (drop [(dir (mut Directory))] (-> void)
+    (unsafe (libc/close (.fd dir)) 0)))
+
+;;; Only low-numbered descriptors can stay open for queued descendants.
+;;; Leave at least three quarters of the soft limit available to workers.
+(defn parent-limit [] (-> i64)
+  (let [n (/ (cast i64 (unsafe (getdtablesize))) 4)]
+    (if (> n 256) 256 n)))
+
+(defn open-from [(parent i32) (path (ref Str)) (base i64) (follow bool)] (-> (Option Directory))
+  (let [end (Str::len path)
+        flags (| fs/O_DIRECTORY (| fs/O_CLOEXEC (if follow 0 fs/O_NOFOLLOW)))]
+    (if (or (< base 0) (>= base end) (>= (- end base) 1024) (< (buf/find-byte path base end 0) end))
+        (None [Directory])
+        (let [n (- end base)
+              fd
+                (unsafe (let [buf (primitive/alloc-stack (array u8 1024))
+                              p (primitive/cast (ptr u8) buf)
+                              ; A trailing slash would cause O_NOFOLLOW to apply to
+                              ; an empty final component instead of the directory.
+                              len (if (and (> n 1) (= (Str::byte path (- end 1)) 47)) (- n 1) n)]
+                          (mem/copy p (primitive/index (ptr path) base) len)
+                          (store! (primitive/index p len) 0)
+                          (if (< parent 0)
+                              (libc/open (primitive/cast (ptr i8) p) (cast i32 flags) 0)
+                              (libc/openat parent (primitive/cast (ptr i8) p) (cast i32 flags) 0))))]
+          (if (< fd 0) (None [Directory]) (Some (Directory :fd fd)))))))
+
+(defn open-directory [(path (ref Str)) (follow bool)] (-> (Option Directory))
+  (open-from -1 path 0 follow))
+
+(defn open-child [(parent (ref Directory)) (path (ref Str)) (base i64) (follow bool)]
+  (-> (Option Directory))
+  (open-from (.fd parent) path base follow))
+
+;;; The walker already holds the directory open. Only copy the final
+;;; component for openat, with room for the trailing zero (PATH_MAX).
+(defn open-relative [(dir (ref Directory)) (path (ref Str)) (base i64)] (-> (Option io/Input))
+  (let [end (Str::len path)]
+    (if (or (< base 0)
+            (>= base end)
+            (>= (- end base) 1024)
+            (< (buf/find-byte path base end 0) end)
+            (< (buf/find-byte path base end 47) end))
+        (None [io/Input])
+        (let [n (- end base)
+              fd
+                (unsafe (let [buf (primitive/alloc-stack (array u8 1024))
+                              p (primitive/cast (ptr u8) buf)]
+                          (mem/copy p (primitive/index (ptr path) base) n)
+                          (store! (primitive/index p n) 0)
+                          (libc/openat (.fd dir)
+                                       (primitive/cast (ptr i8) p)
+                                       (cast i32 (| fs/O_RDONLY fs/O_CLOEXEC))
+                                       0)))]
+          (if (< fd 0)
+              (None [io/Input])
+              (Some (io/Input
+                      :fd (cast i64 fd)
+                      :owned true
+                      :pending (Str::new)
+                      :done false)))))))
+
+(defn request [(common u32) (dir u32) (file u32)] (-> Attributes)
+  (Attributes
+    :count 5
+    :reserved 0
+    :common common
+    :vol 0
+    :dir dir
+    :file file
+    :fork 0))
+
+(defn space! [(data (mut Str)) (start i64)] (-> i64)
+  (when (or (< start 0) (> start (Str::len data)))
+    (stop-range start start (Str::len data)))
+  ; A full directory can span many batches. Keep prior records in place
+  ; so their names can be interpreted after loading directory-local rules.
+  (when (< (- (Str::len data) start) 4096)
+    (let [old (Str::len data)
+          extra (if (< old 65536) 65536 old)]
+      (buf/append-zeroes! (mut data) extra)))
+  (let [space (- (Str::len data) start)]
+    (if (> space 131072) 131072 space)))
+
+;;; Darwin's extended getdirentries64 ABI reserves the last four bytes
+;;; of a buffer >= 1024 bytes for flags. An EOF flag saves a second trip
+;;; into the kernel. Older implementations can just return zero bytes.
+(defn names! [(dir (ref Directory)) (data (mut Str))] (-> i64)
+  (let [(mut at) 0
+        (mut offset) 0]
+    (loop (let [capacity (space! (mut data) at)
+                flags (- (+ at capacity) 4)
+                n
+                  (unsafe (mem/zero (primitive/index (ptr data) flags) 4)
+                          (__getdirentries64 (.fd dir)
+                                             (primitive/index (ptr data) at)
+                                             (cast u64 capacity)
+                                             (mut offset)))]
+            (cond
+              (< n 0) (unless (= (os/errno) 4) (break -1))
+              (= n 0) (break at)
+              (> n capacity) (break -1)
+              :else
+              (do
+                (set! at (+ at n))
+                (when (and (<= at flags) (!= (& (u32-at data flags) 1) 0))
+                  (break at))))))))
+
+;;; FSOPT_PACK_INVAL_ATTRS keeps the requested fields at fixed offsets.
+(defn batch [(dir (ref Directory)) (data (mut Str)) (start i64) (requested Attributes)] (-> i64)
+  (let [nbytes (space! (mut data) start)
+        (mut a) requested]
+    (unsafe (loop (let [n
+                          (getattrlistbulk (.fd dir)
+                                           (mut a)
+                                           (primitive/index (ptr data) start)
+                                           (cast u64 nbytes)
+                                           8)]
+                    (when (or (>= n 0) (!= (os/errno) 4)) (break (cast i64 n))))))))
+
+(defn info! [(path (ref Str)) (data (mut Str)) (requested Attributes) (follow bool)] (-> bool)
+  (unsafe (let [z (path-z path)
+                (mut a) requested]
+            (= 0
+               (getattrlist (primitive/cast (ptr i8) (ptr z))
+                            (mut a)
+                            (ptr data)
+                            (cast u64 (Str::len data))
+                            (if follow 8 9))))))
+
+(const Names 0)
+
+(const Details 1)
+
+(const Times 2)
+
+(const Usage 3)
+
+(const Sizes 4)
+
+(const FileSizes 5)
+
+(const Disk 6)
+
+(const Apparent 7)
+
+(defn valid-layout? :inline (Always) [(layout i64)] (-> bool)
+  (and (>= layout Names) (<= layout Apparent)))
+
+;;; Request only the columns that a report can use. All layouts request the
+;;; returned mask, name and vnode type. A bulk layout also requests errors.
+;;; ATTR_FILE_DATALENGTH (0x200) is the length a reader sees, whereas
+;;; ATTR_FILE_ALLOCSIZE (4) includes resource forks, matching st_blocks.
+;;; The usage layouts keep file ID, device and link count for deduplication.
+(defn attrs [(layout i64)] (-> Attributes)
+  (case layout
+    Names (request 0x80000009 0 0)
+    Details (request 0xa202000b 42 0x205)
+    Times (request 0xa202160b 42 0x205)
+    Sizes (request 0xa0000009 2 0x200)
+    FileSizes (request 0xa0000009 0 0x200)
+    Disk (request 0xa200000b 8 5)
+    Apparent (request 0xa200000b 0 0x201)
+    (request 0xa200000b 8 0x205)))
+
+(const File 1)
+
+(const Folder 2)
+
+(const Block 3)
+
+(const Character 4)
+
+(const Link 5)
+
+(const Socket 6)
+
+(const Pipe 7)
+
+(const Unknown 8)
+
+(const Skip -1)
+
+;;; Times are Unix nanoseconds. For a folder, links is its entry count.
+(defstruct Attr
+  [(kind i64)
+   (dev i64 :default 0)
+   (ino i64 :default 0)
+   (mode i64 :default 0)
+   (links i64 :default 0)
+   (bytes i64 :default 0)
+   (disk i64 :default 0)
+   (created i64 :default 0)
+   (modified i64 :default 0)
+   (accessed i64 :default 0)])
+
+(defstruct Name [(kind i64) (lo i64) (hi i64) (next i64)])
+
+;;; Siblings share one open directory. Only a bounded set of handles
+;;; survives a scan, with the full path as fallback for wide frontiers.
+(defstruct Anchor
+  [(parent (Option (Arc Directory)) :default (None [(Arc Directory)]))
+   (base i64 :default 0)])
+
+(defn anchor [(dir (ref (Arc Directory))) (base i64) (limit i64)] (-> Anchor)
+  (if (< (cast i64 (.fd (Arc::get dir))) limit)
+      (Anchor :parent (Some (Arc::clone dir)) :base base)
+      (Anchor)))
+
+(defn open-at [(a (ref Anchor)) (path (ref Str)) (follow bool)] (-> (Option Directory))
+  (let [parent (borrow (.parent a))]
+    (match parent
+      (None [] (open-directory path follow))
+      (Some [p] (open-child (Arc::get p) path (.base a) follow)))))
+
+;;; Fill data from the open directory. Return the occupied length, or -1
+;;; on failure. Names requests file types only. Other layouts add metadata.
+;;; Keep this length and layout for record and attributes.
+(defn read! [(dir (ref Directory)) (data (mut Str)) (layout i64)] (-> i64)
+  (block :done
+    (unless (valid-layout? layout) (return-from :done -1))
+    (when (= layout Names) (return-from :done (names! dir (mut data))))
+    (let [(mut at) 0
+          requested (attrs layout)]
+      (loop (let [n (batch dir (mut data) at requested)
+                  end (Str::len data)]
+              (when (= n 0) (break at))
+              (when (< n 0) (break -1))
+              (for i (range 0 n)
+                (when (> at (- end 4)) (return-from :done -1))
+                (let [size (u32-at data at)]
+                  (when (or (< size 36) (> size (- end at))) (return-from :done -1))
+                  (set! at (+ at size)))))))))
+
+;;; FSOPT_PACK_INVAL_ATTRS puts a zero in an unavailable field. The
+;;; returned common mask and the per-entry error distinguish that case.
+(defn attr-record :inline (Always) [(s (ref Str)) (at i64) (layout i64) (end i64)] (-> Name)
+  (let [next (+ at (u32-at s at))
+        refpos (+ at (if (= layout Names) 24 28))
+        length-only (or (= layout Sizes) (= layout FileSizes))
+        min-size
+          (case layout
+            Names 36
+            Details 76
+            Times 124
+            Sizes 44
+            FileSizes 40
+            Apparent 52
+            60)
+        invalid
+          (Name
+            :kind 0
+            :lo 0
+            :hi 0
+            :next (if (or (< (- next at) 4) (> next end)) end next))]
+    (if (or (< (- next at) min-size)
+            (> next end)
+            (!= (& (u32-at s (+ at 4)) 9) 9)
+            (and (!= layout Names) (!= (u32-at s (+ at 24)) 0)))
+        invalid
+        (let [lo (+ refpos (u32-at s refpos))
+              hi (+ lo (- (u32-at s (+ refpos 4)) 1))
+              k (u32-at s (+ at (cond (= layout Names) 32 length-only 36 :else 40)))
+              needed
+                (cond
+                  (= k Folder) min-size
+                  length-only 48
+                  (= layout Usage) 72
+                  (or (= layout Disk) (= layout Apparent)) 64
+                  :else min-size)]
+          (if (or (< lo (+ at needed))
+                  (<= hi lo)
+                  (>= hi next)
+                  (!= (Str::byte s hi) 0))
+              invalid
+              (Name
+                :kind k
+                :lo lo
+                :hi hi
+                :next next))))))
+
+;;; Darwin dirent64 has adjacent 16-bit record and name lengths. Map
+;;; d_type to vnode types. On a filesystem that omits it, the walker
+;;; queries this one path. Deleted slots and . and .. are never visited.
+(defn record :inline (Always) [(s (ref Str)) (at i64) (layout i64) (end i64)] (-> Name)
+  (block :done
+    (buf/check-range s at end)
+    (let [invalid
+            (Name
+              :kind 0
+              :lo 0
+              :hi 0
+              :next end)]
+      (when (or (not (valid-layout? layout)) (> at (- end 4))) (return-from :done invalid))
+      (when (!= layout Names) (return-from :done (attr-record s at layout end)))
+      (when (> at (- end 22)) (return-from :done invalid))
+      (let [lens (u32-at s (+ at 16))
+            next (+ at (& lens 65535))
+            lo (+ at 21)
+            hi (+ lo (>> lens 16))]
+        (when (or (> next end) (>= hi next) (!= (Str::byte s hi) 0))
+          (return-from :done invalid))
+        (let [tag (Str::byte s (+ at 20))
+              k
+                (cond
+                  (or (= hi lo)
+                      (= (i64-at s at) 0)
+                      (and (= (Str::byte s lo) 46)
+                           (or (= (- hi lo) 1)
+                               (and (= (- hi lo) 2) (= (Str::byte s (+ lo 1)) 46)))))
+                  Skip
+                  (= tag 8) File
+                  (= tag 4) Folder
+                  (= tag 10) Link
+                  (= tag 1) Pipe
+                  (= tag 12) Socket
+                  (= tag 2) Character
+                  (= tag 6) Block
+                  (= tag 14) Skip
+                  :else Unknown)]
+          (Name
+            :kind k
+            :lo lo
+            :hi hi
+            :next next))))))
+
+(defn stamp :inline (Always) [(s (ref Str)) (at i64)] (-> i64)
+  (let [sec (i64-at s at)
+        nanos (i64-at s (+ at 8))]
+    (cond
+      (or (< nanos 0) (>= nanos 1000000000)) 0
+      (> sec 9223372035) 9223372036854775807
+      (< sec -9223372036) -9223372036854775808
+      :else (+ (* sec 1000000000) nanos))))
+
+;;; Read the fields for the layout and kind of the record at this offset.
+(defn attributes :inline (Always) [(s (ref Str)) (at i64) (layout i64) (k i64)] (-> Attr)
+  (buf/check-range s 0 at)
+  (cond
+    (not (valid-layout? layout)) (Attr :kind 0)
+    (or (<= k 0) (= layout Names)) (Attr :kind k)
+    (or (= layout Sizes) (= layout FileSizes))
+    (if (= k Folder)
+        (Attr :kind k :links (if (= layout Sizes) (u32-at s (+ at 40)) 0))
+        (Attr :kind k :bytes (i64-at s (+ at 40))))
+    (or (= layout Usage) (= layout Disk) (= layout Apparent))
+    (Attr
+      :kind k
+      :dev (u32-at s (+ at 36))
+      :ino (i64-at s (+ at 44))
+      :links (if (= k Folder) 0 (u32-at s (+ at 52)))
+      :bytes
+        (if (or (= k Folder) (= layout Disk))
+            0
+            (i64-at s (+ at (if (= layout Usage) 64 56))))
+      :disk (if (= layout Apparent) 0 (i64-at s (+ at (if (= k Folder) 52 56)))))
+    :else
+    (let [timed (= layout Times)
+          base (if timed (+ at 48) at)
+          folder (= k Folder)]
+      (Attr
+        :kind k
+        :dev (u32-at s (+ at 36))
+        :mode (u32-at s (+ base 44))
+        :ino (i64-at s (+ base 48))
+        :links (u32-at s (+ base 56))
+        :bytes (if folder 0 (i64-at s (+ base 68)))
+        :disk (i64-at s (+ base 60))
+        :created (if timed (stamp s (+ at 44)) 0)
+        :modified (if timed (stamp s (+ at 60)) 0)
+        :accessed (if timed (stamp s (+ at 76)) 0)))))
+
+;;; Reuse s as scratch space, growing even an empty buffer as needed.
+;;; A missing or unreadable entry has kind zero.
+(defn stat! [(s (mut Str)) (path (ref Str)) (layout i64) (follow bool)] (-> Attr)
+  (when (< (Str::len s) 4096)
+    (buf/append-zeroes! (mut s) (- 4096 (Str::len s))))
+  (if (and (valid-layout? layout) (info! path (mut s) (attrs layout) follow))
+      (attributes s 0 layout (.kind (attr-record s 0 layout (Str::len s))))
+      (Attr :kind 0)))
+
+(defn kind [(path (ref Str)) (follow bool)] (-> i64)
+  (let [(mut data) (buf/zeroed 4096)]
+    (.kind (stat! (mut data) path Names follow))))
+
+(defn exists? [(path (ref Str))] (-> bool)
+  (!= (kind path false) 0))
+
+(defn slash! :inline (Always) [(s (mut Str))] (-> void)
+  (let [n (Str::len s)]
+    (when (and (> n 0) (!= (Str::byte s (- n 1)) 47)) (Str::push! (mut s) 47)))
+  0)
+
+(defn joined [(dir (ref Str)) (name (ref Str))] (-> Str)
+  (let [(mut out) (Str::with-capacity (+ (Str::len dir) (Str::len name) 1))]
+    (buf/append! (mut out) dir 0 (Str::len dir))
+    (slash! (mut out))
+    (buf/append! (mut out) name 0 (Str::len name))
+    out))
+
+(defn basename [(s (ref Str))] (-> i64)
+  (let [n (Str::len s)
+        at (buf/find-last s 0 n 47)]
+    (if (= at n) 0 (+ at 1))))

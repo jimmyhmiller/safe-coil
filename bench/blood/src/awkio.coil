@@ -2,12 +2,14 @@
 ;;; getline. Operands are interpreted on demand so BEGIN and a preceding rule
 ;;; can edit ARGC, ARGV and assignments before a file is opened.
 (module race.awkio)
-(import "safe.str" :use [Str str-of])
+(import "safe.str" :use [parse-i64 Str str-of])
 (import "safe.vec" :use [Vec])
 (import "safe.map" :use [Map])
 (import "safe.core" :use [replace!])
-(import "race.io" :as io)
-(import "race.process" :as proc)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.process" :as proc)
 (import "race.awkparse" :as p)
 (import "race.awkvalue" :as v)
 (import "race.awktext" :as tx)
@@ -22,20 +24,20 @@
 (defn flush! [(m (mut Machine))] (-> void)
   (when (> (Str::len (.out m)) 0)
     (unless (io/write! 1 (.out m)) (st/fail! (mut m) "write error on standard output"))
-    (io/clear! (mut (.out m)))))
+    (mem/clear! (mut (.out m)))))
 
 (defn maybe-flush! [(m (mut Machine))] (-> void)
   (when (or (.interactive m) (>= (Str::len (.out m)) block-size)) (flush! (mut m))))
 
 (defn standard-output? [(path (ref Str))] (-> bool)
-  (or (io/eq? path "-") (io/eq? path "/dev/stdout")))
+  (or (mem/eq? path "-") (mem/eq? path "/dev/stdout")))
 
 (defn named-flush! [(m (mut Machine)) (path (ref Str))] (-> i64)
   (cond
     (or (= (Str::len path) 0) (standard-output? path)) (do (flush! (mut m)) (if (st/failed? m) -1 0))
     (or (Map::has? (.writes m) path)
         (Map::has? (.sinks m) path)
-        (io/eq? path "/dev/stderr"))
+        (mem/eq? path "/dev/stderr"))
     0
     :else -1))
 
@@ -48,17 +50,17 @@
       (unless (Map::has? (.sinks m) path)
         (flush! (mut m))
         (unless (st/failed? m)
-          (match (proc/open! path false)
+          (match (proc/shell-pipe! path false)
             (None [] (st/fail! (mut m) "cannot open output pipe"))
             (Some [sink]
                   ; Keep broken pipes on the ordinary output error path.
-                  (io/no-sigpipe! (cast i32 (.fd (.file sink))))
+                  (sys/no-sigpipe! (proc/output-fd sink))
                   (Map::insert! (mut (.sinks m)) (Str::copy path) sink)))))
       (unless (st/failed? m)
         (unless (proc/emit! (mut (Map::at-mut (mut (.sinks m)) path)) s)
           (st/fail! (mut m) "write error on pipe"))))
     (standard-output? path) (do (Str::append! (mut (.out m)) s) (maybe-flush! (mut m)))
-    (io/eq? path "/dev/stderr")
+    (mem/eq? path "/dev/stderr")
     (unless (io/write! 2 s) (st/fail! (mut m) "write error on standard error"))
     :else
     (do
@@ -67,7 +69,7 @@
           (None [] (set! (.err m) (str-of "cannot open output file {}" path)))
           (Some [out]
                 ; Named output can be a FIFO as well as a regular file.
-                (io/no-sigpipe! (cast i32 (.fd out)))
+                (sys/no-sigpipe! (io/output-fd out))
                 (Map::insert! (mut (.writes m)) (Str::copy path) out))))
       (unless (st/failed? m)
         (unless (io/emit! (mut (Map::at-mut (mut (.writes m)) path)) s)
@@ -104,7 +106,7 @@
 
 (defn permitted? [(m (ref Machine)) (path (ref Str))] (-> bool)
   (block :ok
-    (when (or (not (.restricted m)) (= (Str::len path) 0) (io/eq? path "-"))
+    (when (or (not (.restricted m)) (= (Str::len path) 0) (mem/eq? path "-"))
       (return-from :ok true))
     (for i (range 0 (len (.permitted m)))
       (when (Str::eq? (Vec::at (.permitted m) i) path) (return-from :ok true)))
@@ -122,7 +124,7 @@
           (let [key (Map::key-at args cursor)
                 c (tx/byte-at key 0)]
             (when (and (>= c 49) (<= c 57))
-              (let [i (io/num key -1)]
+              (let [i (parse-i64 key -1)]
                 (when (and (>= i start) (< i best)) (set! best i)))))
           (set! cursor (Map::next args cursor)))
         best)))
@@ -203,7 +205,7 @@
               (replace! (mut (.buf stream)) (Str::new))
               (tx/part (.buf stream) (.at stream) (Str::len (.buf stream))))
         n (next-buffer! (mut stream) lines)]
-    (io/append! (mut tail) (.buf stream) 0 (Str::len (.buf stream)))
+    (mem/append! (mut tail) (.buf stream) 0 (Str::len (.buf stream)))
     (set! (.buf stream) tail)
     n))
 
@@ -234,7 +236,7 @@
             paragraph
             (let [(mut i) (+ start searched)]
               (while (< i n)
-                (let [nl (io/find-byte (.buf stream) i n 10)]
+                (let [nl (mem/find-byte (.buf stream) i n 10)]
                   (when (and (< (+ 1 nl) n) (= (Str::byte (.buf stream) (+ 1 nl)) 10))
                     (set! end nl)
                     (set! next (+ 2 nl))
@@ -242,7 +244,7 @@
                   (set! i (+ 1 nl)))))
             (= size 1)
             (do
-              (set! end (io/find-byte (.buf stream) (+ start searched) n (Str::byte rs 0)))
+              (set! end (mem/find-byte (.buf stream) (+ start searched) n (Str::byte rs 0)))
               (set! next (+ 1 end)))
             :else
             (let [hit
@@ -296,7 +298,7 @@
             (when (st/failed? m)
               (return-from
                 :got (Record :status -1)))
-            (match (proc/open! path true)
+            (match (proc/shell-pipe! path true)
               (None []
                     (return-from
                       :got (Record :status -1)))

@@ -1,17 +1,20 @@
-;;; macOS arm64 terminal adapter for cdu. All system calls operate on
+;;; Raw mode and alternate-screen terminal I/O on arm64 macOS. All system calls operate on
 ;;; fixed-size local objects or the two terminal descriptors. Only owned
 ;;; terminal state, bounded dimensions and individual bytes cross this API.
-(module race.duterm)
+(module safe.terminal)
 
 (export Terminal Size open size read Idle End Interrupt)
 
-(import "safe.core" :use [unsafe])
+(import "safe.core" :use [unsafe OneThread])
 (import "safe.str" :use [Str])
-(import "race.io" :as io)
+(import "safe.io" :as io)
+(import "safe.system" :as system)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as libc)
 (import "coil.cc" :as cc)
 (import "coil.os" :as os)
+
+(system/require-darwin)
 
 ;;; Darwin sys/termios.h has four unsigned-long flags, NCCS=20 bytes of
 ;;; control characters (VMIN=16, VTIME=17), then two aligned speed_t fields.
@@ -52,6 +55,9 @@
 (const Signals 0x25007)
 
 (defstruct Terminal [(saved Termios) (mask u32)])
+
+;;; The saved signal mask belongs to the thread which opened the terminal.
+(impl OneThread Terminal)
 
 (defstruct Size [(width i64) (height i64)])
 

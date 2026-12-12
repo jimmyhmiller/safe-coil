@@ -10,9 +10,9 @@
 (import "safe.vec" :use [Vec])
 (import "safe.map" :use [Map each-entry])
 (import "safe.core" :use [borrow])
-(import "race.entry" :as ent :use [Folder])
+(import "safe.mem" :as mem)
+(import "safe.fs" :use [Folder])
 (import "race.options" :as opt)
-(import "race.io" :as io)
 (import "race.order" :as order :use [Indexed])
 (import "race.duargs" :use [Options BySize ByName ByCount])
 (import "race.dutree" :as tree :use [Tree Node node bytes])
@@ -44,7 +44,7 @@
           (let [x (tree/path t i)
                 y (tree/path t j)]
             (if (= (Str::len x) (Str::len y))
-                (ent/compare x y)
+                (mem/compare x y)
                 (- (Str::len x) (Str::len y))))))))
 
 (impl Indexed View
@@ -141,7 +141,7 @@
       (cond
         (> (.bytes a) (.bytes b)) -1
         (< (.bytes a) (.bytes b)) 1
-        :else (ent/compare (.ext a) (.ext b))))))
+        :else (mem/compare (.ext a) (.ext b))))))
 
 (defn extensions [(v (ref View)) (o (ref Options))] (-> Extensions)
   (let [t (borrow (.tree v))
@@ -152,11 +152,11 @@
         (for i (range 0 (Vec::len (.nodes p)))
           (let [n (Vec::at (.nodes p) i)]
             (when (or (<= (.kind n) 0) (= (.kind n) Folder)) (continue))
-            (let [at (io/find-last (.text p) (.base n) (.hi n) 46)
+            (let [at (mem/find-last (.text p) (.base n) (.hi n) 46)
                   ext
                     (if (or (<= at (.base n)) (>= at (- (.hi n) 1)))
                         (Str::from "(no ext)")
-                        (opt/lower (ent/copy-range (.text p) at (.hi n))))
+                        (opt/lower (mem/copy-range (.text p) at (.hi n))))
                   amount (bytes n (.apparent v))]
               (if (Map::has? m ext)
                   (let [c (Map::at-mut (mut m) ext)]

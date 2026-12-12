@@ -29,14 +29,15 @@ when passing a command to fd or an AWK program that can invoke a shell.
 
 ## Build and try them
 
-Run from this directory on arm64 macOS. Use a recent installed Coil
-toolchain with the trait conversion and ownership checks in
-[c47509db24a5](https://github.com/jimmyhmiller/coil/commit/c47509db24a5).
-Python 3.14 or later supplies `compression.zstd`. The build needs the
-Apple command line tools and pkg-config entries for zlib, libzstd, bzip2,
-liblzma and liblz4. The local tests use the corresponding command-line
-codecs. The benchmark keeps executables and generated files under
-`build/blood` at the Safe Coil project root.
+Run from this directory on arm64 macOS with the Apple command line tools.
+Use [Coil 1cef33996ec2](https://github.com/jimmyhmiller/coil/commit/1cef33996ec2c66474bb6c1f6a90445e2761ae13)
+or later for the ownership checks and the fix for printing the smallest
+signed integer under sanitizers.
+
+Only `cgrep` needs pkg-config entries for zlib, libzstd, bzip2, liblzma and
+liblz4. Its tests use the corresponding command-line codecs and Python
+3.14's `compression.zstd`. The benchmark keeps executables and generated
+files under `build/blood` at the Safe Coil project root.
 
 ```sh
 coil --version
@@ -58,17 +59,20 @@ and executable digest beside the executable.
 
 ## Safety and tests
 
-[`Coil.toml`](Coil.toml) applies [`race.checked`](src/checked.coil) to
-ordinary builds. It uses the project's [ownership checker](../../src/checking.coil)
-and limits explicit unsafe code to the Safe Coil library and five platform
-modules. Those modules implement [buffered I/O](src/io.coil),
-[Darwin directory and metadata access](src/darwin.coil),
-[compression](src/compression.coil), [processes](src/process.coil)
-and [terminal handling](src/duterm.coil). The CLI implementations, regex
-engine and interpreters use checked Coil. The adapters, compiler, runtime
-and linked libraries remain trusted. The build also runs `coil check` with
-`safe.check`. [Boundary tests](tests/boundary.py) make sure the package
-rejects attempts to bypass the policy in application modules.
+[`Coil.toml`](Coil.toml) applies [`safe.strict`](../../src/strict.coil) to
+every build. None of the application modules can use `unsafe`. The tools
+import Safe Coil's [checked buffers](../../src/mem.coil),
+[file I/O](../../src/io.coil), [filesystem](../../src/fs.coil),
+[system interfaces](../../src/system.coil), [processes](../../src/process.coil)
+and [terminal](../../src/terminal.coil). Only `cgrep` imports the optional
+[compression package](../../optional/compression/src/compression.coil).
+Any [Safe Coil application](../../README.md#using-the-library) can import
+these modules as source dependencies.
+
+The library's native code and `unsafe` blocks, the compiler, the runtime
+and linked libraries remain trusted. The build also checks each entry point
+with `safe.check`. [Boundary tests](tests/boundary.py) cover application
+modules, former adapter names, private fields and raw calls.
 
 ```sh
 python3 -B reference.py

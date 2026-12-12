@@ -6,7 +6,7 @@
 (import "race.jqformat" :as calendar)
 (import "race.jqtext" :as t)
 (import "race.jqzone" :as zone)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "safe.str" :use [Str str-of])
 (import "coil.math" :as math)
 (import "coil.time" :use [SystemTime])
@@ -187,7 +187,7 @@
     (Str::append! (mut out) text)))
 
 (defn name! [(out (mut Str)) (s (ref Str)) (short bool)] (-> void)
-  (io/append! (mut out) s 0 (if short 3 (Str::len s))))
+  (mem/append! (mut out) s 0 (if short 3 (Str::len s))))
 
 (defn iso! [(out (mut Str)) (date Date) (code i64) (pad i64)] (-> void)
   (let [w (% (+ (.weekday date) 6) 7)

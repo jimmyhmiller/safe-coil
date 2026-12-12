@@ -8,10 +8,11 @@
 (import "safe.sync" :use [Arc])
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
-(import "race.io" :as io)
-(import "race.entry" :as ent)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files)
 (import "race.glob" :as glob)
-(import "race.darwin" :as dar)
 
 (defstruct Options
   [(enabled bool)
@@ -98,13 +99,13 @@
         ; every depth, including the root. This also avoids rebuilding a
         ; path for each entry when the ignore file is above the root.
         (when (and (> (- hi lo) 3)
-                   (ent/same? s lo (+ lo 3) "**/")
-                   (= (io/find-byte s (+ lo 3) hi 47) hi))
+                   (mem/same? s lo (+ lo 3) "**/")
+                   (= (mem/find-byte s (+ lo 3) hi 47) hi))
           (set! lo (+ lo 3)))
-        (let [path (< (io/find-byte s lo hi 47) hi)]
+        (let [path (< (mem/find-byte s lo hi 47) hi)]
           (when (= (Str::byte s lo) 47) (set! lo (+ lo 1)))
           (when (< lo hi)
-            (let [pat (ent/copy-range s lo hi)
+            (let [pat (mem/copy-range s lo hi)
                   kind (if path 0 (shape pat fold))]
               (when (and path (not fold) (not (possible? pat prefix))) (return-from :done 0))
               (Vec::push! (mut out)
@@ -126,7 +127,7 @@
                    (rank i64)
                    (fold bool)] (-> void)
   ; An ignore file found by walking must be a regular file, never a pipe.
-  (when (= (ent/kind file false) ent/File)
+  (when (= (files/kind file false) files/File)
     (match (io/read-all file)
       (None [] 0)
       (Some [s]
@@ -139,7 +140,7 @@
                         3
                         0)]
               (while (< start n)
-                (let [end (io/find-byte s start n 10)]
+                (let [end (mem/find-byte s start n 10)]
                   (line! (mut out) s start end base prefix rank fold)
                   (set! start (+ end 1))))))))
   0)
@@ -172,24 +173,24 @@
 (defn git-ignore-file [] (-> Str)
   (block
     :found
-      (let [env (io/environment)
+      (let [env (sys/environment)
             (mut home) (Str::new)]
         (for i (range 0 (Vec::len env))
           (let [v (Vec::at env i)
                 n (Str::len v)]
-            (when (and (> n 16) (ent/same? v 0 16 "XDG_CONFIG_HOME="))
-              (return-from :found (str-of "{}/git/ignore" (ent/copy-range v 16 n))))
-            (when (and (> n 5) (ent/same? v 0 5 "HOME="))
-              (set! home (ent/copy-range v 5 n)))))
+            (when (and (> n 16) (mem/same? v 0 16 "XDG_CONFIG_HOME="))
+              (return-from :found (str-of "{}/git/ignore" (mem/copy-range v 16 n))))
+            (when (and (> n 5) (mem/same? v 0 5 "HOME="))
+              (set! home (mem/copy-range v 5 n)))))
         (if (= (Str::len home) 0) (Str::new) (str-of "{}/.config/git/ignore" home)))))
 
 ;;; An explicit --ignore-file is based at the caller's directory, even
 ;;; when the named search root is further down the tree.
 (defn from-cwd [(prefix (ref Str))] (-> Str)
-  (match (dar/current-dir)
+  (match (files/current-dir)
     (None [] (clone prefix))
     (Some [cwd]
-          (match (dar/absolute prefix)
+          (match (files/absolute prefix)
             (None [] (clone prefix))
             (Some [path]
                   (let [(mut a) cwd
@@ -197,8 +198,8 @@
                         (mut relative) (Str::new)
                         (mut common) 0
                         (mut i) 0]
-                    (ent/slash! (mut a))
-                    (ent/slash! (mut b))
+                    (files/slash! (mut a))
+                    (files/slash! (mut b))
                     (while (and (< i (Str::len a))
                                 (< i (Str::len b))
                                 (= (Str::byte a i) (Str::byte b i)))
@@ -206,7 +207,7 @@
                       (set! i (+ i 1)))
                     (for k (range common (Str::len a))
                       (when (= (Str::byte a k) 47) (Str::push-text! (mut relative) "../")))
-                    (io/append! (mut relative) b common (Str::len b))
+                    (mem/append! (mut relative) b common (Str::len b))
                     relative))))))
 
 ;;; PREFIX ends with a slash, even when it is "./".
@@ -221,29 +222,29 @@
           (when (> (Str::len file) 0)
             (load-rules! (mut rules) file base empty 1 (.fold opts)))))
       (when (or (.parents opts) (and (.vcs opts) (.require-git opts)))
-        (match (dar/absolute prefix)
+        (match (files/absolute prefix)
           (None [] 0)
           (Some [full]
                 (let [(mut absolute) full
                       (mut stack) (Vec::new [i64])]
-                  (ent/slash! (mut absolute))
+                  (files/slash! (mut absolute))
                   (let [end (Str::len absolute)
                         (mut at) end]
                     (while (> at 1)
-                      (let [slash (io/find-last absolute 0 (- at 1) 47)]
+                      (let [slash (mem/find-last absolute 0 (- at 1) 47)]
                         (set! at (+ 1 slash))
                         (Vec::push! (mut stack) at)))
                     (loop (match (Vec::pop! (mut stack))
                             (None [] (break))
                             (Some [pos]
-                                  (let [dir (ent/copy-range absolute 0 pos)]
-                                    (when (and (.vcs opts) (ent/exists? (str-of "{}.git" dir)))
+                                  (let [dir (mem/copy-range absolute 0 pos)]
+                                    (when (and (.vcs opts) (files/exists? (str-of "{}.git" dir)))
                                       (set! repo true))
                                     (when (.parents opts)
                                       (local! (mut rules)
                                               dir
                                               base
-                                              (ent/copy-range absolute pos end)
+                                              (mem/copy-range absolute pos end)
                                               opts
                                               repo
                                               15))))))))))))
@@ -258,15 +259,15 @@
   (let [(mut at) 0
         (mut found) 0]
     (while (< at end)
-      (let [r (ent/record data at layout end)
+      (let [r (files/record data at layout end)
             lo (.lo r)
             hi (.hi r)]
         (when (and (> (.kind r) 0) (= (Str::byte data lo) 46))
           (cond
-            (ent/same? data lo hi ".git") (set! found (| found 1))
-            (ent/same? data lo hi ".gitignore") (set! found (| found 2))
-            (ent/same? data lo hi ".ignore") (set! found (| found 4))
-            (if grep (ent/same? data lo hi ".rgignore") (ent/same? data lo hi ".fdignore"))
+            (mem/same? data lo hi ".git") (set! found (| found 1))
+            (mem/same? data lo hi ".gitignore") (set! found (| found 2))
+            (mem/same? data lo hi ".ignore") (set! found (| found 4))
+            (if grep (mem/same? data lo hi ".rgignore") (mem/same? data lo hi ".fdignore"))
             (set! found (| found 8))
             :else 0))
         (set! at (.next r))))
@@ -305,15 +306,15 @@
         pat (borrow (.pattern r))
         m (Str::len pat)]
     (cond
-      (= (.shape r) 1) (and (= n m) (= (ent/compare-range path base end pat 0 m) 0))
-      (= (.shape r) 2) (and (>= n (- m 1)) (= (ent/compare-range path (- end (- m 1)) end pat 1 m) 0))
+      (= (.shape r) 1) (and (= n m) (= (mem/compare-range path base end pat 0 m) 0))
+      (= (.shape r) 2) (and (>= n (- m 1)) (= (mem/compare-range path (- end (- m 1)) end pat 1 m) 0))
       (= (.shape r) 3)
-      (and (>= n (- m 1)) (= (ent/compare-range path base (+ base (- m 1)) pat 0 (- m 1)) 0))
+      (and (>= n (- m 1)) (= (mem/compare-range path base (+ base (- m 1)) pat 0 (- m 1)) 0))
       (not (.path r)) (glob/test? pat path base end fold)
       (= (Str::len (.prefix r)) 0) (glob/test? pat path (.base r) end fold)
       :else
       (let [(mut relative) (clone (.prefix r))]
-        (io/append! (mut relative) path (.base r) end)
+        (mem/append! (mut relative) path (.base r) end)
         (glob/matches? pat relative fold)))))
 
 (defn skip? [(scope (ref Scope)) (path (ref Str)) (base i64) (dir bool) (fold bool)] (-> bool)

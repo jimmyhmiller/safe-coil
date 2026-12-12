@@ -3,11 +3,10 @@
 
 (export Arg split is? number amount lower)
 
-(import "safe.str" :use [Str str-of])
+(import "safe.str" :use [parse-i64 Str str-of])
 (import "safe.core" :use [size nth])
 (import "safe.vec" :use [Vec])
-(import "race.entry" :as ent)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 
 (defstruct Arg
   [(opt Str)
@@ -16,7 +15,7 @@
    (exec bool :default false)])
 
 (defn is? :inline (Always) [(key (ref Str)) (short (slice u8)) (long (slice u8))] (-> bool)
-  (or (io/eq? key short) (io/eq? key long)))
+  (or (mem/eq? key short) (mem/eq? key long)))
 
 (defn takes? [(option (ref Str)) (short (slice u8)) (long (slice u8))] (-> bool)
   (block :done
@@ -57,14 +56,14 @@
                             :value (clone s)
                             :has-value true))
               (continue))
-            (when (io/eq? s "--") (set! stopped true) (continue))
+            (when (mem/eq? s "--") (set! stopped true) (continue))
             (let [long? (= (Str::byte s 1) 45)
                   (mut pos) 1]
               (while (< pos end)
-                (let [cut (if long? (io/find-byte s 2 end 61) (+ pos 1))
+                (let [cut (if long? (mem/find-byte s 2 end 61) (+ pos 1))
                       key
                         (if long?
-                            (ent/copy-range s 0 cut)
+                            (mem/copy-range s 0 cut)
                             (let [(mut flag) (Str::from "-")]
                               (Str::push! (mut flag) (Str::byte s pos))
                               flag))
@@ -77,7 +76,7 @@
                       (Vec::push! (mut out)
                                   (Arg
                                     :opt key
-                                    :value (ent/copy-range s start end)
+                                    :value (mem/copy-range s start end)
                                     :has-value true))
                       (set! pos end))
                     need
@@ -95,7 +94,7 @@
                     (while (< i n)
                       (let [item (Vec::at args i)]
                         (set! i (+ i 1))
-                        (when (io/eq? item ";") (break))
+                        (when (mem/eq? item ";") (break))
                         (Vec::push! (mut out)
                                     (Arg
                                       :opt (Str::new)
@@ -112,7 +111,7 @@
 
 ;;; Unsigned integer with no sign, returning -1 for invalid input.
 (defn number [(s (ref Str))] (-> i64)
-  (if (or (= (Str::len s) 0) (< (Str::byte s 0) 48) (> (Str::byte s 0) 57)) -1 (io/num s -1)))
+  (if (or (= (Str::len s) 0) (< (Str::byte s 0) 48) (> (Str::byte s 0) 57)) -1 (parse-i64 s -1)))
 
 ;;; Units are decimal in fd, binary in du. The optional i explicitly
 ;;; requests powers of 1024. Compute fractional units in integer bytes.
@@ -139,7 +138,7 @@
             (set! i (+ i 1))))
         (when (or (= i start) (and fraction (= denominator 1))) (return-from :done -1))
         (when (= i n) (return-from :done (if require-unit -1 (/ value denominator))))
-        (let [unit (lower (ent/copy-range s i n))
+        (let [unit (lower (mem/copy-range s i n))
               first (Str::byte unit 0)
               power
                 (cond

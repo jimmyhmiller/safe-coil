@@ -36,8 +36,8 @@
 (import "safe.str" :use [Str])
 (import "safe.vec" :use [Vec])
 (import "safe.map" :use [Map each-entry])
-(import "race.entry" :as ent :use [Attr File Folder Link])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.fs" :as files :use [Attr File Folder Link])
 (import "race.duargs" :as args :use [Options])
 
 (defstruct Key [(dev i64) (ino i64)])
@@ -162,29 +162,29 @@
 
 (defn name [(t (ref Tree)) (id i64)] (-> Str)
   (let [n (node t id)]
-    (ent/copy-range (names t id) (.base n) (.hi n))))
+    (mem/copy-range (names t id) (.base n) (.hi n))))
 
 (defn path [(t (ref Tree)) (id i64)] (-> Str)
   (let [n (node t id)
         par (.parent n)]
     (if (or (< par 0) (= (.kind n) Folder))
-        (ent/copy-range (names t id) (.lo n) (.hi n))
+        (mem/copy-range (names t id) (.lo n) (.hi n))
         (let [d (node t par)
               (mut s) (Str::with-capacity (+ 1 (- (.hi d) (.lo d)) (- (.hi n) (.base n))))]
-          (io/append! (mut s) (names t par) (.lo d) (.hi d))
-          (ent/slash! (mut s))
-          (io/append! (mut s) (names t id) (.base n) (.hi n))
+          (mem/append! (mut s) (names t par) (.lo d) (.hi d))
+          (files/slash! (mut s))
+          (mem/append! (mut s) (names t id) (.base n) (.hi n))
           s))))
 
 (defn compare-name [(t (ref Tree)) (i i64) (j i64)] (-> i64)
   (let [x (node t i)
         y (node t j)]
-    (ent/compare-range (names t i) (.base x) (.hi x) (names t j) (.base y) (.hi y))))
+    (mem/compare-range (names t i) (.base x) (.hi x) (names t j) (.base y) (.hi y))))
 
 (defn compare-path [(t (ref Tree)) (i i64) (j i64)] (-> i64)
   (if (= (.parent (node t i)) (.parent (node t j)))
       (compare-name t i j)
-      (ent/compare (path t i) (path t j))))
+      (mem/compare (path t i) (path t j))))
 
 (defn sum-bytes :inline (Always) [(a i64) (b i64)] (-> i64)
   (when (or (< a 0) (< b 0) (> a (- 9223372036854775807 b)))
@@ -204,8 +204,8 @@
                   (f Flags)] (-> i64)
   (let [lo (Str::len (.text p))
         id (make-id (.worker p) (Vec::len (.nodes p)))
-        base (if (< parent 0) 0 (ent/basename s))]
-    (io/append! (mut (.text p)) s 0 (Str::len s))
+        base (if (< parent 0) 0 (files/basename s))]
+    (mem/append! (mut (.text p)) s 0 (Str::len s))
     (Vec::push! (mut (.nodes p))
                 (Node
                   :parent parent
@@ -236,7 +236,7 @@
               (b (ref Candidate))] (-> bool)
   (block :answer
     (when (!= size (.size b)) (return-from :answer (> size (.size b))))
-    (let [c (ent/compare-range s lo hi (.name b) 0 (Str::len (.name b)))]
+    (let [c (mem/compare-range s lo hi (.name b) 0 (Str::len (.name b)))]
       (when (!= c 0) (return-from :answer (< c 0))))
     (let [x (Vec::at (.nodes p) (slot parent))
           y (Vec::at (.nodes p) (slot (.parent b)))
@@ -247,7 +247,7 @@
           ay (if (= (Str::byte text (- (.hi y) 1)) 47) ny (+ ny 1))]
       (if (!= ax ay)
           (< ax ay)
-          (< (ent/compare-range text (.lo x) (.hi x) text (.lo y) (.hi y)) 0)))))
+          (< (mem/compare-range text (.lo x) (.hi x) text (.lo y) (.hi y)) 0)))))
 
 (defn better? [(p (ref Part)) (i i64) (j i64)] (-> bool)
   (let [a (Vec::at (.best p) i)]
@@ -275,7 +275,7 @@
           (return-from :done 0)))
       (let [item
               (Candidate
-                :name (ent/copy-range s lo hi)
+                :name (mem/copy-range s lo hi)
                 :size size
                 :parent parent
                 :depth depth
@@ -311,7 +311,7 @@
                    (disk i64)
                    (apparent i64)] (-> void)
   (let [start (Str::len (.text p))]
-    (io/append! (mut (.text p)) s lo hi)
+    (mem/append! (mut (.text p)) s lo hi)
     (Vec::push! (mut (.nodes p))
                 (Node
                   :parent parent

@@ -12,8 +12,9 @@
 (import "race.grepmatch" :as search :use [Query])
 (import "race.grepengine" :as engine :use [Outcome Worker Publisher])
 (import "race.grepoutput" :as out)
-(import "race.darwin" :as os)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
 
 (defstruct Target [(path Str) (explicit bool)])
 
@@ -24,7 +25,7 @@
    (directory bool :default false)])
 
 (defn add! [(targets (mut Targets)) (file Str) (explicit bool)] (-> void)
-  (when (and explicit (io/eq? file "-")) (set! (.stdin targets) true))
+  (when (and explicit (mem/eq? file "-")) (set! (.stdin targets) true))
   (Vec::push! (mut (.items targets)) (Target :path file :explicit explicit)))
 
 (defn files! [(o (ref Options)) (targets (ref Targets))] (-> i64)
@@ -39,7 +40,7 @@
                   (out/path-line! (mut buf) o (out/display o (.path t)))))
             (when (or (.line-buffered o) (> (Str::len buf) 65536))
               (unless (io/write! 1 buf) (return-from :status 2))
-              (io/clear! (mut buf))))
+              (mem/clear! (mut buf))))
           (unless (io/write! 1 buf) (return-from :status 2)))
         (cond
           (and (.quiet o) (> (Vec::len (.items targets)) 0)) 0
@@ -95,7 +96,7 @@
   (let [n (Vec::len (.items targets))]
     (if (or (< n 2) (.stdin targets) (.line-buffered o) (.quiet o))
         1
-        (let [requested (if (= (.jobs o) 0) (os/cpus) (.jobs o))
+        (let [requested (if (= (.jobs o) 0) (sys/cpus) (.jobs o))
               limited (if (> requested 128) 128 requested)]
           (if (> limited n) n limited)))))
 
@@ -122,7 +123,7 @@
               (None [] (break))
               (Some [task] (engine/combine! (mut combined) (Task::join task)))))
       (when (or (.. s options stats) (= (.. s options mode) JSON))
-        (unless (out/summary! (.stats combined) (- (os/now-ns) start) (= (.. s options mode) JSON))
+        (unless (out/summary! (.stats combined) (- (sys/now-ns) start) (= (.. s options mode) JSON))
           (set! (.failed combined) true)))
       (cond
         (and (.. s options quiet) (.selected combined)) 0

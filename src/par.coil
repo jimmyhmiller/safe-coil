@@ -160,7 +160,7 @@
                     (push! (mut binders) `(move ~arg))
                     (push! (mut read) `(as-value (slot ~raw ~count)))
                     (push! (mut addresses) `(put! ~slots ~count (address-mut (mut ~name))))
-                    (push! (mut forgotten) `(forget ~name))
+                    (push! (mut forgotten) `(unsafe (forget ~name)))
                     (push! (mut callee-types) type)
                     (push! (mut witness-params) `(~parameter (ref ~type)))
                     (push! (mut witness-args) name)))
@@ -203,5 +203,5 @@
            (~@second-callee ~@direct)
            (finish running)
            ; the thread took these values; this one must not drop them again
-           (unsafe ~@forgotten 0)
+           ~@forgotten
            0)))))

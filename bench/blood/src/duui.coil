@@ -10,14 +10,15 @@
 (import "safe.core" :use [borrow])
 (import "safe.sync" :use [Arc with-lock])
 (import "safe.thread" :use [spawn Task])
-(import "race.io" :as io)
-(import "race.entry" :as ent :use [Folder Link])
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.fs" :use [Folder Link])
 (import "race.jqtext" :as utf)
 (import "race.options" :as opt)
 (import "race.order" :as order)
-(import "race.darwin" :as dar)
 (import "race.duargs" :as args :use [Options ByName BySize ByCount Activity])
-(import "race.duterm" :as term :use [Terminal Size])
+(import "safe.terminal" :as term :use [Terminal Size])
 (import "race.dutree" :as tree :use [Tree Scan node bytes])
 (import "race.durank" :use [View])
 (import "race.dubranch" :as branch :use [Family])
@@ -149,7 +150,7 @@
       (let [(mut at) (+ 1 (- (Str::len s) width))]
         (while (and (< at (Str::len s)) (= (& (Str::byte s at) 192) 128)) (set! at (+ at 1)))
         (Str::push-text! (mut out) "…")
-        (clipped! (mut out) (ent/copy-range s at (Str::len s)) (- width 1)))
+        (clipped! (mut out) (mem/copy-range s at (Str::len s)) (- width 1)))
       (clipped! (mut out) s width)))
 
 (defn line! [(out (mut Str)) (row i64)] (-> void)
@@ -175,7 +176,7 @@
 (defn present! [(out (mut Str))] (-> bool)
   (Str::push-text! (mut out) "\x1b;[0m")
   (let [ok (io/write! 1 out)]
-    (io/clear! (mut out))
+    (mem/clear! (mut out))
     ok))
 
 ;;; During a scan each lock covers only a small copy. Cancellation is
@@ -231,7 +232,7 @@
   (when (enough? (mut out) size)
     (let [a (progress o)
           w (.width size)
-          now (dar/now-ns)
+          now (sys/now-ns)
           imported (> (Str::len (.source o)) 0)
           elapsed (fmt/decimal (/ (- now start) 100000000))]
       (Str::push-text! (mut out) "\x1b;[2J")
@@ -271,7 +272,7 @@
             status (interrupt key)]
         (when (!= status Continue) (break status))
         (when (or (= key 113) (= key 27)) (break 0)))
-      (when (>= (dar/now-ns) next)
+      (when (>= (sys/now-ns) next)
         (unless (scanning! (mut out) (term/size tty) o start) (break 1))
         (set! next (+ next 90000000))))))
 
@@ -280,7 +281,7 @@
   (block
     :done
       (let [o (Arc::get config)
-            start (dar/now-ns)]
+            start (sys/now-ns)]
         (reset! o)
         (unless (scanning! (mut out) (term/size tty) o start) (return-from :done (Err 1)))
         (let [task (spawn (worker (Arc::clone config)))
@@ -347,7 +348,7 @@
               s (tree/names t end)
               at (+ (.lo n) skip)
               start (if (and (< at (.hi n)) (= (Str::byte s at) 47)) (+ 1 at) at)]
-          (ent/copy-range s start (.hi n))))))
+          (mem/copy-range s start (.hi n))))))
 
 (defn includes? [(s (ref Str)) (lo i64) (hi i64) (key (ref Str))] (-> bool)
   (block :found
@@ -412,7 +413,7 @@
                   (set! child p)))]
     (if (< parent 0)
         (set! (.notice b) (Str::from "At scan root"))
-        (do (io/clear! (mut (.filter b))) (load! (mut b) (mut scan) parent child)))))
+        (do (mem/clear! (mut (.filter b))) (load! (mut b) (mut scan) parent child)))))
 
 (defn open! [(b (mut Browser)) (scan (mut Snapshot))] (-> void)
   (let [id (selected b)]
@@ -421,7 +422,7 @@
       (< id 0) (up! (mut b) (mut scan))
       (= (.kind (node (.. scan view tree) id)) Folder)
       (let [dir (deepest (.. scan view tree) id)]
-        (io/clear! (mut (.filter b)))
+        (mem/clear! (mut (.filter b)))
         (load! (mut b) (mut scan) dir -2))
       :else (set! (.details b) true))))
 
@@ -440,7 +441,7 @@
         (for i (range (len (.dirs p)))
           (let [id (get (.dirs p) i)
                 n (node t id)]
-            (when (= (ent/compare-range (.text p) (.lo n) (.hi n) path 0 (Str::len path)) 0)
+            (when (= (mem/compare-range (.text p) (.lo n) (.hi n) path 0 (Str::len path)) 0)
               (return-from :found id))))))
     (.root t)))
 
@@ -448,7 +449,7 @@
   (let [dir (locate (.. scan view tree) (.location b))]
     (when (and (> (Str::len (.location b)) 0)
                (not (= (tree/path (.. scan view tree) dir) (.location b))))
-      (io/clear! (mut (.filter b)))
+      (mem/clear! (mut (.filter b)))
       (set! (.notice b) (Str::from "Directory changed, showing scan root")))
     (load! (mut b) (mut scan) dir -2)
     (when (> (Str::len (.selection b)) 0)
@@ -686,13 +687,13 @@
     (let [(mut i) (- (Str::len s) 1)]
       (while (and (> i 0) (= (& (Str::byte s i) 192) 128))
         (set! i (- i 1)))
-      (io/truncate! (mut s) i))))
+      (mem/truncate! (mut s) i))))
 
 (defn edit! [(b (mut Browser)) (key i64)] (-> void)
   (cond
     (or (= key 10) (= key 13)) (set! (.editing b) false)
-    (= key 27) (do (set! (.editing b) false) (io/clear! (mut (.filter b))) (set! (.changed b) true))
-    (= key 21) (do (io/clear! (mut (.filter b))) (set! (.changed b) true))
+    (= key 27) (do (set! (.editing b) false) (mem/clear! (mut (.filter b))) (set! (.changed b) true))
+    (= key 21) (do (mem/clear! (mut (.filter b))) (set! (.changed b) true))
     (or (= key 8) (= key 127)) (do (erase! (mut (.filter b))) (set! (.changed b) true))
     (and (>= key 32) (< key 256) (< (Str::len (.filter b)) 4096))
     (do (Str::push! (mut (.filter b)) (cast u8 key)) (set! (.changed b) true))
@@ -718,7 +719,7 @@
   (block :done
     (let [status (interrupt key)]
       (when (!= status Continue) (return-from :done status)))
-    (io/clear! (mut (.notice b)))
+    (mem/clear! (mut (.notice b)))
     (when (or (= key Paste) (= key PasteEnd))
       (set! (.paste b) (= key Paste))
       (return-from :done Continue))

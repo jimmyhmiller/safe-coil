@@ -35,7 +35,7 @@ def build(args, directory, tool):
     print(f"Checking {source}", flush=True)
     subprocess.run([args.compiler, "check", source, "--use", "safe.check"],
                    check=True, cwd=HERE)
-    # The package applies race.checked for every build, including a
+    # The package applies safe.strict for every build, including a
     # direct invocation of coil without this script.
     flags = []
     if args.sanitize:

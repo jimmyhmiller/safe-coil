@@ -2,7 +2,7 @@
 ;;; considered. A dependency may prepend subdirectories of its containing
 ;;; library root, but never an absolute path or a path above that root.
 (module race.jqlibrary)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.jqtext" :as t)
 (import "race.jqjson" :as j :use [Doc Value])
 (import "safe.str" :use [Str str-of])
@@ -37,8 +37,8 @@
     (let [end (Str::len name)
           (mut start) 0
           (mut previous) -1]
-      (when (< (io/find-byte name 0 end 0) end) (return-from :out false))
-      (loop (let [stop (io/find-byte name start end 47)
+      (when (< (mem/find-byte name 0 end 0) end) (return-from :out false))
+      (loop (let [stop (mem/find-byte name start end 47)
                   n (- stop start)]
               (when (or (= n 0)
                         (and (= n 1) (= (Str::byte name start) 46))
@@ -59,19 +59,19 @@
       (let [end (Str::len search)
             (mut result) (Str::copy folder)
             (mut at) 0]
-        (when (or (and (> end 0) (= (Str::byte search 0) 47)) (< (io/find-byte search 0 end 0) end))
+        (when (or (and (> end 0) (= (Str::byte search 0) 47)) (< (mem/find-byte search 0 end 0) end))
           (return-from :out (None [Str])))
         (while (< at end)
-          (let [stop (io/find-byte search at end 47)
+          (let [stop (mem/find-byte search at end 47)
                 n (- stop at)]
             (cond
               (or (= n 0) (and (= n 1) (= (Str::byte search at) 46))) 0
               (and (= n 2) (t/matches? search at ".."))
               (let [length (- (Str::len result) 1)]
                 (when (< length 0) (return-from :out (None [Str])))
-                (let [last (io/find-last result 0 length 47)]
-                  (io/truncate! (mut result) (if (= last length) 0 (+ last 1)))))
-              :else (do (io/append! (mut result) search at stop) (Str::push! (mut result) 47)))
+                (let [last (mem/find-last result 0 length 47)]
+                  (mem/truncate! (mut result) (if (= last length) 0 (+ last 1)))))
+              :else (do (mem/append! (mut result) search at stop) (Str::push! (mut result) 47)))
             (set! at (+ stop 1))))
         (Some result))))
 
@@ -83,24 +83,24 @@
             (data bool)] (-> void)
   (let [root (Vec::at roots index)
         end (Str::len name)
-        slash (io/find-last name 0 end 47)
+        slash (mem/find-last name 0 end 47)
         start (if (= slash end) 0 (+ slash 1))
         (mut folder) (Str::copy base)]
     (assert (> (Str::len root) 0))
-    (io/append! (mut folder) name 0 start)
+    (mem/append! (mut folder) name 0 start)
     (for n (range 2)
       (let [(mut path) (Str::copy root)]
         (when (!= (Str::byte path (- (Str::len path) 1)) 47)
           (Str::push! (mut path) 47))
         (Str::append! (mut path) folder)
-        (io/append! (mut path) name start end)
+        (mem/append! (mut path) name start end)
         (Str::push-text! (mut path) (if data ".json" ".jq"))
         (Vec::push! (mut files)
                     (File
                       :root index
                       :folder (Str::copy folder)
                       :path path)))
-      (io/append! (mut folder) name start end)
+      (mem/append! (mut folder) name start end)
       (Str::push! (mut folder) 47))))
 
 (defn candidates [(roots (ref (Vec Str)))

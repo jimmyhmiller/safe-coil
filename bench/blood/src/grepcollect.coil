@@ -9,9 +9,9 @@
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
 (import "safe.thread" :use [spawn Task])
-(import "race.io" :as io)
-(import "race.darwin" :as os)
-(import "race.entry" :as entry :use [Attr])
+(import "safe.mem" :as mem)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files :use [Attr])
 (import "race.grepargs" :as args :use [Options FILES])
 (import "race.grepfilters" :as filters :use [Filters])
 (import "race.grepwalk" :use [relative-start])
@@ -42,9 +42,9 @@
     (.root batch)))
 
 (impl Visitor Batch
-  (leaf! [(v (mut Batch)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref entry/Attr))]
+  (leaf! [(v (mut Batch)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref files/Attr))]
     (-> bool)
-    (= (.kind a) entry/File))
+    (= (.kind a) files/File))
   (issue! [(batch (mut Batch)) (path (ref Str)) (depth i64)] (-> void)
     (issue! (mut batch) path))
   (visit! [(batch (mut Batch))
@@ -52,8 +52,8 @@
            (base i64)
            (depth i64)
            (a (ref Attr))
-           (dir (ref os/Directory))] (-> i64)
-    (when (= (.kind a) entry/File)
+           (dir (ref files/Directory))] (-> i64)
+    (when (= (.kind a) files/File)
       (let [k (key batch a)]
         (Vec::push! (mut (.items batch)) (Item :path (Str::copy path) :key k))))
     Continue))
@@ -81,7 +81,7 @@
         (< (.key a) (.key b)) -1
         (> (.key a) (.key b)) 1
         (= (.sort batch) 1) (tree-order (.path a) (.path b))
-        :else (entry/compare (.path a) (.path b))))))
+        :else (mem/compare (.path a) (.path b))))))
 
 (defn worker [(queue (Jobs Job)) (plan Plan) (root i64) (messages bool)] (-> Batch)
   (let [(mut batch)
@@ -106,10 +106,10 @@
   (set! (.directory batch) true)
   (let [layout
           (cond
-            (> (.sort opts) 1) entry/Times
-            (or (.follow opts) (.one-fs opts)) entry/Details
-            (>= (.max-size opts) 0) entry/Sizes
-            :else entry/Names)
+            (> (.sort opts) 1) files/Times
+            (or (.follow opts) (.one-fs opts)) files/Details
+            (>= (.max-size opts) 0) files/Sizes
+            :else files/Names)
         plan
           (Plan
             :search opts
@@ -138,7 +138,7 @@
                  (opts (ref Search))
                  (o (ref Options))] (-> void)
   (cond
-    (and (!= (.mode o) FILES) (io/eq? root "-"))
+    (and (!= (.mode o) FILES) (mem/eq? root "-"))
     (let [k (if (> (.sort opts) 1) 0 (.root batch))]
       (Vec::push! (mut (.items batch))
                   (Item
@@ -151,9 +151,9 @@
     ; regular search can defer a missing file diagnostic until open,
     ; so a successful -q search need not visit the remaining inputs.
     (let [timed (> (.sort opts) 1)
-          a (entry/stat! (mut scratch) root (if timed entry/Times entry/Names) true)]
+          a (files/stat! (mut scratch) root (if timed files/Times files/Names) true)]
       (cond
-        (= (.kind a) entry/Folder) (directory! (mut batch) root opts o)
+        (= (.kind a) files/Folder) (directory! (mut batch) root opts o)
         (and (= (.kind a) 0) (or (= (.mode o) FILES) timed)) (issue! (mut batch) root)
         :else
         (let [item
@@ -167,9 +167,9 @@
   (let [n (Vec::len (.paths o))
         implicit (= n 0)
         (mut batch) (Batch :sort (.sort o) :messages (.messages o))
-        (mut scratch) (os/buffer 4096)]
+        (mut scratch) (mem/zeroed 4096)]
     (if implicit
-        (let [stdin (and (!= (.mode o) FILES) (not (.pattern-stdin o)) (io/stdin-data?))]
+        (let [stdin (and (!= (.mode o) FILES) (not (.pattern-stdin o)) (sys/stdin-data?))]
           (add-path! (mut batch) (mut scratch) (if stdin (Str::from "-") (Str::from ".")) opts o))
         (for i (range 0 n)
           ; Descending path sort still visits roots in command-line order.
@@ -185,7 +185,7 @@
           (mut targets) (Targets :failed (.failed batch) :directory (.directory batch))
           (mut files) (.items batch)
           filter (not (filters/empty? f))
-          cwd (if filter (match (os/current-dir) (Some [s] s) (None [] (Str::new))) (Str::new))]
+          cwd (if filter (match (files/current-dir) (Some [s] s) (None [] (Str::new))) (Str::new))]
       (Vec::reserve! (mut (.items targets)) count)
       (for i (range 0 count)
         (let [j (if (= (.sort o) 0) i (Vec::at order i))
@@ -195,7 +195,7 @@
           (when (or explicit
                     (not filter)
                     (filters/accepts? f path (relative-start path cwd) (.hidden o)))
-            (if (and implicit (not explicit) (>= (Str::len path) 2) (entry/same? path 0 2 "./"))
+            (if (and implicit (not explicit) (>= (Str::len path) 2) (mem/same? path 0 2 "./"))
                 (run/add! (mut targets) (args/part path 2 (Str::len path)) false)
                 (run/add! (mut targets) path explicit)))))
       targets)))

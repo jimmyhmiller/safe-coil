@@ -7,9 +7,8 @@
 (import "safe.core" :use [borrow])
 (import "safe.str" :use [Str])
 (import "safe.vec" :use [Vec])
-(import "race.entry" :as ent)
-(import "race.darwin" :as dar)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.fs" :as files)
 (import "race.glob" :as glob)
 (import "race.fdargs" :use [Options])
 (import "race.regex" :as rx)
@@ -78,7 +77,7 @@
 
 (defn literal [(s (ref Str)) (from i64) (end i64) (pat (ref Str)) (fold bool)] (-> i64)
   (block :answer
-    (unless fold (return-from :answer (io/find-substr s from end pat)))
+    (unless fold (return-from :answer (mem/find-substr s from end pat)))
     (let [n (Str::len pat)
           first (lower-ascii (byte pat 0))]
       (for i (range from (+ 1 (- end n)))
@@ -137,10 +136,10 @@
               (let [lo (if anchor 1 0)
                     hi (if directory (- n 1) n)]
                 (when (< lo hi)
-                  (let [start (if (or anchor (< (io/find-byte p lo hi 47) hi)) root base)
+                  (let [start (if (or anchor (< (mem/find-byte p lo hi 47) hi)) root base)
                         matched
                           (if (or anchor directory)
-                              (glob/test? (ent/copy-range p lo hi) s start (Str::len s) false)
+                              (glob/test? (mem/copy-range p lo hi) s start (Str::len s) false)
                               (glob/test? p s start (Str::len s) false))]
                     (when matched (return-from :yes true))))))))))
     false))
@@ -148,10 +147,10 @@
 ; Only symlink targets require a second lookup by path.
 (defn allowed-link? [(o (ref Options)) (s (ref Str))] (-> bool)
   (if (or (.executable o) (>= (.min-size o) 0) (>= (.max-size o) 0))
-      (let [(mut data) (dar/buffer 4096)
-            target (ent/stat! (mut data) s ent/Details true)]
+      (let [(mut data) (mem/zeroed 4096)
+            target (files/stat! (mut data) s files/Details true)]
         (and (or (not (.executable o)) (!= (& (.mode target) 73) 0))
-             (or (and (< (.min-size o) 0) (< (.max-size o) 0)) (= (.kind target) ent/File))))
+             (or (and (< (.min-size o) 0) (< (.max-size o) 0)) (= (.kind target) files/File))))
       true))
 
 (defn selected? :inline (Always) [(o (ref Options))
@@ -159,17 +158,17 @@
                                   (base i64)
                                   (end i64)
                                   (depth i64)
-                                  (a (ref ent/Attr))] (-> bool)
+                                  (a (ref files/Attr))] (-> bool)
   (let [kind (.kind a)
-        dir (= kind ent/Folder)
-        regular (= kind ent/File)
+        dir (= kind files/Folder)
+        regular (= kind files/File)
         types (.types o)
         filter-size (or (>= (.min-size o) 0) (>= (.max-size o) 0))]
     (and (>= depth (.min-depth o))
          (cond
            (.executable o)
            (and (or regular (!= (& types (<< 1 kind)) 0))
-                (or (= kind ent/Link) (!= (& (.mode a) 73) 0)))
+                (or (= kind files/Link) (!= (& (.mode a) 73) 0)))
            (.empty o) (or (= (& types 6) 0) (!= (& types (<< 1 kind)) 0))
            :else (or (= types 0) (!= (& types (<< 1 kind)) 0)))
          (or (not (.empty o)) (if dir (= (.links a) 0) (and regular (= (.bytes a) 0))))
@@ -177,7 +176,7 @@
          ; Without -L the size is that of the link itself.
          (or (not filter-size)
              (and (>= (.bytes a) (.min-size o))
-                  (or regular (= kind ent/Link))
+                  (or regular (= kind files/Link))
                   (or (< (.max-size o) 0) (<= (.bytes a) (.max-size o)))))
          (or (= (.after o) -9223372036854775808) (>= (/ (.modified a) 1000000000) (.after o)))
          (or (= (.before o) 9223372036854775807) (< (/ (.modified a) 1000000000) (.before o)))

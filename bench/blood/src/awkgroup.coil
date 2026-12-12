@@ -6,7 +6,7 @@
 (import "safe.str" :use [Str])
 (import "safe.core" :use [replace!])
 (import "coil.primitive" :as primitive)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.awktext" :as tx)
 (import "race.awkscan" :as sc :use [Span])
 (import "race.awkstate" :as st :use [Machine])
@@ -36,14 +36,14 @@
     (cond
       (and (< n 8) (<= (+ at 8) (Str::len s)))
       (let [mask (- (<< (: 1 u64) (cast u64 (* n 8))) 1)]
-        (mix (^ (& (io/word s at) mask) (cast u64 n))))
+        (mix (^ (& (mem/word s at) mask) (cast u64 n))))
       (>= n 8)
-      (let [(mut x) (io/word s at)
+      (let [(mut x) (mem/word s at)
             (mut i) (+ 8 at)]
         (while (< (+ i 8) (.end span))
-          (set! x (^ (mix x) (io/word s i)))
+          (set! x (^ (mix x) (mem/word s i)))
           (set! i (+ i 8)))
-        (when (> n 8) (set! x (^ (mix x) (io/word s (- (.end span) 8)))))
+        (when (> n 8) (set! x (^ (mix x) (mem/word s (- (.end span) 8)))))
         (mix (^ x (cast u64 n))))
       :else
       (let [(mut h) (cast u64 n)]
@@ -100,7 +100,7 @@
 
 (defn pack :inline (Always) [(s (ref Str)) (at i64) (n i64)] (-> u64)
   (if (<= (+ at 8) (Str::len s))
-      (& (io/word s at) (- (<< (: 1 u64) (cast u64 (* 8 n))) 1))
+      (& (mem/word s at) (- (<< (: 1 u64) (cast u64 (* 8 n))) 1))
       (let [(mut x) (: 0 u64)]
         (for i (range 0 n) (set! x (| x (<< (cast u64 (Str::byte s (+ at i))) (cast u64 (* 8 i))))))
         x)))
@@ -116,7 +116,7 @@
           :count a
           :second b)
         (Short
-          :lo (io/word s i)
+          :lo (mem/word s i)
           :hi (| length (pack s (+ i 8) (- n 8)))
           :count a
           :second b))))
@@ -235,7 +235,7 @@
     (if (.key (get (.columns view) i))
         (if (!= (.hi packed) 0)
             (append-packed! (mut (.out m)) packed)
-            (io/append! (mut (.out m)) key 0 (Str::len key)))
+            (mem/append! (mut (.out m)) key 0 (Str::len key)))
         (fmt/add-default! (mut (.out m)) n (.s (Vec::at (.vars m) p/v-ofmt)) (.utf m))))
   (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ors)))
   (when (>= (Str::len (.out m)) stream/block-size) (stream/flush! (mut m))))

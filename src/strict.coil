@@ -1,0 +1,105 @@
+;;; The Safe Coil rules with no application-defined unsafe blocks. Modules
+;;; that may vouch are still checked for ownership and borrowing.
+(module safe.strict)
+
+(export strict-check)
+
+(import "safe.checking" :as checking)
+(import "coil.meta" :as meta)
+(import "coil.path" :as path)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format])
+
+;;; Module names alone do not identify a dependency. Find the declaring
+;;; source, skipping synthetic imports such as the one added by --use.
+(defn source-file [(m Code)] (-> String)
+  (block :found
+    (for form (iter (p/code-rest m))
+      (let [file (p/code-file form)]
+        (when (and (> (len file) 0) (!= (get file 0) #\<))
+          (return-from
+            :found
+              (match (path/realpath-opt (meta/expansion-allocator) file)
+                (Some [absolute] absolute)
+                (None [] ""))))))
+    ""))
+
+(defn library-root [(modules Code)] (-> String)
+  (block :found
+    (for m (iter modules)
+      (when (p/code-eq (get m 0) `safe.strict)
+        (let [file (source-file m)
+              tail "src/strict.coil"]
+          (when (String::ends-with? file tail)
+            (return-from :found (sub file 0 (- (len file) (len tail))))))))
+    (p/error "safe.strict: cannot locate the Safe Coil library")))
+
+;;; Each trusted module must come from its own file in the same checkout
+;;; as this policy, including the optional compression package. New modules
+;;; start without permission to vouch.
+(defn vouchers [(modules Code)] (-> Code)
+  (let [root (library-root modules)
+        names
+          (quote (safe.alloc safe.box
+                             safe.core
+                             safe.fn
+                             safe.global
+                             safe.local
+                             safe.map
+                             safe.maybe
+                             safe.mem
+                             safe.own
+                             safe.par
+                             safe.pool
+                             safe.str
+                             safe.sync
+                             safe.thread
+                             safe.vec
+                             safe.view
+                             safe.io
+                             safe.system
+                             safe.fs
+                             safe.process
+                             safe.terminal
+                             safe.compression))
+        (mut allowed) (p/code-list-new)]
+    (for m (iter modules)
+      (for name (iter names)
+        (when (p/code-eq (get m 0) name)
+          (let [full (meta/source name)
+                base (sub full 5 (len full))
+                dir (if (p/code-eq name `safe.compression) "optional/compression/src" "src")
+                path (format (meta/expansion-allocator) "{}{}/{}.coil" root dir base)]
+            (when (= (source-file m) path)
+              (push! (mut allowed) name))))))
+    `(~@allowed)))
+
+(defn strict-check [(modules Code)] (-> Code)
+  ; These are the representations that own buffers or OS resources.
+  ; Public value records (directory entries, dimensions, decoded results)
+  ; can be inspected and constructed normally.
+  (checking/check-interface modules
+                            (checking/own-modules modules)
+                            (vouchers modules)
+                            (quote (safe.io.Input safe.io.Output
+                                                  safe.process.Pipe
+                                                  safe.fs.Directory
+                                                  safe.terminal.Terminal
+                                                  safe.str.Str
+                                                  safe.str.StrIn
+                                                  safe.vec.VecIn
+                                                  safe.vec.Slice
+                                                  safe.vec.SliceMut
+                                                  safe.map.Map
+                                                  safe.pool.Pool
+                                                  safe.alloc.room-in
+                                                  safe.alloc.room-in-arena
+                                                  safe.alloc.release-in
+                                                  safe.own.box-raw
+                                                  safe.own.free-as
+                                                  safe.fn.at
+                                                  safe.fn.at-mut
+                                                  safe.fn.place-of
+                                                  safe.fn.place-of-mut))))
+
+(checker strict-check)

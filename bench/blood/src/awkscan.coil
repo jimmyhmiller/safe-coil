@@ -5,7 +5,7 @@
 (import "safe.str" :use [Str])
 (import "coil.primitive" :as primitive)
 (import "coil.simd" :as v)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.bytebits" :use [bitmap nibbles])
 (import "race.awktext" :as tx)
 
@@ -21,15 +21,15 @@
       (let [(mut i) at
             target (v/vsplat [u8 16] 10)]
         (while (<= (+ i 32) end)
-          (let [a (v/v= (io/bytes16 s i) target)
-                b (v/v= (io/bytes16 s (+ i 16)) target)]
+          (let [a (v/v= (mem/bytes16 s i) target)
+                b (v/v= (mem/bytes16 s (+ i 16)) target)]
             (when (!= (nibbles (v/vor a b)) 0)
               (let [x (nibbles a)]
                 (if (!= x 0)
                     (return-from :found (+ i (/ (cast i64 (primitive/ctz x)) 4)))
                     (return-from :found (+ i 16 (/ (cast i64 (primitive/ctz (nibbles b))) 4)))))))
           (set! i (+ i 32)))
-        (io/find-byte s i end 10))))
+        (mem/find-byte s i end 10))))
 
 ;;; The high bit of the first zero byte (and optionally later bytes) is set.
 ;;; ctz makes the order explicit on our little-endian hosts.
@@ -44,7 +44,7 @@
 (defstruct Marks [(at i64) (bits u64 :default 0) (previous u64 :default 1)])
 
 (defn white-mask :inline (Always) [(s (ref Str)) (i i64)] (-> (mask 16))
-  (let [w (io/bytes16 s i)]
+  (let [w (mem/bytes16 s i)]
     (v/vor (v/v= w (v/vsplat [u8 16] 32)) (v/v= w (v/vsplat [u8 16] 9)))))
 
 (defn transitions! :inline (Always) [(marks (mut Marks)) (s (ref Str)) (hi i64)] (-> void)
@@ -84,7 +84,7 @@
     :hit
       (let [(mut i) from]
         (while (<= (+ i 8) hi)
-          (let [w (io/word s i)
+          (let [w (mem/word s i)
                 mask (| (first-zero (^ w 0x2020202020202020)) (first-zero (^ w 0x0909090909090909)))]
             (when (!= mask 0) (return-from :hit (+ i (/ (cast i64 (primitive/ctz mask)) 8))))
             (set! i (+ i 8))))
@@ -108,7 +108,7 @@
       (let [(mut i) from
             target (fill sep)]
         (while (<= (+ i 8) hi)
-          (let [mask (first-zero (^ (io/word s i) target))]
+          (let [mask (first-zero (^ (mem/word s i) target))]
             (when (!= mask 0) (return-from :hit (+ i (/ (cast i64 (primitive/ctz mask)) 8))))
             (set! i (+ i 8))))
         (while (and (< i hi) (!= (Str::byte s i) sep)) (set! i (+ i 1)))
@@ -124,7 +124,7 @@
             (mut n) count
             target (v/vsplat [u8 16] sep)]
         (while (and (< i hi) (<= (+ i 16) (Str::len s)))
-          (let [(mut bits) (v/mask->bits (v/v= (io/bytes16 s i) target))
+          (let [(mut bits) (v/mask->bits (v/v= (mem/bytes16 s i) target))
                 matches (cast i64 (primitive/popcount bits))]
             (when (>= matches n)
               (while (> n 1)
@@ -250,7 +250,7 @@
             end (.end span)
             n (- end start)]
         (when (and (> n 0) (<= n 8) (<= (+ start 8) (Str::len s)))
-          (let [x (<< (^ (io/word s start) 0x3030303030303030) (cast u64 (* 8 (- 8 n))))
+          (let [x (<< (^ (mem/word s start) 0x3030303030303030) (cast u64 (* 8 (- 8 n))))
                 bad (& (| x (primitive/iadd x 0x0606060606060606)) 0xf0f0f0f0f0f0f0f0)]
             (when (= bad 0)
               (return-from
@@ -288,7 +288,7 @@
             (mut j) 0]
         (unless (= n (- (.end span) i)) (return-from :same false))
         (while (<= (+ j 8) n)
-          (unless (= (io/word s (+ i j)) (io/word literal j)) (return-from :same false))
+          (unless (= (mem/word s (+ i j)) (mem/word literal j)) (return-from :same false))
           (set! j (+ j 8)))
         (while (< j n)
           (unless (= (Str::byte s (+ i j)) (Str::byte literal j)) (return-from :same false))
@@ -307,7 +307,7 @@
 
 ;;; Sum 64 independent lane tests before reducing them horizontally.
 (defn line-hits :inline (Always) [(s (ref Str)) (at i64)] (-> (vec u8 16))
-  (v/vselect (v/v= (io/bytes16 s at) (v/vsplat [u8 16] 10)) (v/vsplat [u8 16] 1) (v/vzero [u8 16])))
+  (v/vselect (v/v= (mem/bytes16 s at) (v/vsplat [u8 16] 10)) (v/vsplat [u8 16] 1) (v/vzero [u8 16])))
 
 (defn count-lines [(s (ref Str)) (lo i64) (hi i64)] (-> i64)
   (let [(mut count) 0

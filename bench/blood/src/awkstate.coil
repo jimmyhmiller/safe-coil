@@ -7,8 +7,9 @@
 (import "safe.map" :use [Map])
 (import "safe.core" :use [borrow])
 (import "coil.time" :use [SystemTime])
-(import "race.io" :as io)
-(import "race.process" :as proc)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.process" :as proc)
 (import "race.awkparse" :as p)
 (import "race.awkvalue" :as v :use [Value])
 (import "race.awktext" :as tx)
@@ -205,7 +206,7 @@
     (for i (range 0 (len env))
       (let [s (Vec::at env i)
             n (Str::len s)
-            mark (io/find-byte s 0 n 61)]
+            mark (mem/find-byte s 0 n 61)]
         (when (< mark n)
           (put-item! (mut m) p/v-environ (tx/part s 0 mark) (v/input (tx/part s (+ mark 1) n)))))))
   (set! (.interactive m) (io/is-tty? 1))

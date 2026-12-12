@@ -6,11 +6,11 @@
 (import "coil.unicode" :as unicode)
 (import "coil.string" :use [Rune])
 (import "race.decimal" :as dec)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 
 (defn part [(s (ref Str)) (i i64) (j i64)] (-> Str)
   (let [(mut x) (Str::with-capacity (- j i))]
-    (io/append! (mut x) s i j)
+    (mem/append! (mut x) s i j)
     x))
 
 (defn byte-at :inline (Always) [(s (ref Str)) (i i64)] (-> i64)
@@ -199,7 +199,7 @@
           (mut count) 0
           n (Str::len s)]
       (while (< at n)
-        (let [hit (io/find-substr s at n needle)]
+        (let [hit (mem/find-substr s at n needle)]
           (when (= hit n) (break))
           (unless utf (return-from :found (+ hit 1)))
           (while (< at hit)

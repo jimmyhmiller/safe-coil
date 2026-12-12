@@ -6,9 +6,10 @@
 
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
-(import "race.io" :as io)
-(import "race.entry" :as ent)
-(import "race.process" :as proc)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.fs" :as files)
+(import "safe.process" :as proc)
 
 (defstruct Batch
   [(names (Vec Str) :default (Vec::new [Str]))
@@ -17,11 +18,11 @@
 
 (defn token [(s (ref Str)) (at i64) (n i64)] (-> i64)
   (cond
-    (and (<= (+ at 2) n) (ent/same? s at (+ at 2) "{}")) 1
-    (and (<= (+ at 3) n) (ent/same? s at (+ at 3) "{/}")) 2
-    (and (<= (+ at 3) n) (ent/same? s at (+ at 3) "{.}")) 3
-    (and (<= (+ at 4) n) (ent/same? s at (+ at 4) "{//}")) 4
-    (and (<= (+ at 4) n) (ent/same? s at (+ at 4) "{/.}")) 5
+    (and (<= (+ at 2) n) (mem/same? s at (+ at 2) "{}")) 1
+    (and (<= (+ at 3) n) (mem/same? s at (+ at 3) "{/}")) 2
+    (and (<= (+ at 3) n) (mem/same? s at (+ at 3) "{.}")) 3
+    (and (<= (+ at 4) n) (mem/same? s at (+ at 4) "{//}")) 4
+    (and (<= (+ at 4) n) (mem/same? s at (+ at 4) "{/.}")) 5
     :else 0))
 
 (defn expands? [(s (ref Str))] (-> bool)
@@ -41,27 +42,27 @@
 (defn expand [(s (ref Str)) (path (ref Str))] (-> Str)
   (let [n (Str::len s)
         len (Str::len path)
-        base (ent/basename path)
-        dot (io/find-last path base len 46)
+        base (files/basename path)
+        dot (mem/find-last path base len 46)
         stem (if (= dot base) len dot)
         (mut out) (Str::new)
         (mut i) 0]
     (while (< i n)
       (let [k (if (= (Str::byte s i) 123) (token s i n) 0)]
         (cond
-          (= k 1) (io/append! (mut out) path 0 len)
-          (= k 2) (io/append! (mut out) path base len)
+          (= k 1) (mem/append! (mut out) path 0 len)
+          (= k 2) (mem/append! (mut out) path base len)
           (= k 3)
-          (io/append! (mut out)
-                      path
-                      (if (and (>= base 2) (ent/same? path 0 2 "./")) 2 0)
-                      stem)
+          (mem/append! (mut out)
+                       path
+                       (if (and (>= base 2) (mem/same? path 0 2 "./")) 2 0)
+                       stem)
           (= k 4)
           (cond
             (= base 0) (Str::push! (mut out) 46)
             (= base 1) (Str::push! (mut out) 47)
-            :else (io/append! (mut out) path 0 (- base 1)))
-          (= k 5) (io/append! (mut out) path base stem)
+            :else (mem/append! (mut out) path 0 (- base 1)))
+          (= k 5) (mem/append! (mut out) path base stem)
           :else (Str::push! (mut out) (Str::byte s i)))
         (set! i (+ i (cond (= k 0) 1 (= k 1) 2 (< k 4) 3 :else 4)))))
     out))
@@ -94,7 +95,7 @@
             (path (ref Str))
             (start i64)
             (batch bool)] (-> void)
-  (Vec::push! (mut (.names b)) (ent/copy-range path start (Str::len path)))
+  (Vec::push! (mut (.names b)) (mem/copy-range path start (Str::len path)))
   (set! (.bytes b) (+ (.bytes b) (- (Str::len path) start) 9))
   ; Leave room for the environment, fixed arguments, and placeholder text.
   (when (or (not batch) (>= (.bytes b) 131072)) (finish! (mut b) args))

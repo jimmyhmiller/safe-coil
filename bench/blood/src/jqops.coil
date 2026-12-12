@@ -5,7 +5,7 @@
 (import "race.jqtext" :as t)
 (import "race.jqjson" :as j :use [Value Doc])
 (import "race.jqformat" :as format)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
 (import "coil.math" :as math)
@@ -634,9 +634,9 @@
           (mut hi) (Str::len s)]
       (while (and (> hi lo) (t/space? (Str::byte s (- hi 1)))) (set! hi (- hi 1)))
       (unless (decimal? s lo hi)
-        (when (or (io/eq? s "NaN") (io/eq? s "nan"))
+        (when (or (mem/eq? s "NaN") (mem/eq? s "nan"))
           (return-from :out (Ok (j/number! (mut d) (/ 0.0 0.0)))))
-        (when (or (io/eq? s "inf") (io/eq? s "Infinity") (io/eq? s "-inf") (io/eq? s "-Infinity"))
+        (when (or (mem/eq? s "inf") (mem/eq? s "Infinity") (mem/eq? s "-inf") (mem/eq? s "-Infinity"))
           (return-from :out (Ok (j/number! (mut d) (/ (if (= (Str::byte s 0) 45) -1.0 1.0) 0.0)))))
         (return-from :out (Err (Str::from "a string that is not a number"))))
       (let [(mut normalized) (Str::new)]

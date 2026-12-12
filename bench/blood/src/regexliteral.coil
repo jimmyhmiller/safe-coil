@@ -6,7 +6,7 @@
 (export Probe prepare find)
 
 (import "safe.str" :use [Str])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.bytebits" :use [bitmap nibbles])
 (import "coil.simd" :as v)
 (import "coil.primitive" :as primitive)
@@ -33,8 +33,8 @@
                              (p (ref Probe))
                              (left (vec u8 16))
                              (right (vec u8 16))] (-> (mask 16))
-  (v/vand (v/v= (io/bytes16 s (+ i (.a p))) left)
-          (v/v= (io/bytes16 s (+ i (.b p))) right)))
+  (v/vand (v/v= (mem/bytes16 s (+ i (.a p))) left)
+          (v/v= (mem/bytes16 s (+ i (.b p))) right)))
 
 (defn verify? :inline (Always) [(s (ref Str)) (at i64) (target (ref Str)) (p (ref Probe))] (-> bool)
   (block
@@ -46,7 +46,7 @@
             (return-from :confirmed (= (Str::byte s (+ at index)) (Str::byte target index)))))
         (let [(mut i) 0]
           (while (<= (+ i 8) n)
-            (when (!= (io/word s (+ at i)) (io/word target i)) (return-from :confirmed false))
+            (when (!= (mem/word s (+ at i)) (mem/word target i)) (return-from :confirmed false))
             (set! i (+ i 8)))
           (while (< i n)
             (when (!= (Str::byte s (+ at i)) (Str::byte target i)) (return-from :confirmed false))
@@ -73,8 +73,8 @@
       (let [n (Str::len target)
             limit (+ (- hi n) 1)]
         (when (= n 0) (return-from :found lo))
-        (when (= n 1) (return-from :found (io/find-byte s lo hi (Str::byte target 0))))
-        (when (> n 128) (return-from :found (io/find-substr s lo hi target)))
+        (when (= n 1) (return-from :found (mem/find-byte s lo hi (Str::byte target 0))))
+        (when (> n 128) (return-from :found (mem/find-substr s lo hi target)))
         (when (>= lo limit) (return-from :found hi))
         (let [a (Str::byte target (.a p))
               b (Str::byte target (.b p))

@@ -3,4 +3,4 @@ name = "safe"
 entry = "src/main.coil"
 # The cases are programs of their own, each checked by tests/run.py; they are
 # not modules of the package, so a program that depends on it does not see them.
-exclude = ["tests/cases"]
+exclude = ["tests/cases", "tests/library"]

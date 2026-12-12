@@ -6,7 +6,7 @@
 (import "safe.vec" :use [Vec])
 (import "coil.math" :as math)
 (import "race.awktext" :as tx)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 
 (const max-width 1048576)
 
@@ -74,7 +74,7 @@
   (let [limit (if (< (.prec f) 0) (Str::len v) (tx/char-index v 0 (.prec f) utf))
         pad (if (> (.width f) 0) (- (.width f) (tx/char-count v 0 limit utf)) 0)]
     (unless (.left f) (repeat-byte! (mut s) 32 pad))
-    (io/append! (mut s) v 0 limit)
+    (mem/append! (mut s) v 0 limit)
     (when (.left f) (repeat-byte! (mut s) 32 pad))))
 
 (defn digit-char [(n i64) (upper bool)] (-> u8)
@@ -164,18 +164,18 @@
           (if (= i 0)
               (do (set! (.s digits) (Str::from "1")) (set! (.point digits) (+ (.point digits) 1)))
               (let [d (Str::byte (.s digits) (- i 1))]
-                (io/truncate! (mut (.s digits)) (- i 1))
+                (mem/truncate! (mut (.s digits)) (- i 1))
                 (Str::push! (mut (.s digits)) (+ d 1)))))
         (if (<= cut 0)
             (do (set! (.s digits) (Str::from "0")) (set! (.point digits) 1))
-            (io/truncate! (mut (.s digits)) cut)))))
+            (mem/truncate! (mut (.s digits)) cut)))))
 
 (defn fixed-digits! [(s (mut Str)) (digits (ref Str)) (point i64) (places i64) (alt bool)] (-> void)
   (let [n (Str::len digits)]
     (if (<= point 0)
         (Str::push! (mut s) 48)
         (do
-          (io/append! (mut s) digits 0 (math/min point n))
+          (mem/append! (mut s) digits 0 (math/min point n))
           (repeat-byte! (mut s) 48 (- point n))))
     (when (or (> places 0) alt) (Str::push! (mut s) 46))
     (when (> places 0)
@@ -183,7 +183,7 @@
             start (math/max point 0)
             count (math/min (- places before) (math/max 0 (- n start)))]
         (repeat-byte! (mut s) 48 before)
-        (when (> count 0) (io/append! (mut s) digits start (+ start count)))
+        (when (> count 0) (mem/append! (mut s) digits start (+ start count)))
         (repeat-byte! (mut s) 48 (- places before count))))))
 
 ;;; When a fixed-point result is small, one multiply and the exact residual
@@ -335,14 +335,14 @@
         (mut consumed) false
         n (Str::len format)]
     (while (< i n)
-      (let [mark (io/find-byte format i n 37)]
-        (io/append! (mut s) format i mark)
+      (let [mark (mem/find-byte format i n 37)]
+        (mem/append! (mut s) format i mark)
         (when (= mark n) (break))
         (if (or (= mark (- n 1)) (= (tx/byte-at format (+ mark 1)) 37))
             (do (Str::push! (mut s) 37) (set! i (+ 2 mark)))
             (let [f (spec format (+ 1 mark))
                   verb (.verb f)]
-              (when (< verb 0) (io/append! (mut s) format mark n) (break))
+              (when (< verb 0) (mem/append! (mut s) format mark n) (break))
               (when (or consumed
                         (< (.width f) 0)
                         (> (.width f) max-width)
@@ -372,5 +372,5 @@
     (if (and (>= x -9223372036854775808.0) (< x 9223372036854775808.0))
         (Str::push-int! (mut s) (cast i64 x))
         (add-number! (mut s) x (plain 103 30)))
-    (io/eq? format "%.6g") (add-number! (mut s) x (plain 103 6))
+    (mem/eq? format "%.6g") (add-number! (mut s) x (plain 103 6))
     :else (custom! (mut s) x format utf)))

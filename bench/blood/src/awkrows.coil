@@ -7,7 +7,7 @@
 (import "safe.vec" :use [Vec])
 (import "safe.core" :use [borrow])
 (import "coil.math" :as math)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.awkparse" :use *)
 (import "race.awkstate" :as st :use [Machine])
 (import "race.awkvalue" :as v :use [Value])
@@ -287,7 +287,7 @@
         (fail! (mut r))))))
 
 (defn compile! [(r (mut Rows)) (pg (ref Program)) (m (ref Machine))] (-> void)
-  (when (and (io/eq? (st/special m v-rs) "\n") (= (Str::len (st/special m v-fs)) 1))
+  (when (and (mem/eq? (st/special m v-rs) "\n") (= (Str::len (st/special m v-fs)) 1))
     (set! (.valid r) true)
     (set! (.sep r) (Str::byte (st/special m v-fs) 0))
     (for i (range 0 (len (.names pg)))

@@ -6,7 +6,7 @@
 ;;; required spelling change in a copied span invokes the ordinary parser
 ;;; at the original input offset.
 (module race.jqscan)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.jqtext" :as t)
 (import "race.jqjson" :as j :use [Doc Value])
 (import "safe.str" :use [Str])
@@ -51,7 +51,7 @@
 
 (defn packed [(s (ref Str)) (at i64) (n i64)] (-> u64)
   (if (>= n 8)
-      (io/word s at)
+      (mem/word s at)
       (let [(mut word) (cast u64 0)]
         (for i (range n)
           (set! word (| word (p/ishl (cast u64 (Str::byte s (+ at i))) (cast u64 (* i 8))))))
@@ -69,7 +69,7 @@
                   :first (packed s lo n)
                   :mask bits
                   :kind (cast u8 kind)
-                  :tail (if (> n 8) (io/word s (- (+ lo n) 8)) (cast u64 0))))
+                  :tail (if (> n 8) (mem/word s (- (+ lo n) 8)) (cast u64 0))))
     (set! (.prev l) (+ lo n))))
 
 (defn prefix! [(l (mut Layout)) (s (ref Str)) (stop i64) (kind i64)] (-> void)
@@ -110,7 +110,7 @@
               (let [k (j/key d v i)]
                 (unless (and (delimiter! (mut l) (.input d) 34) (= (.at k) (.at l)))
                   (return-from :out false))
-                (when (< (io/find-byte (.input d) (j/start k) (j/end k) 127) (j/end k))
+                (when (< (mem/find-byte (.input d) (j/start k) (j/end k) 127) (j/end k))
                   (set! (.canonical l) false))
                 (set! (.at l) (+ (j/end k) 1))
                 (unless (delimiter! (mut l) (.input d) 58) (return-from :out false))))
@@ -168,7 +168,7 @@
 (defn digits! :inline (Always) [(s (ref Str)) (start i64) (end i64)] (-> i64)
   (let [(mut at) start]
     (loop (when (> (+ at 8) end) (break -1))
-      (let [w (io/word s at)
+      (let [w (mem/word s at)
             stop
               (& (| w (p/isub w 0x3030303030303030) (p/iadd w 0x4646464646464646))
                  0x8080808080808080)]
@@ -202,7 +202,7 @@
   (let [(mut at) start
         (mut kind) j/StringValue]
     (loop (when (> (+ at 16) end) (break (invalid)))
-      (let [w (io/bytes16 s at)
+      (let [w (mem/bytes16 s at)
             quoted (simd/v= w (simd/vsplat [u8 16] 34))
             slash (simd/v= w (simd/vsplat [u8 16] 92))
             other (simd/v> (simd/vsub w (simd/vsplat [u8 16] 32)) (simd/vsplat [u8 16] 94))
@@ -271,8 +271,8 @@
                 i (+ at size)]
             (when (or (> (+ at 8) end)
                       (>= i end)
-                      (!= (& (io/word s at) (.mask step)) (.first step))
-                      (and (> size 8) (!= (io/word s (- i 8)) (.tail step))))
+                      (!= (& (mem/word s at) (.mask step)) (.first step))
+                      (and (> size 8) (!= (mem/word s (- i 8)) (.tail step))))
               (return-from :miss -1))
             (set! at
                   (scalar! s
@@ -292,8 +292,8 @@
             (mut i) (j/start v)
             stop (j/end v)]
         (while (< i stop)
-          (let [slash (io/find-byte (.input d) i stop 92)]
-            (io/append! (mut (.pool d)) (.input d) i slash)
+          (let [slash (mem/find-byte (.input d) i stop 92)]
+            (mem/append! (mut (.pool d)) (.input d) i slash)
             (if (= slash stop)
                 (set! i stop)
                 (set! i (t/escape! (.input d) slash stop (mut (.pool d)))))))

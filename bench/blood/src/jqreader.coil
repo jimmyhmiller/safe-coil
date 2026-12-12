@@ -4,7 +4,8 @@
 ;;; text lives in the document pool. An open container in streaming mode
 ;;; owns only its index or current key, never its already emitted children.
 (module race.jqreader)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
 (import "race.jqtext" :as t)
 (import "race.jqjson" :as j :use [Doc Value])
 (import "race.jqformat" :as format)
@@ -40,7 +41,7 @@
   (if (or (< (.file source) 0) (>= (.file source) (len (.files source))))
       (j/nil)
       (let [name (Vec::at (.files source) (.file source))]
-        (if (io/eq? name "-") (j/literal! (mut d) "<stdin>") (j/string! (mut d) name)))))
+        (if (mem/eq? name "-") (j/literal! (mut d) "<stdin>") (j/string! (mut d) name)))))
 
 (defn peek! [(s (mut Source))] (-> i64)
   (when (>= (.at s) (Str::len (.buffer s)))
@@ -207,7 +208,7 @@
     (set! (.line s) 1)
     (set! (.column s) 0)
     (set! (.start s) true)
-    (io/clear! (mut (.buffer s)))
+    (mem/clear! (mut (.buffer s)))
     (match (io/open-input (Vec::at (.files s) (.file s)))
       (None [] (set! (.failed s) true) false)
       (Some [file]

@@ -10,9 +10,11 @@
 (import "safe.vec" :use [Vec])
 (import "safe.sync" :use [Mutex Guard Condvar])
 (import "safe.core" :use [borrow replace! move])
-(import "race.io" :as io)
-(import "race.compression" :use [OK TRUNCATED CORRUPT])
-(import "race.darwin" :as os)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files)
+(import "safe.compression" :as compression :use [OK TRUNCATED CORRUPT])
 (import "race.grepargs" :as args :use [Options NORMAL COUNT HITS WITH WITHOUT FILES JSON AUTO RAW UTF8])
 (import "race.grepmatch" :as search :use [Query])
 (import "race.grepoutput" :as out :use [Line Stats Batch Piece])
@@ -98,7 +100,7 @@
           (when (and final (.ordered pub))
             (set! (.next state) (+ 1 (.next state)))
             (Condvar::notify-all (.ready pub))))))
-    (io/clear! (mut buf))))
+    (mem/clear! (mut buf))))
 
 (defn failure! [(r (mut Run)) (o (ref Options)) (path (ref Str)) (reason (slice u8))] (-> void)
   (set! (.failed r) true)
@@ -170,8 +172,8 @@
           (record-line! (mut r))
           (set! (.stopped r) true)
           (break))
-        (let [end (io/find-byte s hit to term)
-              prev (if (and (> hit at) (or print (not exact))) (io/find-last s at hit term) hit)
+        (let [end (mem/find-byte s hit to term)
+              prev (if (and (> hit at) (or print (not exact))) (mem/find-last s at hit term) hit)
               lo (if (= prev hit) at (+ prev 1))
               hi (if (and (.crlf o) (> end lo) (= (Str::byte s (- end 1)) 13)) (- end 1) end)
               selected (or exact (search/test! (mut q) s lo hi hit))]
@@ -182,13 +184,13 @@
             (record-line! (mut r))
             (when print
               (when names
-                (io/append! (mut buf) path 0 (Str::len path))
+                (mem/append! (mut buf) path 0 (Str::len path))
                 (if (.null o)
                     (Str::push! (mut buf) 0)
-                    (io/append! (mut buf) (.match-sep o) 0 (Str::len (.match-sep o)))))
+                    (mem/append! (mut buf) (.match-sep o) 0 (Str::len (.match-sep o)))))
               (if (< end to)
-                  (io/append! (mut buf) s lo (+ end 1))
-                  (do (io/append! (mut buf) s lo end) (Str::push! (mut buf) term))))
+                  (mem/append! (mut buf) s lo (+ end 1))
+                  (do (mem/append! (mut buf) s lo end) (Str::push! (mut buf) term))))
             (when (or early (limited? r o))
               (set! (.stopped r) true)
               (break)))
@@ -200,7 +202,7 @@
                (to i64)
                (number i64)
                (offset i64)] (-> Line)
-  (let [end (io/find-byte s start to (.term o))
+  (let [end (mem/find-byte s start to (.term o))
         cr
           (and (.crlf o)
                (= (.term o) 10)
@@ -304,14 +306,14 @@
         (mut number) (.number line)]
     (when (and (or (> (.before o) 0) (> (.after o) 0)) (not (.passthru o)))
       (while (and (> i from) (> number (+ (.last r) 1)) (< (- (.number line) number) (.before o)))
-        (let [prev (io/find-last s from (- i 1) (.term o))]
+        (let [prev (mem/find-last s from (- i 1) (.term o))]
           (set! i (if (= prev (- i 1)) from (+ prev 1)))
           (set! number (- number 1))))
       (when (and (> (.last r) 0)
                  (> number (+ (.last r) 1))
                  (.group-separator o)
                  (!= (.mode o) JSON))
-        (io/append! (mut buf) (.group-sep o) 0 (Str::len (.group-sep o)))
+        (mem/append! (mut buf) (.group-sep o) 0 (Str::len (.group-sep o)))
         (when (.crlf o) (Str::push! (mut buf) 13))
         (Str::push! (mut buf) (.term o)))
       (while (< i (.start line))
@@ -590,11 +592,11 @@
         (mut at) 0
         (mut end) nul]
     (while (< end n)
-      (io/append! (mut out) s at end)
+      (mem/append! (mut out) s at end)
       (Str::push! (mut out) 10)
       (set! at (+ end 1))
-      (set! end (io/find-byte s at n 0)))
-    (io/append! (mut out) s at n)
+      (set! end (mem/find-byte s at n 0)))
+    (mem/append! (mut out) s at n)
     out))
 
 (defn scan! [(w (mut Worker))
@@ -605,7 +607,7 @@
              (s (ref Str))
              (from i64)] (-> void)
   (let [to (Str::len s)
-        nul (if (and (= (.term o) 10) (!= (.binary o) 2)) (io/find-byte s from to 0) to)
+        nul (if (and (= (.term o) 10) (!= (.binary o) 2)) (mem/find-byte s from to 0) to)
         offset (+ (.. r stats bytes) (- nul from))]
     (cond
       (= nul to) (scan-text! (mut w) pub (mut r) o path s from to)
@@ -618,7 +620,7 @@
                 (= (.mode o) WITHOUT)
                 (and (= (.mode o) WITH) (.invert o) (not (.quiet o))))
             (set! (.skipped r) true)
-            (let [last (io/find-last s from nul 10)]
+            (let [last (mem/find-last s from nul 10)]
               (when (< last nul)
                 (scan-text! (mut w) pub (mut r) o path s from (+ last 1)))))
         (unless (.stopped r) (set! (.binary r) offset))
@@ -711,7 +713,7 @@
             (let [(mut suffix) (Str::new)
                   more (io/read-chunk! (mut file) (mut suffix))]
               (when (< more 0) (failure! (mut r) o path "read failed") (break))
-              (io/append! (mut data) suffix 0 more))))
+              (mem/append! (mut data) suffix 0 more))))
         (when (and first (search/wide? data (.encoding o)))
           ; UTF-16 can split a byte-oriented chunk in the middle of a code
           ; unit. Reassemble that stream before decoding its BOM and pairs.
@@ -719,7 +721,7 @@
             (loop (let [read (io/read-chunk! (mut file) (mut more))]
                     (when (< read 0) (failure! (mut r) o path "read failed") (break))
                     (when (= read 0) (break))
-                    (io/append! (mut data) more 0 read))))
+                    (mem/append! (mut data) more 0 read))))
           (unless (.failed r) (all! (mut w) pub (mut r) o path data))
           (break))
         ; The same kernel read may end in a partial binary record. For
@@ -727,10 +729,10 @@
         (when (and (< (.binary r) 0)
                    (or (.explicit r) (= (.binary o) 1))
                    (!= (.binary o) 2)
-                   (> (Str::len (.pending file)) 0))
-          (let [length (Str::len (.pending file))
-                next (io/find-byte (.pending file) 0 length 0)]
-            (when (and (< next length) (= (io/find-byte data 0 (Str::len data) 0) (Str::len data)))
+                   (> (Str::len (io/buffered file)) 0))
+          (let [length (Str::len (io/buffered file))
+                next (mem/find-byte (io/buffered file) 0 length 0)]
+            (when (and (< next length) (= (mem/find-byte data 0 (Str::len data) 0) (Str::len data)))
               (set! (.binary r) (+ (.. r stats bytes) (Str::len data) next)))))
         (narrow! (mut w) pub (mut r) o path data first)
         (set! first false)))
@@ -749,7 +751,7 @@
                    (= (.mode o) WITHOUT)
                    (!= (= (.mode o) WITHOUT) found)))]
     (when (or (.stats o) (= (.mode o) JSON))
-      (set! (.. r stats nanos) (- (os/now-ns) started))
+      (set! (.. r stats nanos) (- (sys/now-ns) started))
       (when (and (limited? r o) (not (.passthru o)))
         (set! (.. r stats bytes) (.last-end r)))
       (when (and (>= (.binary r) 0) (or (= (.mode o) NORMAL) (> (.. r stats bytes) (.binary r))))
@@ -813,7 +815,7 @@
                    (size i64)] (-> Outcome)
   (let [(mut r) (Run :index index :explicit explicit)
         (mut damaged) false
-        started (if (or (.stats o) (= (.mode o) JSON)) (os/now-ns) 0)]
+        started (if (or (.stats o) (= (.mode o) JSON)) (sys/now-ns) 0)]
     (cond
       (streaming? o)
       (match (move input)
@@ -821,7 +823,7 @@
         (Some [opened]
               (let [(mut file) opened] (stream! (mut w) pub (mut r) o display (mut file) size))))
       (.zip o)
-      (match (io/read-z path)
+      (match (compression/read-input path)
         (None [] (failure! (mut r) o path "could not read input"))
         (Some [decoded]
               (all! (mut w) pub (mut r) o display (.data decoded))
@@ -846,7 +848,7 @@
                       (index i64)
                       (input (Option io/Input))
                       (size i64)] (-> Outcome)
-  (if (or (!= (.path-sep o) #\/) (io/eq? path "-"))
+  (if (or (!= (.path-sep o) #\/) (mem/eq? path "-"))
       (let [shown (out/display o path)]
         (process-as! (mut w) pub o path shown explicit index input size))
       (process-as! (mut w) pub o path path explicit index input size)))
@@ -875,7 +877,7 @@
                    (o (ref Options))
                    (path (ref Str))
                    (base i64)
-                   (dir (ref os/Directory))
+                   (dir (ref files/Directory))
                    (size i64)] (-> Outcome)
   (process-input! (mut w)
                   pub
@@ -884,7 +886,7 @@
                   false
                   0
                   (if (streaming? o)
-                      (os/open-relative dir path base)
+                      (files/open-relative dir path base)
                       (None [io/Input]))
                   size))
 

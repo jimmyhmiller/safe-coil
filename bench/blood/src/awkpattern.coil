@@ -8,7 +8,7 @@
 (import "race.awkparse" :as p)
 (import "race.awktext" :as tx)
 (import "race.awkvalue" :as v :use [Value])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.regex" :as rx)
 (import "race.awkrs" :as rs)
 
@@ -97,7 +97,7 @@
   (let [n (Str::len s)
         size (Str::len sep)
         (mut at) 0
-        blanks (and (not as-regex) (io/eq? sep " "))
+        blanks (and (not as-regex) (mem/eq? sep " "))
         regex (and (!= size 0) (or as-regex (> size 1)))
         id (if regex (intern! (mut cache) sep false (mut err)) -1)]
     (when (> n 0)
@@ -121,8 +121,8 @@
               (when (>= (.start m) 0) (set! end (.start m)) (set! next (.end m))))
             :else
             (do
-              (set! end (io/find-byte s at n (Str::byte sep 0)))
-              (when paragraph (set! end (io/find-byte s at end 10)))
+              (set! end (mem/find-byte s at n (Str::byte sep 0)))
+              (when paragraph (set! end (mem/find-byte s at end 10)))
               (set! next (+ end 1))))
           (Vec::push! (mut fields) (v/input (tx/part s start end)))
           (when (= end n) (break))
@@ -139,7 +139,7 @@
       (let [ch (Str::byte replacement i)
             next (tx/byte-at replacement (+ 1 i))]
         (cond
-          (= ch 38) (io/append! (mut out) s start end)
+          (= ch 38) (mem/append! (mut out) s start end)
           (and (= ch 92) (= next 38)) (do (Str::push! (mut out) 38) (set! i (+ i 1)))
           (and (= ch 92)
                (= next 92)
@@ -173,12 +173,12 @@
             b (.end hit)]
         (when (< a 0) (break))
         (unless (and (= a b) (= a last))
-          (io/append! (mut out) s copied a)
+          (mem/append! (mut out) s copied a)
           (expansion! (mut out) replacement s a b strict)
           (set! count (+ count 1))
           (set! copied b)
           (unless global (break)))
         (set! last b)
         (set! at (if (= a b) (tx/step s b hi (.utf cache)) b))))
-    (io/append! (mut out) s copied hi)
+    (mem/append! (mut out) s copied hi)
     count))

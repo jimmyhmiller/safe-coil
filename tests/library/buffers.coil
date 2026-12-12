@@ -1,0 +1,94 @@
+;;; A consumer with no system-specific or compression imports.
+(module client.buffers)
+
+(import "safe.str" :use [Str parse-i64])
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "coil.simd" :as simd)
+
+(defn bytes [] (-> void)
+  (let [input (Str::from "_AAAAAAAAAAAAAAAA")
+        (mut s) (mem/zeroed 3)]
+    (assert (= (mem/u32-at input 13) 0x41414141))
+    (assert (= (mem/word input 9) 0x4141414141414141))
+    (assert (= (mem/i64-at input 1) 0x4141414141414141))
+    (assert (= (simd/mask->bits (simd/ascii-alpha? (mem/bytes16 input 1))) 65535))
+    (mem/reserve! (mut s) 200)
+    (assert (= (Str::len s) 3))
+    (mem/append! (mut s) input 0 3)
+    (mem/append-zeroes! (mut s) 2)
+    (assert (= (mem/find-byte s 1 8 0) 1))
+    (assert (= (mem/find-last s 1 7 0) 6))
+    (assert (= (mem/find-substr s 0 8 (Str::from "_A")) 3))
+    (assert (= (mem/find-substr s 1 4 (Str::from "_A")) 4))
+    (assert (= (mem/find-substr s 3 3 (Str::new)) 3))
+    (assert (mem/same? s 3 6 "_AA"))
+    (assert (= (mem/compare-range s 3 6 input 0 3) 0))
+    (assert (< (mem/compare (mem/copy-range s 3 6) input) 0))
+    (mem/truncate! (mut s) 3)
+    (assert (mem/eq? s "\x00;\x00;\x00;"))
+    (mem/clear! (mut s))
+    (assert (mem/eq? s ""))
+    (assert (mem/eq? (mem/copy-range s 0 0) "")))
+  (assert (= (parse-i64 (Str::from "-9223372036854775808") 7) -9223372036854775808))
+  (assert (= (parse-i64 (Str::from "+9223372036854775807") 7) 9223372036854775807))
+  (assert (= (parse-i64 (Str::from "9223372036854775808") 7) 7))
+  (assert (= (parse-i64 (Str::from "+") 7) 7))
+  0)
+
+(defn write [(path (ref Str)) (text (ref Str)) (append bool)] (-> void)
+  (match (io/open-output path append)
+    (None [] (panic "could not create test file"))
+    (Some [out]
+          (let [(mut f) out]
+            (assert (io/emit! (mut f) text)))))
+  0)
+
+(defn files [] (-> void)
+  (let [path (Str::from "-")]
+    (assert (not (io/write! 4294967297 (Str::from "invalid fd"))))
+    (write path (Str::from "first\nNE") false)
+    (write path (Str::from "XT\ntail") true)
+    (match (io/read-file path)
+      (None [] (panic "literal dash did not open"))
+      (Some [s] (assert (mem/eq? s "first\nNEXT\ntail"))))
+    (match (io/open-file (Str::from "-\x00;etc"))
+      (Some [_] (panic "accepted an embedded NUL"))
+      (None [] 0))
+    (match (io/open-file path)
+      (None [] (panic "literal dash did not reopen"))
+      (Some [input]
+            (let [(mut f) input
+                  (mut s) (Str::new)]
+              (assert (= (io/read-size! (mut f) (mut s) 8) 6))
+              (assert (mem/eq? s "first\n"))
+              (assert (mem/eq? (io/buffered f) "NE"))
+              (assert (= (io/read-block! (mut f) (mut s) 1) 1))
+              (assert (mem/eq? s "N"))
+              (assert (= (io/read-chunk! (mut f) (mut s)) 4))
+              (assert (mem/eq? s "EXT\n"))
+              (assert (= (io/read-size! (mut f) (mut s) 1) 4))
+              (assert (mem/eq? s "tail"))
+              (assert (= (io/read-block! (mut f) (mut s) 1) 0))
+              (assert (mem/eq? s ""))
+              (assert (= (io/read-size! (mut f) (mut s) 1) 0))))))
+  0)
+
+;;; Each rejected operation is run in its own process. The harness checks
+;;; the exact class of error, including under the undefined behavior sanitizer.
+(defn main [] (-> i64)
+  (let [s (Str::from "1234567890123456")
+        command
+          (match (io/read-all (Str::from "-"))
+            (None [] (panic "could not read stdin"))
+            (Some [v] v))]
+    (cond
+      (mem/eq? command "run") (do (bytes) (files) (println "buffers ok"))
+      (mem/eq? command "word") (do (mem/word s 9223372036854775807) 0)
+      (mem/eq? command "bytes16") (do (mem/bytes16 s 9223372036854775807) 0)
+      (mem/eq? command "short") (do (mem/bytes16 s 1) 0)
+      (mem/eq? command "u32") (do (mem/u32-at s -9223372036854775808) 0)
+      (mem/eq? command "range") (do (mem/copy-range s -9223372036854775808 9223372036854775807) 0)
+      (mem/eq? command "length") (do (mem/zeroed -1) 0)
+      :else (panic "unknown test")))
+  0)

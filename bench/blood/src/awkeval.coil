@@ -7,7 +7,8 @@
 (import "safe.map" :use [Map])
 (import "safe.core" :use [borrow replace!])
 (import "coil.math" :as math)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
 (import "race.awkio" :as stream)
 (import "race.awknumeric" :as num)
 (import "race.awkfast" :as fast)
@@ -387,9 +388,9 @@
       (cond
         (= (.tag value) v/number)
         (v/append-value! (mut (.out m)) value (.s (Vec::at (.vars m) v-convfmt)) (.utf m))
-        (= (io/find-byte (.s value) 0 (Str::len (.s value)) 37) (Str::len (.s value)))
-        (io/append! (mut (.out m)) (.s value) 0 (Str::len (.s value)))
-        (io/eq? (.s value) "%%") (Str::push! (mut (.out m)) 37)
+        (= (mem/find-byte (.s value) 0 (Str::len (.s value)) 37) (Str::len (.s value)))
+        (mem/append! (mut (.out m)) (.s value) 0 (Str::len (.s value)))
+        (mem/eq? (.s value) "%%") (Str::push! (mut (.out m)) 37)
         :else
         (let [(mut s) (Str::new)
               args (Vec::new [Value])]
@@ -417,7 +418,7 @@
       (Str::append! (mut out) (st/special m v-ors)))
     (unless (st/stopped? m)
       (if (= (.b n) 0)
-          (do (io/append! (mut (.out m)) out 0 (Str::len out)) (stream/maybe-flush! (mut m)))
+          (do (mem/append! (mut (.out m)) out 0 (Str::len out)) (stream/maybe-flush! (mut m)))
           (let [path (eval-str! pg (mut m) (.c n))]
             (unless (st/stopped? m) (stream/redirect! (mut m) (.b n) path out)))))))
 

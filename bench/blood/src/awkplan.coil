@@ -5,7 +5,7 @@
 (import "safe.str" :use [Str])
 (import "safe.vec" :use [Vec])
 (import "safe.map" :use [Map])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.regex" :as rx)
 (import "race.awksearch" :as search)
 (import "race.awkparse" :use *)
@@ -133,7 +133,7 @@
               (>= id 0)
               (do
                 (piece! (mut plan) id (Str::copy literal) (fmt/plain 115 -1))
-                (io/clear! (mut literal)))
+                (mem/clear! (mut literal)))
               (= (.op x) quoted) (Str::append! (mut literal) (Vec::at (.literals pg) (.a x)))
               (= (.op x) numeric)
               (fmt/add-default! (mut literal) (get (.numbers pg) (.a x)) (st/special m v-ofmt) (.utf m))
@@ -155,8 +155,8 @@
               (mut at) (.b header)
               (mut literal) (Str::new)]
           (while (< pos n)
-            (let [mark (io/find-byte s pos n 37)]
-              (io/append! (mut literal) s pos mark)
+            (let [mark (mem/find-byte s pos n 37)]
+              (mem/append! (mut literal) s pos mark)
               (when (= mark n) (break))
               (if (or (= (+ mark 1) n) (= (tx/byte-at s (+ mark 1)) 37))
                   (do (Str::push! (mut literal) 37) (set! pos (+ 2 mark)))
@@ -171,7 +171,7 @@
                                  (or (= (.verb f) 115) (fmt/numeric-verb? (.verb f))))
                       (return-from :ok false))
                     (piece! (mut plan) id (Str::copy literal) f)
-                    (io/clear! (mut literal))
+                    (mem/clear! (mut literal))
                     (set! pos (.end f))
                     (set! at (.b entry))))))
           (set! (.tail plan) literal)
@@ -308,7 +308,7 @@
 
 (defn form! [(plan (mut Plan)) (pg (ref Program)) (m (ref Machine))] (-> i64)
   (block :mode
-    (unless (io/eq? (st/special m v-rs) "\n") (return-from :mode reject))
+    (unless (mem/eq? (st/special m v-rs) "\n") (return-from :mode reject))
     (when (= (len (.rules pg)) 0) (return-from :mode count-only))
     (unless (and (= (len (.rules pg)) 1) (= (Str::len (st/special m v-fs)) 1))
       (return-from :mode reject))
@@ -356,13 +356,13 @@
     (when (and (= mode substitute)
                (< (.pattern plan) 0)
                (= (len (.conditions plan)) 0)
-               (io/eq? (st/special m v-ors) "\n"))
+               (mem/eq? (st/special m v-ors) "\n"))
       (let [regex (Vec::at (.compiled (.patterns m)) (.subst-regex plan))]
         (when (rx/literal? regex)
           (let [s (rx/required regex)
                 n (Str::len s)]
             (when (and (> n 0)
-                       (= (io/find-byte s 0 n 10) n)
+                       (= (mem/find-byte s 0 n 10) n)
                        (or (not (.utf m)) (tx/valid-utf8? s)))
               (set! (.literal plan) (search/literal s))
               (re/expansion! (mut (.expanded plan)) (.replacement plan) s 0 n (.strict m)))))))

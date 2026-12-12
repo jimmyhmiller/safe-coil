@@ -22,7 +22,7 @@
 (import "coil.atomic" :as atomic)
 (import "coil.thread" :use [Thread])
 (import "safe.core" :use [unsafe Droppable])
-(import "safe.mem" :as mem)
+(import "safe.alloc" :use [Heap room-in release-in])
 (import "coil.meta" :as meta)
 (import "coil.string" :use [format])
 
@@ -50,7 +50,7 @@
 ;;; VALUE, moved to the heap, for a thread to take.
 (defn keep [T] [(value T)] (-> (ptr i8))
   (unsafe
-    (let [cell (mem/room [T] 1)]
+    (let [cell (room-in [T Heap] (Heap) 1)]
       (store! (data cell) value)
       (primitive/cast (ptr i8) (data cell)))))
 
@@ -70,12 +70,12 @@
     (let [packet (primitive/cast (ptr Packet) raw)
           cell (primitive/cast (ptr T) (load (primitive/index (data (load (field packet slots))) i)))
           value (take! [T] cell)]
-      (mem/release (slice::new [T] cell 1))
+      (release-in (Heap) (slice::new [T] cell 1))
       value)))
 
 (defn release [R] [(packet (ptr Packet))] (-> void)
   (unsafe
-    (mem/release (slice::new [R] (primitive/cast (ptr R) (load (field packet result))) 1))
+    (release-in (Heap) (slice::new [R] (primitive/cast (ptr R) (load (field packet result))) 1))
     (alloc/free (alloc/malloc-allocator) (slice::new [Packet] packet 1))
     0))
 
@@ -86,7 +86,7 @@
 ;;; Start BODY on a new thread, to call CALLEE with the argument addresses in SLOTS.
 (defn begin [R] [(body (fnptr (cc/C) [(ptr i8)] (ptr i8))) (callee (ptr i8)) (slots (slice (ptr i8)))] (-> (Task R))
   (unsafe
-    (let [result (mem/room [R] 1)
+    (let [result (room-in [R Heap] (Heap) 1)
           packet (data (must (alloc/alloc [Packet] (alloc/malloc-allocator) 1)))]
       (store! (field packet callee) callee)
       (store! (field packet slots) slots)

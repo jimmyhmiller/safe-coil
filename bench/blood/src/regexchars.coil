@@ -52,7 +52,7 @@
 (import "safe.core" :use [size nth])
 (import "coil.string" :use [Rune])
 (import "coil.unicode" :as u)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.regexranges" :as ranges)
 (import "race.regexdata" :as data)
 
@@ -458,7 +458,7 @@
     (when posix (return-from :property (posix-name name)))
     (let [(mut s) (normalize name)]
       (let [n (Str::len s)
-            at (io/find-byte s 0 n 61)]
+            at (mem/find-byte s 0 n 61)]
         (when (< at n)
           (let [key (Str::from-slice (Str::slice s 0 at))
                 value (Str::from-slice (Str::slice s (+ at 1) n))]

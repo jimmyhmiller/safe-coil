@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Build independent Safe Coil clients. Pass --compression to include native codecs."""
+import argparse
+import bz2
+import gzip
+import json
+import lzma
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+COIL = os.environ.get("COIL", "coil")
+DARWIN = platform.system() == "Darwin" and platform.machine() == "arm64"
+MODES = ("release", "address", "undefined", "thread")
+TRAPS = {
+    b"word": b"8-byte load at offset 9223372036854775807",
+    b"bytes16": b"16-byte load at offset 9223372036854775807",
+    b"short": b"16-byte load at offset 1 is outside",
+    b"u32": b"4-byte load at offset -9223372036854775808",
+    b"range": b"the range -9223372036854775808 to 9223372036854775807",
+    b"length": b"string capacity overflow",
+}
+
+
+def run(directory, *args, data=b"", env=None, success=True):
+    result = subprocess.run(args, cwd=directory, capture_output=True, timeout=300,
+                            input=data, env=env)
+    if success and result.returncode:
+        raise SystemExit(f"{args} returned {result.returncode}\n"
+                         + (result.stdout + result.stderr).decode(errors="replace"))
+    return result
+
+
+def expect(result, output):
+    if result.stdout != output or result.stderr:
+        raise SystemExit(f"{result.args} expected {output!r}, "
+                         f"got {result.stdout!r} and {result.stderr!r}")
+
+
+def manifest(directory, codecs):
+    dependencies = f'safe = {{ path = {json.dumps(str(ROOT))} }}\n'
+    if codecs:
+        path = ROOT / "optional/compression"
+        dependencies += f'safe-compression = {{ path = {json.dumps(str(path))} }}\n'
+    (directory / "Coil.toml").write_text(
+        '[package]\nname = "client"\n\n[dependencies]\n' + dependencies
+        + '\n[metaprograms]\nuse = ["safe.strict"]\n')
+
+
+def build(directory, name, mode):
+    args = ["--release"] if mode == "release" else ["-O1", "--sanitize=" + mode]
+    env = os.environ.copy()
+    binary = directory / name
+    if name != "compression":
+        # Exercise real builds with *no* codec metadata, even when the
+        # optional package is listed beside the base package.
+        env.update(PKG_CONFIG_LIBDIR=str(directory / "empty"), PKG_CONFIG_PATH="")
+    run(directory, COIL, "build", f"src/{name}.coil", *args, "-o", binary, env=env)
+    if DARWIN and mode == "release" and name != "compression":
+        libs = run(directory, "otool", "-L", binary).stdout
+        if b"libSystem" not in libs or any(b"/lib" + lib in libs for lib in
+                (b"z.", b"zstd.", b"bz2.", b"lzma.", b"lz4.")):
+            raise SystemExit(f"unexpected linkage for {name}\n{libs.decode()}")
+    return binary
+
+
+def buffers(directory, mode):
+    binary = build(directory, "buffers", mode)
+    expect(run(directory, binary, data=b"run"), b"buffers ok\n")
+    for command, message in TRAPS.items():
+        r = run(directory, binary, data=command, success=False)
+        report = r.stdout + r.stderr
+        if (r.returncode != -signal.SIGABRT or b"panic: safe: " + message not in report
+                or b"runtime error:" in report or b"ERROR: " in report):
+            raise SystemExit(f"{command} did not take the checked failure path: "
+                             f"{r.returncode}, {report!r}")
+    print(f"{mode}: buffers, mixed reads and {len(TRAPS)} checked failures", flush=True)
+
+
+def system(directory, mode):
+    binary = build(directory, "system", mode)
+    expect(run(directory, binary, "one argument"), b"system ok\n")
+    print(f"{mode}: files, directory records, processes and non-tty input", flush=True)
+
+
+def compression(directory, mode):
+    binary = build(directory, "compression", mode)
+    data = bytes(range(256)) * 1200
+    (directory / "text").write_bytes(data)
+    inputs = {
+        "plain": data,
+        "gzip": gzip.compress(data[:100]) + gzip.compress(data[100:]),
+        "bzip2": bz2.compress(data),
+        "xz": lzma.compress(data),
+        "lz4": run(directory, "lz4", "-q", "-c", data=data).stdout,
+        "zstd": run(directory, "zstd", "-q", "-c", data=data).stdout,
+    }
+    for name, content in inputs.items():
+        if not content:
+            raise SystemExit(f"no data from {name}")
+        (directory / "-").write_bytes(content)
+        expect(run(directory, binary, data=content), b"compression ok\n")
+    print(f"{mode}: decoded from a file and stdin with {', '.join(inputs)}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compression", action="store_true", help="requires the five codecs, lz4 and zstd")
+    parser.add_argument("modes", nargs="*", help="default: " + " ".join(MODES))
+    args = parser.parse_args()
+    if any(mode not in MODES for mode in args.modes):
+        parser.error(f"expected one or more of {MODES}")
+    with tempfile.TemporaryDirectory(prefix="safe-library-") as tmp:
+        root = Path(tmp)
+        shutil.copytree(ROOT / "tests/library", root / "src")
+        (root / "empty").mkdir()
+        (root / "tree" / "other").mkdir(parents=True)
+        (root / "tree" / "one").write_bytes(b"hello")
+        (root / "tree" / "link").symlink_to("one")
+        manifest(root, codecs=False)
+        # Both kinds of build need to work without pkg-config for the codecs.
+        run(root, COIL, "check", "src/buffers.coil")
+        if DARWIN:
+            r = run(root, COIL, "check", "src/system.coil", "--target", "x86_64-apple-darwin",
+                    success=False)
+            if r.returncode != 1 or b"requires arm64 macOS" not in r.stdout + r.stderr:
+                raise SystemExit("missing unsupported-target diagnostic")
+        for mode in args.modes or MODES:
+            manifest(root, codecs=False)
+            buffers(root, mode)
+            manifest(root, codecs=True)
+            if DARWIN:
+                system(root, mode)
+            if args.compression:
+                compression(root, mode)
+
+
+if __name__ == "__main__":
+    main()

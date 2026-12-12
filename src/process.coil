@@ -1,13 +1,14 @@
-;;; The shell is used only for awk's explicit command operands. fd's
-;;; -x and -X take a vector of literal arguments, without a shell.
-(module race.process)
+;;; Child processes. run! and pipe! take literal argv, including the
+;;; program name. Only system! and shell-pipe! use a command interpreter.
+(module safe.process)
 
-(export Pipe open! read-chunk! read-block! emit! close! system! run!)
+(export Pipe pipe! shell-pipe! output-fd read-chunk! read-block! emit! close! system! run!)
 
 (import "safe.core" :use [unsafe])
 (import "safe.str" :use [Str StrIn])
 (import "safe.vec" :use [Vec])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "coil.subprocess" :as sp)
@@ -47,7 +48,7 @@
         (for i (range 0 n)
           (let [arg (Vec::at argv i)
                 end (Str::len arg)]
-            (when (< (io/find-byte arg 0 end 0) end)
+            (when (< (mem/find-byte arg 0 end 0) end)
               (return-from :done (None [Pipe])))))
         (unsafe (let [(mut child) (primitive/zeroed sp/Child)
                       program (cast String (StrIn::raw (.in (Vec::at argv 0))))
@@ -103,5 +104,14 @@
 (defn system! [(command (ref Str))] (-> i64)
   (run! (shell command)))
 
-(defn open! [(command (ref Str)) (reading bool)] (-> (Option Pipe))
-  (start! (shell command) (if reading 1 2)))
+;;; If reading is true the pipe reads the child's stdout. Otherwise
+;;; it writes the child's stdin. All other descriptors are inherited.
+(defn pipe! [(argv (ref (Vec Str))) (reading bool)] (-> (Option Pipe))
+  (start! argv (if reading 1 2)))
+
+;;; A writable descriptor while this pipe is open, or -1.
+(defn output-fd [(p (ref Pipe))] (-> i64)
+  (if (or (.closed p) (!= (.mode p) 2)) -1 (.fd (.file p))))
+
+(defn shell-pipe! [(command (ref Str)) (reading bool)] (-> (Option Pipe))
+  (pipe! (shell command) reading))

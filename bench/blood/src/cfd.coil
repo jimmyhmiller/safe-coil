@@ -6,11 +6,12 @@
 (import "safe.thread" :use [spawn Task])
 (import "safe.sync" :use [Arc Mutex with-lock])
 (import "coil.primitive" :as primitive)
-(import "race.io" :as io)
-(import "race.darwin" :as dar)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.system" :as sys)
+(import "safe.fs" :as files)
 (import "race.walk" :as walk :use [Job Plan Visitor Continue Prune Stop])
 (import "race.jobs" :as jobs :use [Jobs])
-(import "race.entry" :as ent)
 (import "race.fdargs" :as args :use [Options fail])
 (import "race.fdmatch" :as fm :use [Matcher])
 (import "race.fdindex" :as idx)
@@ -43,7 +44,7 @@
                          working
                          (when working (set! working (io/write! 1 out)))
                          (primitive/load working)))]
-    (io/clear! (mut out))
+    (mem/clear! (mut out))
     ok))
 
 (defn emit! [(out (mut Str))
@@ -56,14 +57,14 @@
   (let [n (Str::len path)]
     (if (and (.color o) (>= lo start) (> hi lo) (<= hi n))
         (do
-          (io/append! (mut out) path start lo)
+          (mem/append! (mut out) path start lo)
           (Str::push! (mut out) 27)
           (Str::push-text! (mut out) "[1;32m")
-          (io/append! (mut out) path lo hi)
+          (mem/append! (mut out) path lo hi)
           (Str::push! (mut out) 27)
           (Str::push-text! (mut out) "[0m")
-          (io/append! (mut out) path hi n))
-        (io/append! (mut out) path start n))
+          (mem/append! (mut out) path hi n))
+        (mem/append! (mut out) path start n))
     (when dir (Str::push! (mut out) 47))
     (Str::push! (mut out) (if (.zero o) 0 10))))
 
@@ -94,17 +95,17 @@
                  (start i64)
                  (end i64)
                  (depth i64)
-                 (a (ref ent/Attr))] (-> bool)
+                 (a (ref files/Attr))] (-> bool)
   (and (fm/selected? o s start end depth a)
        (or (.full o) (= (Vec::len (.tests m)) 0) (fm/matches! (mut m) s start end))))
 
-(defn candidate! [(v (mut Finder)) (path (ref Str)) (base i64) (depth i64) (a (ref ent/Attr))]
+(defn candidate! [(v (mut Finder)) (path (ref Str)) (base i64) (depth i64) (a (ref files/Attr))]
   (-> i64)
   (block
     :action
       (let [root (Arc::get (.root v))
             o (Arc::get (.options root))
-            dir (= (.kind a) ent/Folder)
+            dir (= (.kind a) files/Folder)
             need-absolute (or (.full o) (.absolute o))]
         (when (and (> (Vec::len (.exclude o)) 0)
                    (fm/excluded? (.exclude o) path (.base root) base dir))
@@ -113,11 +114,11 @@
         (when (and (or dir (.tracked o))
                    (not (selected! (mut (.matcher v)) o path base (Str::len path) depth a)))
           (return-from :action Continue))
-        (when (and (= (.kind a) ent/Link) (not (fm/allowed-link? o path)))
+        (when (and (= (.kind a) files/Link) (not (fm/allowed-link? o path)))
           (return-from :action Continue))
         (when need-absolute
-          (io/truncate! (mut (.full v)) (Str::len (.absolute root)))
-          (io/append! (mut (.full v)) path (.base root) (Str::len path)))
+          (mem/truncate! (mut (.full v)) (Str::len (.absolute root)))
+          (mem/append! (mut (.full v)) path (.base root) (Str::len path)))
         (when (and (.full o)
                    (> (Vec::len (.tests (.matcher v))) 0)
                    (not (fm/matches! (mut (.matcher v)) (.full v) 0 (Str::len (.full v)))))
@@ -131,7 +132,7 @@
               begin
                 (if (and (.strip o)
                          (>= base 2)
-                         (ent/same? path 0 2 "./")
+                         (mem/same? path 0 2 "./")
                          (!= (Str::byte path 2) 45))
                     2
                     0)
@@ -162,7 +163,8 @@
           :else Continue))))
 
 (impl Visitor Finder
-  (leaf! [(v (mut Finder)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref ent/Attr))] (-> bool)
+  (leaf! [(v (mut Finder)) (s (ref Str)) (start i64) (end i64) (depth i64) (a (ref files/Attr))]
+    (-> bool)
     (let [o (Arc::get (.options (Arc::get (.root v))))]
       (selected! (mut (.matcher v)) o s start end depth a)))
   (issue! [(v (mut Finder)) (path (ref Str)) (depth i64)] (-> void)
@@ -174,8 +176,8 @@
            (path (ref Str))
            (base i64)
            (depth i64)
-           (a (ref ent/Attr))
-           (directory (ref dar/Directory))] (-> i64)
+           (a (ref files/Attr))
+           (directory (ref files/Directory))] (-> i64)
     (candidate! (mut v) path base depth a)))
 
 ;;; Each root has a fresh matcher and path prefix. Command batches belong
@@ -220,7 +222,7 @@
           (cond
             (or (.quiet o) (> (.max o) 0) (> (Vec::len (.command o)) 0)) 1
             (> requested 0) requested
-            (= (.layout (.plan root)) ent/Names) (if (> available 6) 6 available)
+            (= (.layout (.plan root)) files/Names) (if (> available 6) 6 available)
             :else
             (let [readers (+ available (/ available 2))]
               (if (> readers 20) 20 readers)))
@@ -251,10 +253,10 @@
             (mut depth) 1]
         (loop (when (and (not (.hidden (.search o))) (= (Str::byte s base) 46))
                 (return-from :action Continue))
-          (let [slash (io/find-byte s base end 47)]
+          (let [slash (mem/find-byte s base end 47)]
             (when (= slash end) (break))
             (when (and (> (Vec::len (.exclude o)) 0)
-                       (fm/excluded? (.exclude o) (ent/copy-range s 0 slash) first base true))
+                       (fm/excluded? (.exclude o) (mem/copy-range s 0 slash) first base true))
               (return-from :action Continue))
             (set! base (+ slash 1))
             (set! depth (+ depth 1))))
@@ -262,9 +264,9 @@
           (return-from :action Continue))
         (let [layout (.layout (.plan root))
               (mut a)
-                (if (= layout ent/Names)
-                    (ent/Attr :kind k)
-                    (ent/stat! (mut scratch) s layout false))]
+                (if (= layout files/Names)
+                    (files/Attr :kind k)
+                    (files/stat! (mut scratch) s layout false))]
           (when (= (.kind a) 0) (return-from :action Continue))
           (set! (.kind a) k)
           (candidate! (mut v) s base depth a)))))
@@ -278,7 +280,7 @@
     (Ok [index]
         (let [(mut it) index
               (mut v) (finder! (Arc::clone shared) (mut pending))
-              (mut scratch) (dar/buffer 4096)
+              (mut scratch) (mem/zeroed 4096)
               (mut path) (clone prefix)
               from (Str::len (.prefix it))]
           (loop (let [kind (idx/next! (mut it))]
@@ -287,8 +289,8 @@
                     (fail (Str::from "invalid or unsupported Git index") 1)
                     (set! (.failed (.report v)) true)
                     (break))
-                  (io/truncate! (mut path) (Str::len prefix))
-                  (io/append! (mut path) (.name it) from (Str::len (.name it)))
+                  (mem/truncate! (mut path) (Str::len prefix))
+                  (mem/append! (mut path) (.name it) from (Str::len (.name it)))
                   (when (= (tracked-row! (mut v) path kind (mut scratch)) Stop) (break))))
           (finish! (mut v) (mut pending))))))
 
@@ -302,13 +304,13 @@
             :search (.search o)
             :grep false
             :layout (args/layout o))]
-    (match (dar/absolute root)
+    (match (files/absolute root)
       (None [] (fail (str-of "{}: no such path" root) 1) (Report :searched false))
       (Some [absolute]
             (let [(mut prefix) (clone root)
                   (mut real) (clone absolute)]
-              (ent/slash! (mut prefix))
-              (ent/slash! (mut real))
+              (files/slash! (mut prefix))
+              (files/slash! (mut real))
               (let [shared
                       (Arc::new (Root
                                   :options (Arc::clone config)
@@ -332,7 +334,7 @@
             (mut searched) false
             (mut failed) false
             (mut remaining) (.max o)]
-        (when (and (> (Str::len (.base o)) 0) (not (dar/change-dir! (.base o))))
+        (when (and (> (Str::len (.base o)) 0) (not (files/change-dir! (.base o))))
           (return-from :status (fail (str-of "cannot change directory to {}" (.base o)) 1)))
         (unless (cmd/valid? (.command o) (.batch o))
           (return-from :status (fail (Str::from "use one placeholder argument in --exec-batch") 2)))
@@ -351,5 +353,5 @@
 
 (defn main [] (-> i64)
   (let [(mut options) (Options)
-        status (args/parse! (mut options) (io/args))]
+        status (args/parse! (mut options) (sys/args))]
     (if (>= status 0) status (execute (Arc::new options)))))

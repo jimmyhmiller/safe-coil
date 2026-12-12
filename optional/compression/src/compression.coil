@@ -1,13 +1,15 @@
-;;; In-process decoding for cgrep -z. All native states stay at a fixed
+;;; In-process decoding of gzip, bzip2, xz, LZ4 and Zstandard. All native states stay at a fixed
 ;;; address within frame! and are released there. No pointer or writable
 ;;; slice crosses the public interface. The input is immutable and output
 ;;; capacity is reserved before every codec call.
-(module race.compression)
+(module safe.compression)
 
-(export Decoded decode OK TRUNCATED CORRUPT FAILED)
+(export Decoded decode read-file read-input OK TRUNCATED CORRUPT FAILED)
 
 (import "safe.core" :use [unsafe size nth])
-(import "safe.str" :use [Str StrIn])
+(import "safe.str" :use [Str])
+(import "safe.io" :as io)
+(import "safe.mem" :as mem)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as primitive)
 
@@ -259,7 +261,7 @@
     (loop (let [written (Str::len out)]
             (when (or (< at 0) (> at n) (> written (- 4611686018427387903 CAPACITY)))
               (break (Frame :offset at :status FAILED)))
-            (StrIn::reserve! (mut (.in out)) CAPACITY)
+            (mem/reserve! (mut out) CAPACITY)
             (let [left (- n at)
                   size
                     (if (and (or (= (.kind d) GZIP) (= (.kind d) BZIP)) (> left 1073741824))
@@ -349,9 +351,22 @@
               (when (!= status OK)
                 ; Keep only complete Zstandard frames on a malformed stream.
                 ; Gzip may have yielded a useful prefix before its bad trailer.
-                (when (= kind ZSTD) (set! (.count (.bytes (.in out))) before))
+                (when (= kind ZSTD) (mem/truncate! (mut out) before))
                 (break))
               (set! at (.offset result))))
           (if (and (!= status OK) (or (= kind XZ) (= kind BZIP) (= kind LZ4)))
               (Decoded :data (Str::new) :status FAILED)
               (Decoded :data out :status status))))))
+
+;;; Read a literal filename. None indicates I/O failure. A decoded value
+;;; reports a separate status because a damaged stream can yield a prefix.
+(defn read-file [(path (ref Str))] (-> (Option Decoded))
+  (match (io/read-file path)
+    (None [] (None [Decoded]))
+    (Some [data] (Some (decode path data)))))
+
+;;; The same decoding for command-line operands, including standard input.
+(defn read-input [(path (ref Str))] (-> (Option Decoded))
+  (match (io/read-all path)
+    (None [] (None [Decoded]))
+    (Some [data] (Some (decode path data)))))

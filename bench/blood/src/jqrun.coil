@@ -13,7 +13,7 @@
 (import "race.jqzone" :as zone)
 (import "race.jqoutput" :as output :use [Output Options])
 (import "race.jqrx" :as rx)
-(import "race.io" :as io)
+(import "safe.io" :as io)
 (import "safe.str" :use [Str str-of])
 (import "safe.vec" :use [Vec])
 

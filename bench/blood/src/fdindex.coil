@@ -7,8 +7,9 @@
 
 (import "safe.str" :use [Str str-of])
 (import "safe.core" :use [borrow])
-(import "race.io" :as io)
-(import "race.entry" :as ent)
+(import "safe.mem" :as mem)
+(import "safe.io" :as io)
+(import "safe.fs" :as files)
 (import "race.options" :as opt)
 
 (defstruct Index
@@ -28,15 +29,15 @@
 
 (defn git-dir [(path (ref Str)) (parent (ref Str))] (-> (Option Str))
   (block :done
-    (when (= (ent/kind path true) ent/Folder) (return-from :done (Some (clone path))))
+    (when (= (files/kind path true) files/Folder) (return-from :done (Some (clone path))))
     (match (io/read-all path)
       (None [] (None [Str]))
       (Some [file]
-            (let [end (io/find-byte file 0 (Str::len file) 10)]
-              (when (or (<= end 8) (not (ent/same? file 0 8 "gitdir: ")))
+            (let [end (mem/find-byte file 0 (Str::len file) 10)]
+              (when (or (<= end 8) (not (mem/same? file 0 8 "gitdir: ")))
                 (return-from :done (None [Str])))
-              (let [dir (ent/copy-range file 8 end)]
-                (if (= (Str::byte dir 0) 47) (Some dir) (Some (ent/joined parent dir)))))))))
+              (let [dir (mem/copy-range file 8 end)]
+                (if (= (Str::byte dir 0) 47) (Some dir) (Some (files/joined parent dir)))))))))
 
 (defn hash-width [(git (ref Str))] (-> i64)
   (match (io/read-all (str-of "{}/config" git))
@@ -44,17 +45,17 @@
     (Some [config]
           (let [lower (opt/lower config)
                 n (Str::len lower)
-                loc (io/find-substr lower 0 n (Str::from "objectformat"))]
+                loc (mem/find-substr lower 0 n (Str::from "objectformat"))]
             (if (= loc n)
                 20
-                (let [end (io/find-byte lower loc n 10)]
-                  (if (< (io/find-substr lower loc end (Str::from "sha256")) end) 32 20)))))))
+                (let [end (mem/find-byte lower loc n 10)]
+                  (if (< (mem/find-substr lower loc end (Str::from "sha256")) end) 32 20)))))))
 
 (defn read-index [(git (ref Str)) (prefix Str)] (-> (Result Index Str))
   (block
     :done
       (let [file (str-of "{}/index" git)]
-        (unless (ent/exists? file)
+        (unless (files/exists? file)
           (return-from
             :done
               (Ok (Index
@@ -68,7 +69,7 @@
           (Some [data]
                 (let [n (Str::len data)
                       hash (hash-width git)]
-                  (when (or (< n (+ 12 hash)) (not (ent/same? data 0 4 "DIRC")))
+                  (when (or (< n (+ 12 hash)) (not (mem/same? data 0 4 "DIRC")))
                     (return-from :done (Err (str-of "invalid Git index at {}" file))))
                   (let [v (be32 data 4)
                         count (be32 data 8)]
@@ -86,22 +87,22 @@
   (block
     :done
       (let [(mut end) (Str::len root)]
-        (loop (let [dir (ent/copy-range root 0 end)
-                    path (ent/joined dir (Str::from ".git"))]
-                (when (ent/exists? path)
+        (loop (let [dir (mem/copy-range root 0 end)
+                    path (files/joined dir (Str::from ".git"))]
+                (when (files/exists? path)
                   (match (git-dir path dir)
                     (None [] (return-from :done (Err (str-of "cannot read {}" path))))
                     (Some [git]
                           (let [(mut prefix)
-                                  (ent/copy-range root
+                                  (mem/copy-range root
                                                   (if (and (> end 1) (< end (Str::len root)))
                                                       (+ end 1)
                                                       end)
                                                   (Str::len root))]
-                            (ent/slash! (mut prefix))
+                            (files/slash! (mut prefix))
                             (return-from :done (read-index git prefix))))))
                 (when (<= end 1) (break))
-                (let [slash (io/find-last root 0 end 47)]
+                (let [slash (mem/find-last root 0 end 47)]
                   (set! end (if (= slash 0) 1 slash)))))
         (Err (str-of "{} is outside a Git work tree" root)))))
 
@@ -109,11 +110,11 @@
   (block :done
     (let [(mut start) 0
           n (Str::len name)]
-      (loop (let [end (io/find-byte name start n 47)]
+      (loop (let [end (mem/find-byte name start n 47)]
               (when (or (= start end)
-                        (ent/same? name start end ".")
-                        (ent/same? name start end "..")
-                        (ent/same? name start end ".git"))
+                        (mem/same? name start end ".")
+                        (mem/same? name start end "..")
+                        (mem/same? name start end ".git"))
                 (return-from :done false))
               (when (= end n) (break))
               (set! start (+ 1 end)))))
@@ -147,11 +148,11 @@
                         (set! remove (+ remove 1))))
                     (let [length (Str::len (.name index))]
                       (when (> remove length) (return-from :done -1))
-                      (io/truncate! (mut (.name index)) (- length remove))))
-                  (io/clear! (mut (.name index))))
-              (let [z (io/find-byte s p end 0)]
+                      (mem/truncate! (mut (.name index)) (- length remove))))
+                  (mem/clear! (mut (.name index))))
+              (let [z (mem/find-byte s p end 0)]
                 (when (= z end) (return-from :done -1))
-                (io/append! (mut (.name index)) s p z)
+                (mem/append! (mut (.name index)) s p z)
                 (let [length (Str::len (.name index))
                       declared (& bits 4095)
                       after (if (= v 4) (+ z 1) (+ at (* 8 (+ 1 (/ (- z at) 8)))))]
@@ -162,12 +163,12 @@
                   (set! (.at index) after)
                   (set! (.remaining index) (- (.remaining index) 1))
                   (when (and (> length n)
-                             (= (ent/compare-range (.name index) 0 n (.prefix index) 0 n) 0))
+                             (= (mem/compare-range (.name index) 0 n (.prefix index) 0 n) 0))
                     (return-from
                       :done
                         (cond
-                          (= mode 8) ent/File
-                          (= mode 10) ent/Link
-                          (= mode 14) ent/Folder
+                          (= mode 8) files/File
+                          (= mode 10) files/Link
+                          (= mode 14) files/Folder
                           :else -1))))))))
         0)))

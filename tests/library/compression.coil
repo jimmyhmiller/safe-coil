@@ -1,0 +1,31 @@
+;;; Decode the same data by file name, by magic and from standard input.
+(module client.compression)
+
+(import "safe.str" :use [Str])
+(import "safe.io" :as io)
+(import "safe.mem" :as mem)
+(import "safe.compression" :as codec)
+
+(defn main [] (-> i64)
+  (let [text
+          (match (io/read-file (Str::from "text"))
+            (None [] (panic "no plaintext"))
+            (Some [s] s))]
+    (match (codec/read-file (Str::from "-"))
+      (None [] (panic "no encoded file"))
+      (Some [decoded]
+            (assert (= (.status decoded) codec/OK))
+            (assert (= (.data decoded) text))))
+    (match (codec/read-input (Str::from "-"))
+      (None [] (panic "empty stdin"))
+      (Some [decoded]
+            (assert (= (.status decoded) codec/OK))
+            (assert (= (.data decoded) text))))
+    (match (codec/read-file (Str::from "missing.gz"))
+      (None [] 0)
+      (Some [_] (panic "opened missing file")))
+    (let [truncated (codec/decode (Str::from "test.gz") (Str::new))]
+      (assert (= (.status truncated) codec/TRUNCATED))
+      (assert (mem/eq? (.data truncated) ""))))
+  (println "compression ok")
+  0)

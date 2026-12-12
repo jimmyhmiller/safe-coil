@@ -9,12 +9,12 @@
 (import "safe.core" :use [Droppable])
 (import "safe.vec" :use [Vec])
 (import "safe.sync" :use [Arc Mutex Condvar Guard with-lock])
-(import "race.darwin" :as dar)
+(import "safe.system" :as sys)
 
 (defn workers [(requested i64)] (-> i64)
   (if (> requested 0)
       requested
-      (let [n (dar/cpus)] (if (> n 16) 16 n))))
+      (let [n (sys/cpus)] (if (> n 16) 16 n))))
 
 (defstruct Local [T] [(stack (Vec T)) (before i64 :default -1)])
 

@@ -2,8 +2,8 @@
 (module race.cgrep)
 (import "safe.str" :use [Str])
 (import "safe.vec" :use [Vec])
-(import "race.io" :as io)
-(import "race.darwin" :as os)
+(import "safe.mem" :as mem)
+(import "safe.system" :as sys)
 (import "race.walk" :as walk :use [Search])
 (import "race.grepargs" :as args :use [Options FILES])
 (import "race.grepfilters" :as filters :use [Filters])
@@ -43,9 +43,10 @@
                 root
                   (cond
                     (not implicit) (Str::copy (Vec::at (.paths o) 0))
-                    (and (!= (.mode o) FILES) (not (.pattern-stdin o)) (io/stdin-data?)) (Str::from "-")
+                    (and (!= (.mode o) FILES) (not (.pattern-stdin o)) (sys/stdin-data?))
+                    (Str::from "-")
                     :else (Str::from "."))]
-            (when (and (not (io/eq? root "-")) (walk/is-dir? root))
+            (when (and (not (mem/eq? root "-")) (walk/is-dir? root))
               (when (= (.names o) -1) (set! (.names o) 1))
               (let [plan (search-options o f)]
                 (return-from :status (streaming/stream! o f root implicit plan started))))))
@@ -61,15 +62,15 @@
                                  (not (.numbered o))
                                  (not (.column o))
                                  (= (Vec::len (.items targets)) 1)
-                                 (io/eq? (.path (Vec::at (.items targets) 0)) "-"))
+                                 (mem/eq? (.path (Vec::at (.items targets) 0)) "-"))
                         (set! (.number o) false))
                       (when (= (.names o) -1)
                         (set! (.names o) (if (or (.directory targets) (> (Vec::len (.paths o)) 1)) 1 0)))
                       (run/run! o targets query started))))))))
 
 (defn main [] (-> i64)
-  (let [started (os/now-ns)]
-    (match (args/parse (io/args))
+  (let [started (sys/now-ns)]
+    (match (args/parse (sys/args))
       (None [] 2)
       (Some [o]
             (cond

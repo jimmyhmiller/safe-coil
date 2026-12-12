@@ -1,0 +1,12 @@
+(module case.bad-buffered-read)
+
+;; expect-safe: this is lent exclusively while it is lent
+(import "safe.str" :use [Str])
+(import "safe.io" :as io)
+
+(defn main [] (-> i64)
+  (let [(mut f) (io/stdin)
+        pending (io/buffered f)
+        (mut s) (Str::new)]
+    (io/read-block! (mut f) (mut s) 1)
+    (Str::len pending)))

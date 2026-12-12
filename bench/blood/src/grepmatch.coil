@@ -20,7 +20,7 @@
         utf8-text
         replacement!)
 
-(import "safe.str" :use [Str str-of])
+(import "safe.str" :use [parse-i64 Str str-of])
 (import "safe.vec" :use [Vec])
 (import "race.grepargs" :as args :use [Options AUTO RAW UTF8 UTF16 UTF16LE UTF16BE CP1252])
 (import "race.regex" :as rx :use [Regex Match])
@@ -28,7 +28,7 @@
 (import "race.regexparse" :use [Program CHAR CLASS name-id smart-upper])
 (import "race.regexliteral" :as literal :use [Probe])
 (import "race.regexfast" :as fast :use [Plan])
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 
 (defstruct Query
   [(re Regex)
@@ -79,7 +79,7 @@
         (let [ch (Str::byte s i)]
           (when (meta? ch) (Str::push! (mut out) #\\))
           (Str::push! (mut out) ch)))
-      (io/append! (mut out) s 0 (Str::len s))))
+      (mem/append! (mut out) s 0 (Str::len s))))
 
 (defn terminator? [(o (ref Options)) (value i64)] (-> bool)
   (or (= value (cast i64 (.term o))) (and (.crlf o) (= value 13))))
@@ -120,8 +120,8 @@
         (for i (range 0 (Vec::len (.patterns o)))
           (let [s (Vec::at (.patterns o) i)
                 n (Str::len s)]
-            (when (or (< (io/find-byte s 0 n (.term o)) n)
-                      (and (.crlf o) (< (io/find-byte s 0 n 13) n)))
+            (when (or (< (mem/find-byte s 0 n (.term o)) n)
+                      (and (.crlf o) (< (mem/find-byte s 0 n 13) n)))
               (when (disallow-term? o)
                 (args/error! (Str::from "a pattern cannot contain the record terminator"))
                 (return-from :result (None [Query])))
@@ -199,7 +199,7 @@
             (let [group
                     (and (> n 1)
                          (not (.fixed o))
-                         (< (io/find-byte pat 0 (Str::len pat) #\() (Str::len pat)))]
+                         (< (mem/find-byte pat 0 (Str::len pat) #\() (Str::len pat)))]
               (when group (Str::push-text! (mut source) "(?:"))
               (append-pattern! (mut source) pat (.fixed o))
               (when group (Str::push! (mut source) #\))))))
@@ -295,7 +295,7 @@
 
 (defn group [(re (ref Regex)) (s (ref Str)) (lo i64) (hi i64)] (-> i64)
   (let [name (args/part s lo hi)
-        n (io/num name -1)]
+        n (parse-i64 name -1)]
     (if (>= n 0) n (name-id (.program re) name))))
 
 (defn replacement! [(buf (mut Str)) (s (ref Str)) (re (ref Regex)) (text (ref Str))] (-> void)
@@ -312,14 +312,14 @@
                 lo (if braces (+ i 1) i)
                 (mut end) lo]
             (if braces
-                (set! end (io/find-byte s lo n #\}))
+                (set! end (mem/find-byte s lo n #\}))
                 (while (and (< end n) (name-char? (c/byte s end))) (set! end (+ end 1))))
             (if (or (= end lo) (and braces (= end n)))
                 (Str::push! (mut buf) #\$)
                 (let [id (group re s lo end)
                       span (rx/capture re id)]
                   (when (>= (.start span) 0)
-                    (io/append! (mut buf) text (.start span) (.end span)))
+                    (mem/append! (mut buf) text (.start span) (.end span)))
                   (set! i (if braces (+ end 1) end))))))))))
 
 ;;; Input encodings ----------------------------------------------------------
@@ -434,9 +434,9 @@
         (if (<= ch 0x10ffff)
             (set! i (+ i (c/width ch 0)))
             (do
-              (io/append! (mut out) s start i)
+              (mem/append! (mut out) s start i)
               (c/append-rune! (mut out) 0xfffd)
               (set! i (+ i (malformed-width s i n)))
               (set! start i)))))
-    (io/append! (mut out) s start n)
+    (mem/append! (mut out) s start n)
     out))

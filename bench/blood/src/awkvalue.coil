@@ -5,7 +5,7 @@
 (import "safe.str" :use [Str])
 (import "safe.vec" :use [Vec])
 (import "coil.math" :as math)
-(import "race.io" :as io)
+(import "safe.mem" :as mem)
 (import "race.awkparse" :as p)
 (import "race.awktext" :as tx)
 (import "race.awkformat" :as fmt)
@@ -167,13 +167,13 @@
         (mut arg) first
         n (Str::len format)]
     (while (< i n)
-      (let [mark (io/find-byte format i n 37)]
-        (io/append! (mut out) format i mark)
+      (let [mark (mem/find-byte format i n 37)]
+        (mem/append! (mut out) format i mark)
         (when (= mark n) (break))
         (if (or (= (+ mark 1) n) (= (tx/byte-at format (+ mark 1)) 37))
             (do (Str::push! (mut out) 37) (set! i (+ mark 2)))
             (let [(mut f) (fmt/spec format (+ mark 1))]
-              (when (< (.verb f) 0) (io/append! (mut out) format mark n) (break))
+              (when (< (.verb f) 0) (mem/append! (mut out) format mark n) (break))
               (set! i (.end f))
               (when (= (.width f) fmt/star)
                 (when (>= arg (len args)) (problem! (mut err) "not enough arguments to printf") (break))
