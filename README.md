@@ -650,6 +650,7 @@ lock, as `safe.sync` and `safe.global` do.
 
 ```sh
 python3 tests/run.py            # hand-written Coil cases: ok_* must pass, bad_* must be refused by the checker, no_* by the compiler
+python3 tests/runtime.py        # run checked programs in release and sanitizer builds
 python3 tests/diff.py 4000 7    # the checker against the model, on N random programs from a seed
 python3 tests/teeth.py          # each checker rule weakened in turn: diff.py must notice
 ```
@@ -684,8 +685,11 @@ a live owner through an `out` parameter. Both test runners report compiler
 crashes separately from normal refusals. The differences below explain
 why the checker can reject programs accepted by the model.
 
-`tests/run.py` has 224 hand-written cases. The programs in `examples/` run clean
-under `--sanitize=address`, and the threaded ones under `--sanitize=thread`.
+`tests/run.py` has 224 hand-written cases. `tests/runtime.py` checks output and
+exit status for trait objects, closures, literals and map collisions. It also
+compares each example's release output with its output under the address and
+undefined behavior sanitizers. Programs that use the concurrency libraries run
+under the thread sanitizer too.
 
 ### Where Coil and the model differ
 

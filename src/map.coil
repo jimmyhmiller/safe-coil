@@ -30,10 +30,12 @@
 (defn find [(K Hash Eq) V] [(m (ref (Map K V))) (key (ref K))] (-> i64)
   (unsafe
     (let [n (len (.entries m))
-          h (hash key)]
+          h (hash key)
+          ; Mask first. A valid Hash may be the largest signed integer.
+          start (& h (- n 1))]
       (block :found
         (for step (range 0 n)
-          (let [i (& (+ h step) (- n 1))
+          (let [i (& (+ start step) (- n 1))
                 entry (primitive/index (data (.entries m)) i)
                 state (load (field entry state))]
             (when (= state 0) (return-from :found -1))

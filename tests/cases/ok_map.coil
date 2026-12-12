@@ -3,6 +3,21 @@
 (import "safe.map" :use [Map])
 (import "safe.str" :use [Str])
 (import "safe.box" :use [Box])
+
+; The second probe must wrap at the end of the table even for this hash.
+(defstruct Collision [(v i64)])
+(impl Hash Collision (hash [(k Collision)] (-> i64) 9223372036854775807))
+(impl Eq Collision (= [(x Collision) (y Collision)] (-> bool) (= (.v x) (.v y))))
+
+(defn check-hashes [] (-> void)
+  (assert (= (hash (Str::from "a")) -5808556873153909620))
+  (let [(mut m) (Map::new [Collision i64])]
+    (for i (range 0 20) (Map::insert! (mut m) (Collision :v i) (* 2 i)))
+    (Map::remove! (mut m) (Collision :v 0))
+    (assert (not (Map::has? m (Collision :v 0))))
+    (for i (range 1 20)
+      (assert (= (primitive/load (Map::at m (Collision :v i))) (* 2 i))))))
+
 (defn total [(m (ref (Map i64 (Box i64))))] (-> i64)
   (let [(mut sum) 0
         (mut c) (Map::first m)]
@@ -11,6 +26,7 @@
       (set! c (Map::next m c)))
     sum))
 (defn main [] (-> i64)
+  (check-hashes)
   (let [(mut ages) (Map::new [Str i64])
         (mut boxes) (Map::new [i64 (Box i64)])
         ada (Str::from "ada")]

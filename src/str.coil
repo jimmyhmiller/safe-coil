@@ -108,13 +108,13 @@
   (= [(a (ref (StrIn A))) (b (ref (StrIn A)))] (-> bool)
     (StrIn::eq? a b)))
 
-;;; FNV-1a over the bytes.
+;;; FNV-1a multiplies modulo 2^64. Only the Hash result is signed.
 (impl [(A Alloc)] Hash (StrIn A)
   (hash [(s (ref (StrIn A)))] (-> i64)
-    (let [(mut h) -3750763034362895579]
+    (let [(mut h) (: 0xcbf29ce484222325 u64)]
       (for i (range 0 (StrIn::len s))
-        (set! h (primitive/imul (primitive/ixor h (primitive/cast i64 (StrIn::byte s i))) 1099511628211)))
-      h)))
+        (set! h (primitive/imul (primitive/ixor h (primitive/cast u64 (StrIn::byte s i))) 1099511628211)))
+      (primitive/cast i64 h))))
 
 (impl [(A Alloc)] Display (StrIn A)
   (display-fmt [(s (ref (StrIn A))) (f (ptr Formatter))] (-> i64)
