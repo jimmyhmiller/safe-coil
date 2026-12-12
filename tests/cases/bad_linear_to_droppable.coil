@@ -6,4 +6,9 @@
 (defn open [(id i64)] (-> Tx) (Tx :conn id :amount 0))
 (defn commit [(t Tx)] (-> i64) (let [n (.amount t)] (destroy t) n))
 (defn toss [(T Droppable)] [(x T)] (-> i64) 0)
-(defn main [] (-> i64) (toss (open 1)))
+; The call must respect the bound on the impl, even though the method
+; declares no type parameters of its own.
+(defstruct Holder [T] [(item T)])
+(impl [(T Droppable)] (Holder T)
+  (discard [(h (Holder T))] (-> i64) (toss (.item h))))
+(defn main [] (-> i64) (Holder::discard (Holder :item (open 1))))
