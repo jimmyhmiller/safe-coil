@@ -268,6 +268,9 @@ Inside the body, `total` is an exclusive reference and `step` a shared one; the
 closure keeps `total` lent exclusively and `step` shared until its last use.
 `lambda-own` captures by moving: `(lambda-own Count [n] [] (set! n (+ n 1)) n)`
 is a counter that can be stored or given to `spawn` through `Count-call-once`.
+A reusable closure can take an owner out of a capture if it puts an owner
+back on every return path. Its next call and its destructor both need the
+capture intact. To take it permanently, use `lambda-once`.
 A closure gives back a value, never a reference into what it captured.
 
 A function returns the lambda it ends with as the lambda's own type when it
@@ -295,7 +298,11 @@ returns it erased, as a `Count-own`.
 has typed what the lambda captures, with the lambda's type and its
 construction: the struct of captures and its impl of the trait are written in
 the program's module, where the lambda is, so the checker checks the body
-there and a diagnostic about it points at the lambda. A `(some TRAIT)` result
+there and a diagnostic about it points at the lambda. For a reusable owning
+closure, the body is an inline function with one exclusive parameter per
+capture. Coil checks restoration just as it does for a hand-written function.
+The generated functions and impls keep the bounds on captured type parameters.
+A `(some TRAIT)` result
 is the erased `TRAIT-view` until then, so the definition checks and the
 lambda's captures can be typed, and the lambda's type once it is made.
 
@@ -691,7 +698,7 @@ a live owner through an `out` parameter. Both test runners report compiler
 crashes separately from normal refusals. The differences below explain
 why the checker can reject programs accepted by the model.
 
-`tests/run.py` has 226 hand-written cases. `tests/runtime.py` checks output and
+`tests/run.py` has 227 hand-written cases. `tests/runtime.py` checks output and
 exit status for trait objects, closures, literals, locks and map collisions. It also
 compares each example's release output with its output under the address and
 undefined behavior sanitizers. Programs that use the concurrency libraries run

@@ -3,6 +3,7 @@
 ;;; closure that owns what it captured keeps it from one call to the next.
 (module ok_closure)
 (import "safe.fn" :use [deffn lambda lambda-own])
+(import "safe.box" :use [Box])
 (deffn Bump [(mut i64)] void)
 (deffn Count [] i64)
 (defn twice [(F Bump)] [(x (mut i64)) (f (mut F))] (-> void)
@@ -11,7 +12,22 @@
 (defn counter [(start i64)] (-> Count-own)
   (let [n start]
     (Count-own-of (lambda-own Count [n] [] (set! n (+ n 1)) n))))
+
+;;; Each call takes the previous owner and restores the capture before returning.
+(defn refill [(slot (out (Box i64))) (n i64)] (-> i64)
+  (set! slot (Box::new n))
+  0)
+(defn rotating [(step i64)] (-> Count-own)
+  (Count-own-of
+    (lambda-own Count [step (slot (Box::new 3))] []
+      (let [before (Box::into slot)]
+        (refill (mut slot) (+ before step))
+        before))))
+
 (defn main [] (-> i64)
+  (let [(mut c) (rotating 4)]
+    (assert (= (Count::run (mut c)) 3))
+    (assert (= (Count::run (mut c)) 7)))
   (let [(mut total) 0
         step 10
         (mut x) 1

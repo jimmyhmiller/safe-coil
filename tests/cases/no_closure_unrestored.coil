@@ -1,0 +1,11 @@
+;;; One path leaves the closure without the owner its next call expects.
+(module case.no-closure-unrestored)
+(import "safe.fn" :use [deffn lambda-own])
+(import "safe.box" :use [Box])
+(deffn Count [bool] i64)
+(defn main [] (-> i64)
+  (let [(mut f) (lambda-own Count [(slot (Box::new 7))] [keep]
+                  (let [before (Box::into slot)]
+                    (when keep (set! slot (Box::new before)))
+                    before))]
+    (Count::run (mut f) false)))

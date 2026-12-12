@@ -277,7 +277,7 @@
 (defn template? [(f Code)] (-> bool)
   (head-named? f "quasiquote"))
 
-;;; The type parameters a definition form introduces: the names in a vector
+;;; The type parameters a definition form introduces, with their bounds,
 ;;; written before its parameters, `[T (U Bound)]`.
 (defn introduced-tparams [(form Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
@@ -293,10 +293,9 @@
           (let [part (get form i)]
             (when (primitive/code-vector? part)
               (for p (iter part)
-                (cond (primitive/code-sym? p) (push! (mut out) p)
-                      (and (primitive/code-list? p) (> (len p) 0) (primitive/code-sym? (get p 0)))
-                        (push! (mut out) (get p 0))
-                      :else 0)))))))
+                (when (or (primitive/code-sym? p)
+                          (and (primitive/code-list? p) (> (len p) 0) (primitive/code-sym? (get p 0))))
+                  (push! (mut out) p))))))))
     `(~@out)))
 
 (defn mentions? [(tree Code) (sym Code)] (-> bool)
@@ -306,6 +305,23 @@
             (for k (iter tree) (when (mentions? k sym) (return-from :found true)))
             false)
         :else false))
+
+(defn parameter-name [(p Code)] (-> Code)
+  (if (primitive/code-sym? p) p (get p 0)))
+
+;;; An impl and its body have the bounds of the enclosing declaration.
+;;; A bound on one parameter can mention another, in either order.
+(defn capture-parameters [(scope Code) (used Code)] (-> Code)
+  (let [(mut found) `()]
+    (loop
+      (let [(mut out) (primitive/code-list-new)]
+        (for p (iter scope)
+          (let [t (parameter-name p)]
+            (when (or (mentions? used t) (mentions? found t))
+              (push! (mut out) p))))
+        (let [next `(~@out)]
+          (when (= (len next) (len found)) (break next))
+          (set! found next))))))
 
 (defn type-of-or-fail [(node Code) (what String)] (-> Code)
   (match (primitive/type-of node)
@@ -360,17 +376,17 @@
     (let [ctypes `(~@ctypes)
           name (primitive/datum->syntax (get module 0)
                                         (primitive/code-symbol trait-head "--lambda" (int-text (.count made))))
-          ; the type parameters of the enclosing definitions this lambda uses
+          decls (capture-parameters scope `(~ctypes ~ptypes ~result ~witness ~@body))
           tps (let [(mut out) (primitive/code-list-new)]
-                (for t (iter scope)
-                  (when (or (mentions? ctypes t) (mentions? ptypes t) (mentions? result t)
-                            (mentions? `(~@body) t) (mentions? witness t))
-                    (push! (mut out) t)))
+                (for p (iter decls) (push! (mut out) (parameter-name p)))
                 `(~@out))
           self (if (> (len tps) 0) `(~name ~@tps) name)
           sid (primitive/fresh-identifier "self")
           (mut fields) (primitive/code-list-new)
           (mut inits) (primitive/code-list-new)
+          lends-captures (and own (not once) (> n 0))
+          (mut capture-params) (primitive/code-list-new)
+          (mut capture-args) (primitive/code-list-new)
           (mut binds) (primitive/code-list-new)
           (mut run-params) (primitive/code-list-new)
           (mut run-args) (primitive/code-list-new)]
@@ -387,29 +403,40 @@
           (push! (mut fields) `(~fld ~t))
           (push! (mut inits) (primitive/code-symbol ":" fld))
           (push! (mut inits) v)
-          ;; an owned capture's name aliases the closure's own copy
-          (push! (mut binds) (if (and own (not once)) `(~k-mut ~(get names k)) (get names k)))
-          ;; inside BODY each capture is a reference: to the closure's own copy,
-          ;; or to what it borrowed
-          (push! (mut binds)
-                 (cond once `(~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid)
-                       own `(~k-mut (~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid))
-                       excl `(CapMut::get-mut (~k-mut (~k-field ~sid ~fld)))
-                       :else `(Cap::get (~k-field ~sid ~fld))))))
+          ;; An owning closure lends its fields for the duration of the
+          ;; call. Use exclusive parameters so Coil checks that a capture
+          ;; moved out in the body is restored on every way out.
+          (let [member `(~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid)]
+            (if lends-captures
+                (do (push! (mut capture-params) `(~(get names k) (~k-mut ~t)))
+                    (push! (mut capture-args) `(~k-mut ~member)))
+                (do (push! (mut binds) (get names k))
+                    (push! (mut binds)
+                           (cond once member
+                                 excl `(CapMut::get-mut (~k-mut (~k-field ~sid ~fld)))
+                                 :else `(Cap::get (~k-field ~sid ~fld)))))))))
       (for k (range 0 (len params))
         (let [p (get params k) t (get ptypes k)]
           (push! (mut run-params) `(~p ~t))
           (push! (mut run-args) (if (head-named? t "mut") `(~k-mut ~p) p))))
       (let [gid (primitive/fresh-identifier "g")
-            impl-tps (tparams tps)
-            ;; what a transform gives back is never expanded again: core forms only
+            impl-tps (tparams decls)
+            type-args (tparams tps)
+            ;; What a transform gives back is never expanded again: core forms only.
+            helper (primitive/datum->syntax name (primitive/code-symbol name "--body"))
+            run-body (if lends-captures
+                         `(~helper ~@type-args ~@capture-args ~@run-args)
+                         `(~k-let [~@binds] ~@body))
             run `(run :inline (Always) [(~sid (~k-ptr ~self)) ~@run-params] (~k-arrow ~result)
-                   (~k-let [~@binds] ~@body))
+                   ~run-body)
             once-call `(call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
                     (~k-let [(~k-mut ~gid) ~sid] (~(primitive/datum->syntax trait-head (primitive/code-symbol trait-head "::run")) (~k-mut ~gid) ~@run-args)))
             drop-self (primitive/fresh-identifier "self")
             (mut defs) (primitive/code-list-new)]
-        (push! (mut defs) `(~k-defstruct ~name ~@impl-tps [~@fields]))
+        (push! (mut defs) `(~k-defstruct ~name ~@type-args [~@fields]))
+        (when lends-captures
+          (push! (mut defs) `(~(in-module module "defn*") ~helper :inline (Always) ~@impl-tps
+                               [~@capture-params ~@run-params] (~k-arrow ~result) ~@body)))
         (unless own
           (push! (mut defs) `(~k-impl ~@impl-tps View ~self))
           (push! (mut defs) `(~k-impl ~@impl-tps QuietDrop ~self))
@@ -438,7 +465,7 @@
         (set! (.traits made) `(~@(.traits made) (~name ~witness)))
         ;; a borrowing closure is a view built from the views of its captures,
         ;; so it keeps each of them lent, as a reference to it would
-        `(~name ~@impl-tps ~@inits))))))
+        `(~name ~@type-args ~@inits))))))
 
 ;;; The word TEXT as the module record MODULE's own code would spell it.
 (defn in-module [(module Code) (text String)] (-> Code)
