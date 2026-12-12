@@ -263,7 +263,8 @@ CR. An oversized line drains through its delimiter and returns `LineTooLong`.
 An `InvalidUtf8` error gives a zero-based offset in that line. Both allow
 reading the next record. See the [short-read tests](tests/library/reader.coil).
 
-Use `Reader::line` to borrow the current record. The checker rejects another
+The strict policy keeps the cursor, source and buffers private. Use
+`Reader::line` to borrow the current record. The checker rejects another
 read while the borrow is live. Clone the string to keep it longer. For
 `StrIn A`, `safe.str/parse-decimal` and `parse-integer` return `Option i64`
 without a heap conversion. The latter accepts base prefixes and digit
@@ -833,7 +834,7 @@ a live owner through an `out` parameter. Both test runners report compiler
 crashes separately from normal refusals. The differences below explain
 why the checker can reject programs accepted by the model.
 
-`tests/run.py` has 228 hand-written cases. `tests/runtime.py` checks output and
+`tests/run.py` has 229 hand-written cases. `tests/runtime.py` checks output and
 exit status for trait objects, closures, literals, locks and map collisions. It also
 compares each example's release output with its output under the address and
 undefined behavior sanitizers. Programs that use the concurrency libraries run

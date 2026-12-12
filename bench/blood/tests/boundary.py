@@ -56,7 +56,8 @@ def main():
         # No application name grants permission to vouch, including the
         # original adapters and a program that reuses a library name.
         for module in ["race.io", "race.darwin", "race.process", "race.duterm",
-                       "race.compression", "race.entry", "safe.io", "safe.compression", "safe.check"]:
+                       "race.compression", "race.entry", "safe.io", "safe.compression", "safe.check",
+                       "safe.reader"]:
             path.write_text(PROBE.replace("race.contract", module).replace("BODY", "(unsafe 1)"))
             check(path, cwd=SAFE)
             for gate in (None, "safe.strict"):
@@ -68,11 +69,14 @@ def main():
             "(let [out (file/Output :fd 1 :owned false)] (file/output-fd out))",
             "(let [f (file/stdin)] (.fd f))",
             "(let [(mut f) (file/stdin)] (set! (.done f) true) v)",
+            "(let [r (Reader::new-in (file/stdin) (heap/Heap) 16)] (.start r))",
+            "(let [(mut r) (Reader::new-in (file/stdin) (heap/Heap) 16)] (set! (.eof r) true) v)",
             "(let [s (Str::new)] (field (field (field s in) bytes) count))",
             "(let [s (StrIn::new-in [heap/Heap] (heap/Heap))] (StrIn::raw s) v)",
             "(do (heap/room-in [u8 heap/Heap] (heap/Heap) 1) v)",
         ]:
             source = PROBE.replace("(defn test", """(import "safe.io" :as file)
+(import "safe.reader" :use [Reader])
 (import "safe.str" :use [Str StrIn])
 (import "safe.alloc" :as heap)
 (defn test""")

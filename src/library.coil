@@ -83,6 +83,7 @@
                             (vouchers modules)
                             `(~@opaque safe.io.Input
                                 safe.io.Output
+                                safe.reader.Reader
                                 safe.process.Pipe
                                 safe.fs.Directory
                                 safe.terminal.Terminal

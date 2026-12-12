@@ -2736,9 +2736,9 @@
 (defn check-modules [(modules Code) (checked Code) (vouchers Code)] (-> Code)
   (check-interface modules checked vouchers `()))
 
-;;; A policy can also keep representations and low-level helpers private to
-;;; the modules that vouch. HIDDEN names types whose constructors and fields
-;;; are private, and functions shared only by the library's implementation.
+;;; HIDDEN names types whose constructors and fields are private, and
+;;; functions shared only by the modules that vouch. A checked module can
+;;; use its own representation without permission to vouch for unsafe code.
 (defn check-interface [(modules Code) (checked Code) (vouchers Code) (hidden Code)] (-> Code)
   (for m (iter modules)
     (when (name-in? (get m 0) checked)
@@ -2746,16 +2746,17 @@
         (for form (iter (primitive/code-rest m))
           (when (primitive/code-from-user? form)
             (check-top! checked (get m 0) form)
-            (unless vouches (check-access! checked vouchers hidden form)))))))
+            (unless vouches (check-access! checked vouchers hidden (get m 0) form)))))))
   `0)
 
 ;;; Inspect resolved identities so aliases, type arguments and qualification
 ;;; do not change access. Field selection needs the type of the base, including
 ;;; when the whole expression is the destination of a store.
-(defn internal-use? [(vouchers Code) (hidden Code) (form Code)] (-> bool)
+(defn internal-use? [(vouchers Code) (hidden Code) (caller Code) (form Code)] (-> bool)
   (if (field-form? form)
-      (let [t (pointee (type-of (field-base form)))]
-        (name-in? (if (primitive/code-list? t) (get t 0) t) hidden))
+      (let [t (pointee (type-of (field-base form)))
+            name (if (primitive/code-list? t) (get t 0) t)]
+        (and (name-in? name hidden) (not (primitive/code-eq caller (module-of-name name)))))
       (match (primitive/code-decl form)
         (primitive/Declared [home kind name signature]
           (match kind
@@ -2763,6 +2764,7 @@
             ; the same declaration, but only a construction has a value type.
             (primitive/StructDecl []
               (and (name-in? name hidden)
+                   (not (primitive/code-eq caller home))
                    (match (primitive/type-of form) (primitive/TypeIs [_] true) (_ false))))
             (primitive/FunctionDecl [] (name-in? name hidden))
             ; A borrowing method may return a checked view, never a raw
@@ -2776,18 +2778,18 @@
 
 ;;; A library macro may use a private helper, but any code supplied by its
 ;;; caller is still checked. The same distinction applies to unsafe blocks.
-(defn check-access! [(checked Code) (vouchers Code) (hidden Code) (form Code)] (-> i64)
+(defn check-access! [(checked Code) (vouchers Code) (hidden Code) (caller Code) (form Code)] (-> i64)
   (when (primitive/code-list? form)
     (if (expanded-by? form `(safe.core.unsafe))
         (when (written-here? checked vouchers form true)
           (fail! form "safe: (unsafe …) vouches for code the checker cannot, and this module may not vouch: only the designated library modules may"))
         (do
-          (when (and (> (len hidden) 0) (internal-use? vouchers hidden form)
+          (when (and (> (len hidden) 0) (internal-use? vouchers hidden caller form)
                      (not (match (primitive/code-macro-of form)
                             (primitive/ExpandedBy [q] (name-in? (module-of-name q) vouchers))
                             (_ false))))
             (fail! form "safe: this is private to the library; use the public operations of its type"))
-          (for part (iter form) (check-access! checked vouchers hidden part)))))
+          (for part (iter form) (check-access! checked vouchers hidden caller part)))))
   0)
 
 ;;; A library macro may specialize a generated call at a type provided by
