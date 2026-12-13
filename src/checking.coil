@@ -741,7 +741,7 @@
 
 ;;; Does the symbol E name a local holding a trait object?
 (defn dyn-local? [(e Code) (t Code)] (-> bool)
-  (and (primitive/code-sym? e) (> (primitive/binding-of e) 0) (dyn-value-of? e t)))
+  (and (primitive/code-sym? e) (dyn-value-of? e t) (> (primitive/binding-of e) 0)))
 
 ;;; Does the symbol E name a trait method's `(ptr Self)` parameter?
 (defn trusted-base? [(cx (mut Cx)) (e Code)] (-> bool)
@@ -935,8 +935,11 @@
 (defn use-value [(cx (ref Cx)) (node Code) (r Res) (want Want)] (-> Res)
   (match want
     (WDiscard [] r)
-    ; a view keeps the loans of what it was made from
-    (WValue [] (if (view-type? cx (pointee (type-of node))) (Res :loans (.loans r) :fresh true) (fresh cx)))
+    ; Only a view keeps loans when taken by value. If the expression
+    ; carries none, both cases give a fresh value without loans.
+    (WValue [] (if (and (> (len (.loans r)) 0) (view-type? cx (pointee (type-of node))))
+                   (Res :loans (.loans r) :fresh true)
+                   (fresh cx)))
     (WBind [_] r)
     (_ (if (.fresh r) (borrow-value cx (pointee (type-of node)) r) r))))
 
@@ -1634,7 +1637,8 @@
         (unless (args-apart? (get each i) (get each j))
           (fail! e "safe: one argument of this call lends a place exclusively and another still holds a loan on it"))))
     (let [t (type-of e)
-          view (view-type? cx t)]
+          ; With no loans to carry, a view is fresh like any other value.
+          view (and (> (len all) 0) (view-type? cx t))]
       ; a view over an exclusive reference gives exclusive access, so there is one of it
       (when view (refuse-copied-exclusive! cx e t all))
       (check-arena-contents! cx e t)
@@ -1917,12 +1921,10 @@
 
 (defn eval-form [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (cond (primitive/code-sym? e)
-          (if (> (primitive/binding-of e) 0)
-              (let [q (place-of (mut cx) e)]
-                (if (= (len q) 1)
-                    (use-place (mut cx) e (get q 0) want)
-                    (fresh cx)))
-              (fresh cx))
+          (let [q (place-of (mut cx) e)]
+            (if (= (len q) 1)
+                (use-place (mut cx) e (get q 0) want)
+                (fresh cx)))
         (primitive/code-vector? e)
           ; a vector the compiler gave no type is a list of type arguments
           (if (symbol-is? (type-of e) "unknown-type")
