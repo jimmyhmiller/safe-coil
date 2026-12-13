@@ -776,20 +776,17 @@ program wrongly accepted. A separate mutation removes the diagnostic at a
 `par` call. The generated worker still rejects the dropped linear result,
 so that test requires both diagnostics on the unmodified checker.
 
-The model suite now contains 265 hand-written cases, including checks for
-taking an address and writing a pool element after a partial move. In a completed
-development run with 256 cases and 4,000 random programs (seed 7), the
-translator wrote 3,447 as Coil and set aside 809. The compiler refused
-1,079 ordinary cases. The report counted three reborrow cases separately.
-The remaining 2,365 gave the following results. This run preceded the latest
-model cases and the generic ownership changes in
-[Coil c47509db24a5](https://github.com/jimmyhmiller/coil/commit/c47509db24a5).
+With [Coil f76ab4678c2f](https://github.com/jimmyhmiller/coil/commit/f76ab4678c2f),
+`python3 tests/diff.py 4000 7` tested 265 hand-written model cases and 4,000
+random programs. The translator wrote 3,458 as Coil and set aside 807 that it
+couldn't express. The compiler refused 1,088 programs, all of which the model
+also rejected. The checker saw the remaining 2,370.
 
 | Model | Checker | Programs |
 | --- | --- | ---: |
-| Accept | Accept | 1409 |
-| Reject | Reject | 936 |
-| Accept | Reject | 20 |
+| Accept | Accept | 1,415 |
+| Reject | Reject | 937 |
+| Accept | Reject | 18 |
 | Reject | Accept | 0 |
 
 All four previously missed valid programs involving trait objects and
@@ -824,9 +821,6 @@ Found by the differential run:
 - **The compiler's move rule is stricter.** An `if` or `match` whose branches do
   not move the same owners is refused by the compiler; the model treats the owner
   as moved afterwards.
-- **Taking an address reads.** The model's `addr` of a place inside a box does
-  not read the box. Its Coil form goes through `Box::get`, which does, so the
-  checker refuses it while the box is lent exclusively.
 - **A discarded name is not a move.** The model moves an owner that is named and
   thrown away; Coil leaves it alone. The translation writes `(move x)`.
 - **Plain data passed by value counts as lent for the call.** The model copies
@@ -907,6 +901,15 @@ A small language with everything the rules are about:
 | `(par (call …) (call …))` | two calls running at once |
 | `(spawn (call …))`, `(join e)`, `(task σ)` | a call on a thread that runs on; the task is an owner, and no argument is a reference |
 | `(unsafe …)`, `(ptr σ)`, `addr`, `load`, `store`, `alloc`, `free` | raw memory: a raw pointer is plain data anywhere and is followed only inside `unsafe` |
+
+Taking an address requires a shared borrow of the place, just as the Coil
+translation casts a shared borrow to a raw pointer. A moved field or a live
+exclusive loan can prevent that borrow. The pointer carries no loan after
+the cast.
+
+Writing a pool element requires the pool itself to be available. After moving
+a pool out of a field, you can put a pool back in the field. Writing through
+a handle first would have to read the missing pool.
 
 | File | What it is |
 |---|---|
