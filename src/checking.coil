@@ -32,6 +32,8 @@
   [(binder Code)
    (serial i64)
    (reference bool)
+   ;;; The singleton returned by place-of, shared by every use of this local.
+   (places Code)
    ;;; the compiler's identity for it, 0 until a use has shown it
    (bid i64)])
 
@@ -370,7 +372,7 @@
 (defn checked-type? [(cx (ref Cx)) (t Code)] (-> bool)
   (let [name (if (primitive/code-list? t) (get t 0) t)]
     (and (primitive/code-sym? name)
-         (let [text (meta/source name)
+         (let [text (primitive/code-sym name)
                (mut dot) -1]
            (for [i 0 (len text)]
              (when (= (get text i) #\.) (set! dot i)))
@@ -700,9 +702,10 @@
 ;;; ---- locals -------------------------------------------------------------------
 
 (defn push-local! [(cx (mut Cx)) (binder Code) (reference bool)] (-> i64)
-  (let [serial (+ (.serial cx) 1)]
+  (let [serial (+ (.serial cx) 1)
+        places (if reference `((deref (loc ~serial))) `((loc ~serial)))]
     (set! (.serial cx) serial)
-    (push! (mut (.locals cx)) (Local :binder binder :serial serial :reference reference :bid 0))
+    (push! (mut (.locals cx)) (Local :binder binder :serial serial :reference reference :places places :bid 0))
     serial))
 
 ;;; The index of the local the symbol SYM names, or -1. A macro's names and the
@@ -718,7 +721,10 @@
     (when (>= found 0)
       (let [l (get (.locals cx) found)
             bid (primitive/binding-of sym)]
-        (cond (= (.bid l) 0) (do (set! (mut (.locals cx)) found (Local :binder (.binder l) :serial (.serial l) :reference (.reference l) :bid bid)) 0)
+        (cond (= (.bid l) 0)
+                (do (set! (mut (.locals cx)) found
+                          (Local :binder (.binder l) :serial (.serial l) :reference (.reference l) :places (.places l) :bid bid))
+                    0)
               (!= (.bid l) bid) (fail! sym "safe: internal error: this name was matched to the wrong local")
               :else 0)))
     found))
@@ -746,9 +752,6 @@
                 (for [k 0 (len (.trusted cx))]
                   (when (= (get (.trusted cx) k) (.serial (get (.locals cx) i))) (return-from :found true)))
                 false)))))
-
-(defn local-place [(l Local)] (-> Code)
-  (if (.reference l) `(deref (loc ~(.serial l))) `(loc ~(.serial l))))
 
 ;;; The local L leaves scope while a value carrying LOANS leaves with it. A loan
 ;;; on L's own storage cannot leave. A loan on what L refers to becomes L's
@@ -839,12 +842,12 @@
          (not (raw-in? cx (get s 1) 0 true)))))
 
 (defn guard-raw-flow! [(cx (ref Cx)) (parent Code) (child Code)] (-> i64)
-  (if (and (trusted? parent)
-           (not (.unsafe cx))
+  (if (and (not (.unsafe cx))
            (not (primitive/code-macro? child))
            (not (literal? child))
-           (not (static-slice? cx (type-of child)))
-           (raw-carrying? cx (type-of child) 0))
+           (trusted? parent)
+           (let [t (type-of child)]
+             (and (not (static-slice? cx t)) (raw-carrying? cx t 0))))
       (fail! child "safe: raw memory is handed to library code; that is allowed only inside (unsafe …)")
       0))
 
@@ -857,7 +860,7 @@
           (if (> (primitive/binding-of e) 0)
               (let [i (find-local (mut cx) e)]
                 (if (>= i 0)
-                    `(~(local-place (get (.locals cx) i)))
+                    (.places (get (.locals cx) i))
                     (do (fail! e "safe: internal error: no local in scope has this name") `())))
               `())
         (field-form? e)
@@ -877,7 +880,7 @@
 ;;; `(.NAME BASE)` or `(field BASE NAME)`.
 (defn dot-name? [(s Code)] (-> bool)
   (and (primitive/code-sym? s)
-       (let [text (meta/source s)]
+       (let [text (primitive/code-sym s)]
          (and (> (len text) 1) (= (get text 0) #\.) (!= (get text 1) #\.)))))
 
 (defn field-form? [(e Code)] (-> bool)
@@ -891,7 +894,8 @@
 (defn field-name [(e Code)] (-> Code)
   (if (form-is? e "field")
       (get e 2)
-      (primitive/code-symbol (sub (meta/source (get e 0)) 1 (len (meta/source (get e 0)))))))
+      (let [name (primitive/code-sym (get e 0))]
+        (primitive/code-symbol (sub name 1 (len name))))))
 
 ;;; The place Q is used as NODE says, by a consumer that wants WANT.
 (defn use-place [(cx (mut Cx)) (node Code) (q Code) (want Want)] (-> Res)
@@ -1455,7 +1459,7 @@
         (loans-of cx (primitive/code-int (get (get q 0) 1)))
         (.loans r))))
 
-(defn eval-arg [(cx (mut Cx)) (arg Code) (t Code) (param Code) (result Code) (call Code)] (-> Res)
+(defn eval-arg [(cx (mut Cx)) (arg Code) (t Code) (dynamic bool) (param Code) (result Code) (call Code)] (-> Res)
   (let [content (pointee t)
         q (place-of (mut cx) arg)]
     (cond (head-is? arg "mut") (eval (mut cx) arg (WExcl))
@@ -1464,7 +1468,7 @@
           (trusted-base? (mut cx) arg) (eval (mut cx) arg (WExcl))
           ; a field of `self`: a place reached through that exclusive reference
           (trusted-field? (mut cx) arg) (eval (mut cx) arg (if (head-is? param "mut") (WExcl) (WShared)))
-          (dyn-value-of? arg t) (eval (mut cx) arg (WShared))
+          (and dynamic (not (primitive/code-dyn-coercion? arg))) (eval (mut cx) arg (WShared))
           ; eval checks the origin even for an inferred parameter.
           (primitive/code-dyn-coercion? arg) (eval (mut cx) arg (WExcl))
           (dyn-type? param)
@@ -1576,7 +1580,8 @@
             (guard-raw-flow! cx e arg)
             (let [param (if known (get params (- i 1 before)) `unknown)
                   content (pointee t)
-                  r (eval-arg (mut cx) arg t param result e)
+                  dynamic (dyn-type? t)
+                  r (eval-arg (mut cx) arg t dynamic param result e)
                   carried (.loans (borrow-value cx content r))
                   view (view-type? cx content)]
               (when view
@@ -1593,11 +1598,12 @@
               (when par
                 (check-crossing! cx name arg content view)
                 (check-par-result! cx arg t))
-              (check-dyn-argument! arg t param
-                                   (and (match kind (primitive/MethodDecl [] true) (_ false))
-                                        (= (- i 1 before) 0)
-                                        (self-param? param)))
-              (when (linear-for-droppable? (generics-of cx) param t drop-params)
+              (when dynamic
+                (check-dyn-argument! arg param
+                                     (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                          (= (- i 1 before) 0)
+                                          (self-param? param))))
+              (when (and (> (len drop-params) 0) (linear-for-droppable? (generics-of cx) param t drop-params))
                 (fail! arg "safe: this is linear, and the callee may drop what this parameter is given (its type parameter is bounded Droppable)"))
               (when (match destroys
                       (Some [flags] (and (< (- i 1 before) (len flags))
@@ -1608,8 +1614,9 @@
                 (set! all (union all (view-argument-loans (mut cx) arg param r))))
               ; two-phase: what an argument lends exclusively is only reserved
               ; while the arguments after it are evaluated: they may read it
-              (hold! (mut cx) -1 (reserve-loans carried))
-              (push! (mut each) carried)
+              (when (> (len carried) 0)
+                (reserve-loans! (mut cx) carried)
+                (push! (mut each) carried))
               ; The result borrows from what was passed by reference. Plain data
               ; taken by value is the callee's own for the call: a checked callee
               ; cannot return a reference to it.
@@ -1686,7 +1693,7 @@
           (guard-raw-flow! cx e arg)
           (let [t (get types (- i 1))
                 content (pointee t)
-                r (eval-arg (mut cx) arg t `unknown `unknown e)
+                r (eval-arg (mut cx) arg t (dyn-type? t) `unknown `unknown e)
                 lent-now (.loans (borrow-value cx content r))]
             (when (view-type? cx content) (check-view-argument! e arg content `unknown false))
             (hold! (mut cx) -1 lent-now)
@@ -1704,6 +1711,7 @@
 ;;; the ownership checks that follow, including keyword and type positions.
 (defn argument-types [(e Code)] (-> (ArrayList Code))
   (let [(mut types) (ArrayList::new [Code] (meta/expansion-allocator))]
+    (ArrayList::reserve! (mut types) (- (len e) 1))
     (for [i 1 (len e)] (push! (mut types) (type-of (get e i))))
     types))
 
@@ -1735,8 +1743,8 @@
 ;;; A trait object goes only where a `(dyn …)` is asked for. The receiver of a
 ;;; method called through one (RECEIVER) is the exception: the call dispatches
 ;;; on it, and the method is given the object it holds, not the trait object.
-(defn check-dyn-argument! [(arg Code) (t Code) (param Code) (receiver bool)] (-> i64)
-  (if (and (dyn-type? t) (not receiver) (not (dyn-type? param)) (not (symbol-is? param "unknown")))
+(defn check-dyn-argument! [(arg Code) (param Code) (receiver bool)] (-> i64)
+  (if (and (not receiver) (not (dyn-type? param)) (not (symbol-is? param "unknown")))
       (fail! arg "safe: a trait object is passed where it could be stored; it can only be a local, an argument declared (dyn …), or a result")
       0))
 
@@ -1825,36 +1833,39 @@
                 (eval-parts (mut cx) e 1)))))
 
 (defn eval-list [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
-  (let [head (get e 0)]
+  (let [head (get e 0)
+        named (primitive/code-sym? head)
+        name (if named (primitive/code-sym head) "")
+        base (if named (base-name head) "")]
     (cond ; The reader gives the colon in (: value Type) an empty keyword.
           (and (= (len e) 3) (primitive/code-keyword? head) (primitive/code-eq head `:))
             (eval (mut cx) (get e 1) want)
-          (not (primitive/code-sym? head))
+          (not named)
             (do (need-unsafe! cx e "a call of a computed function")
                 (eval-parts (mut cx) e 0))
           (> (primitive/binding-of head) 0)
             (do (need-unsafe! cx e "a call through a function pointer")
                 (eval-parts (mut cx) e 1))
-          (symbol-is? head "let*") (eval-let (mut cx) e want)
-          (symbol-is? head "do") (eval-seq (mut cx) e 1 want)
-          (symbol-is? head "if") (eval-if (mut cx) e (join-want cx e want))
-          (symbol-is? head "match") (eval-match (mut cx) e (join-want cx e want))
-          (symbol-is? head "loop") (eval-loop (mut cx) e (join-want cx e want))
-          (symbol-is? head "block*") (eval-block (mut cx) e (join-want cx e want))
-          (symbol-is? head "break") (eval-break (mut cx) e)
-          (symbol-is? head "continue") (fresh)
-          (or (symbol-is? head "and") (symbol-is? head "or") (symbol-is? head "not")) (eval-parts (mut cx) e 1)
-          (symbol-is? head "mut") (eval-mut (mut cx) e)
+          (= name "let*") (eval-let (mut cx) e want)
+          (= name "do") (eval-seq (mut cx) e 1 want)
+          (= name "if") (eval-if (mut cx) e (join-want cx e want))
+          (= name "match") (eval-match (mut cx) e (join-want cx e want))
+          (= name "loop") (eval-loop (mut cx) e (join-want cx e want))
+          (= name "block*") (eval-block (mut cx) e (join-want cx e want))
+          (= name "break") (eval-break (mut cx) e)
+          (= name "continue") (fresh)
+          (or (= name "and") (= name "or") (= name "not")) (eval-parts (mut cx) e 1)
+          (= name "mut") (eval-mut (mut cx) e)
           (field-form? e) (eval-field (mut cx) e want)
-          (and (= (len e) 3) (or (form-is? e "set!") (form-is? e "store!"))) (eval-store (mut cx) e)
-          (and (= (len e) 2) (form-is? e "load")) (eval-load (mut cx) e want)
-          (and (= (len e) 3) (form-is? e "cast")) (eval-cast (mut cx) e)
-          (or (symbol-is? head "quote") (symbol-is? head "quasiquote")) (fresh)
+          (and (= (len e) 3) (or (= base "set!") (= base "store!"))) (eval-store (mut cx) e)
+          (and (= (len e) 2) (= base "load")) (eval-load (mut cx) e want)
+          (and (= (len e) 3) (= base "cast")) (eval-cast (mut cx) e)
+          (or (= name "quote") (= name "quasiquote")) (fresh)
           ; a function's address is plain data; calling through it needs `unsafe`
-          (form-is? e "fnptr-of") (fresh)
+          (= base "fnptr-of") (fresh)
           ; a function literal captures nothing: its body is a function of its own,
           ; and its value is a function pointer, which only `unsafe` code can call
-          (or (symbol-is? head "fn*") (symbol-is? head "fn"))
+          (or (= name "fn*") (= name "fn"))
             (let [arrow (arrow-index e)]
               (cond (and (> arrow 0) (primitive/code-vector? (get e (- arrow 1))))
                       (check-function! (mut (.declarations cx)) (.user cx) e arrow (.tparams cx) `() (.closures cx) (.droppable cx))
@@ -1979,13 +1990,12 @@
 ;;; does, and not change or move it. When the call begins it is lent exclusively,
 ;;; so no other argument may hold a loan on any of it then.
 
-(defn reserve-loans [(loans Code)] (-> Code)
-  (if (= (len loans) 0)
-      loans
-      (let [(mut out) (primitive/code-list-new)]
-        (for l (iter loans)
-          (push! (mut out) (if (loan-excl? l) `(~(loan-place l) shr) l)))
-        (primitive/code-list-done (load out)))))
+(defn reserve-loans! [(cx (mut Cx)) (loans Code)] (-> i64)
+  ; Keep the original exclusivity for args-apart?, but reserve each
+  ; place as shared while evaluating the arguments that follow.
+  (for l (iter loans)
+    (push! (mut (.loans cx)) (Loan :holder -1 :place (loan-place l) :excl false)))
+  0)
 
 (defn args-apart? [(a Code) (b Code)] (-> bool)
   (block :apart
@@ -2298,8 +2308,9 @@
                         ; a trait method's `(ptr Self)`: an exclusive reference
                         self (and (= k 0) (raw-pointer? t) (primitive/code-list? self-type)
                                   (> (len self-type) 0) (primitive/code-eq (get t 1) (written-type (get self-type 0))))
-                        excl (or (head-is? t "mut") (dyn-type? t) self)
-                        serial (push-local! (mut cx) (get p 0) (or (ref-type? t) (dyn-type? t) self))]
+                        dyn (dyn-type? t)
+                        excl (or (head-is? t "mut") dyn self)
+                        serial (push-local! (mut cx) (get p 0) (or (ref-type? t) dyn self))]
                     (when self (push! (mut (.trusted cx)) serial))
                     (match keeps
                       (Some [text]
@@ -2313,7 +2324,7 @@
                                   (push! (mut named) serial)
                                   (fail! p "safe: :safe/borrows names a parameter that takes no reference"))))
                       (None [] 0))
-                    (when (or (ref-type? t) (view-type? cx t) (dyn-type? t) self)
+                    (when (or (ref-type? t) (view-type? cx t) dyn self)
                       (hold! (mut cx) serial
                              (if excl `(((ext ~serial) mut)) `(((ext ~serial) shr))))))
                   (fail! p "safe: this parameter form is not covered by the rules"))))
