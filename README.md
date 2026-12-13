@@ -2,6 +2,9 @@
 
 A memory-safe mode for Coil, as a metaprogram that restricts the language.
 
+Keep `meta-meta-coil` beside this checkout. [Coil.toml](Coil.toml) declares
+it as the `interop` dependency. Safe Coil works independently of Live.
+
 - `src/checking.coil` holds the rules, as a library: `check-modules` checks the
   modules it is given, and names those that may vouch with `(unsafe …)`.
 - [`safe.strict`](src/strict.coil) applies those rules to an application and
@@ -34,6 +37,31 @@ A memory-safe mode for Coil, as a metaprogram that restricts the language.
 $ coil check example.coil --use safe.check
 error: safe: this is lent exclusively while it is lent
 ```
+
+## Using Safe Coil in a project plan
+
+Import [safe.interop](src/interop.coil) when the project chooses what to
+check. The import registers no hook. Include `(pass)` or `(with-opaque)`
+from that module in a checked `interop.plan`. Both declare the checker
+`safe.ownership` and use the same [library policy](src/library.coil) as
+`safe.strict`. The project supplies the following relations.
+
+| Input | Meaning |
+| --- | --- |
+| `Surface one Modules` | Checked modules, including the actual bodies a transform produced. |
+| `Scope many Module` | Modules on this surface to check. Supply the application and any safe libraries in this submission. |
+| `Opaque many Name` | For `with-opaque`, qualified struct and function names whose representations or implementations the platform keeps private. |
+
+A misspelled module or private declaration is an error. An empty scope
+allows a host-only edit. The project decides when that is appropriate.
+A transform can publish its implementation bindings for the project to
+review before constructing `Surface`. Safe Coil then checks the selected
+bodies with their original source locations. Only designated Safe Coil
+library modules may vouch for unsafe code.
+
+See `../meta-meta-coil/examples/live-safe/src/pipeline.coil` for a project
+that runs ownership and platform access checks together. For ordinary
+whole-program builds, `--use safe.check` and `--use safe.strict` still work.
 
 ## What the checker enforces
 

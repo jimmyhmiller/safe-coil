@@ -11,3 +11,10 @@ programs. The library (`safe.vec`, `safe.str`, `safe.map`, `safe.sync`, `safe.th
 built from unsafe Coil behind safe interfaces. Applications can select `safe.strict` to
 keep explicit unsafe code in the library. See README.md for the system interfaces,
 optional compression package and independent client tests.
+
+Projects that combine metaprograms can import `safe.interop` and put its
+`safe.ownership` check in an `interop.plan`. The project supplies the program
+view, scope and optional private declarations. Both this check and
+`safe.strict` use `safe.library`. The `interop` package is a path dependency on
+the sibling `meta-meta-coil` checkout. Its `examples/live-safe` demonstrates
+using the same Safe Coil pass with two different program transforms.

@@ -1,0 +1,47 @@
+;;; A platform chooses the application modules. Strict ownership, borrowing,
+;;; private representations and library provenance stay in Safe Coil.
+;;; Importing this module registers no checker. The caller runs the pass.
+(module safe.interop)
+(import "interop.define" :use [define])
+(import "safe.library" :as library)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use *)
+
+(export pass with-opaque)
+
+;;; A misspelled scope must not turn a request to check a module into a
+;;; successful check of nothing. An empty scope is valid for host-only edits.
+(defn verify [(modules Code) (scope Code) (opaque Code)] (-> Code)
+  (for name (iter scope)
+    (unless (block :found
+              (for m (iter modules)
+                (when (p/code-eq (get m 0) name) (return-from :found true)))
+              false)
+      (p/error (p/code-str "safe: module missing from the checked surface: "
+                           (p/code-source name)))))
+  ; These are the two declaration kinds for which the strict policy
+  ; restricts direct access. A typo must not expose a private constructor.
+  (for name (iter opaque)
+    (unless (match (p/code-decl name)
+              (p/Declared [_ kind id _]
+                          (and (p/code-eq name id)
+                               (match kind
+                                 (p/StructDecl [] true)
+                                 (p/FunctionDecl [] true)
+                                 (_ false))))
+              (_ false))
+      (p/error (p/code-str "safe: expected a qualified struct or function in Opaque, got "
+                           (p/code-source name)))))
+  (library/check-interface modules scope opaque))
+
+;;; Check the modules in Scope against the strict Safe Coil library policy.
+(define pass
+        (check safe.ownership (reads (Surface one Modules) (Scope many Module)) (at checked))
+        (verify Surface Scope `()))
+
+;;; Also hide the platform's own resource representations and private helpers.
+(define with-opaque
+        (check safe.ownership
+               (reads (Surface one Modules) (Scope many Module) (Opaque many Name))
+               (at checked))
+        (verify Surface Scope Opaque))

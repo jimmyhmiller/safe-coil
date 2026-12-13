@@ -180,7 +180,12 @@ WEAKENINGS = [
 n = sys.argv[1] if len(sys.argv) > 1 else "600"
 only = sys.argv[2:]
 missed = []
-with tempfile.TemporaryDirectory(prefix="safe-teeth-") as root:
+with tempfile.TemporaryDirectory(prefix="safe-teeth-") as workspace:
+    # Keep the manifest's sibling dependency valid in this private copy.
+    root = os.path.join(workspace, "safe-coil")
+    os.mkdir(root)
+    os.symlink(os.path.join(os.path.dirname(source), "meta-meta-coil"),
+               os.path.join(workspace, "meta-meta-coil"), target_is_directory=True)
     for name in ["tests", "src", "model", "examples"]:
         shutil.copytree(os.path.join(source, name), os.path.join(root, name))
     shutil.copyfile(os.path.join(source, "Coil.toml"), os.path.join(root, "Coil.toml"))
