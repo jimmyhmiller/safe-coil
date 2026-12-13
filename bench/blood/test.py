@@ -43,6 +43,10 @@ def main():
     run("boundary.py")
     for tool in tools:
         name = "c" + tool
+        # Exercise the ordinary policy alongside strict in a debug check.
+        # The build has already enforced strict at its own settings.
+        subprocess.run([os.environ.get("COIL", "coil"), "check", f"src/{name}.coil",
+                        "--use", "safe.check"], check=True, cwd=HERE)
         files = ["--bin", args.bin.resolve() / name, "--reference", verify(args.reference.resolve(), tool)]
         extra = []
         if tool == "awk":

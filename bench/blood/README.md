@@ -70,9 +70,12 @@ Any [Safe Coil application](../../README.md#using-the-library) can import
 these modules as source dependencies.
 
 The library's native code and `unsafe` blocks, the compiler, the runtime
-and linked libraries remain trusted. The build also checks each entry point
-with `safe.check`. [Boundary tests](tests/boundary.py) cover application
-modules, former adapter names, private fields and raw calls.
+and linked libraries remain trusted. `build.py` requests `safe.strict`
+explicitly. Coil combines this with the manifest setting in a single pass.
+Strict checks ownership and borrowing in the library too. `test.py` also
+checks each selected entry point with `safe.check` enabled in a debug build.
+[Boundary tests](tests/boundary.py) cover application modules, former
+adapter names, private fields and raw calls.
 
 ```sh
 python3 -B reference.py

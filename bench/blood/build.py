@@ -32,12 +32,11 @@ def build(args, directory, tool):
     compiler = Path(args.compiler)
     version = subprocess.check_output([compiler, "--version"], text=True).strip()
     driver = sha(compiler)
-    print(f"Checking {source}", flush=True)
-    subprocess.run([args.compiler, "check", source, "--use", "safe.check"],
-                   check=True, cwd=HERE)
-    # The package applies safe.strict for every build, including a
-    # direct invocation of coil without this script.
-    flags = []
+    print(f"Building {source} with safe.strict", flush=True)
+    # Strict runs the ownership and borrowing rules and restricts unsafe
+    # blocks and private library access. Coil deduplicates this explicit
+    # request with the one in Coil.toml.
+    flags = ["--use", "safe.strict"]
     if args.sanitize:
         flags += ["-O1", f"--sanitize={args.sanitize}"]
     else:

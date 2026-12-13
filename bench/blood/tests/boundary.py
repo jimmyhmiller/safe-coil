@@ -2,7 +2,9 @@
 """Exercise the checker used for the release builds, including its trust boundary."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parents[1]
@@ -30,9 +32,44 @@ def check(path, use=None, diagnostic=None, *, cwd=HERE):
         assert str(path.name) in report, report
 
 
+def check_build(root):
+    """The release wrapper enforces strict even without the manifest default."""
+    project = root / "bench/blood"
+    for package in (SAFE, SAFE / "optional/compression", HERE):
+        local = root / package.relative_to(SAFE)
+        shutil.copytree(package / "src", local / "src")
+        shutil.copyfile(package / "Coil.toml", local / "Coil.toml")
+    for script in ("reference.py", "build.py"):
+        shutil.copyfile(HERE / script, project / script)
+    manifest = project / "Coil.toml"
+    text = manifest.read_text()
+    assert text.count('use = ["safe.strict"]') == 1
+    manifest.write_text(text.replace('use = ["safe.strict"]', "use = []"))
+    source = project / "src/cfd.coil"
+    binary = root / "out/cfd"
+    stamp = binary.with_suffix(".build.json")
+    cmd = [sys.executable, "build.py", "--compiler", COIL, "--bin", str(binary.parent), "fd"]
+    probe = PROBE.replace("race.contract", "race.cfd")
+    source.write_text(probe.replace("BODY", "v"))
+    r = subprocess.run(cmd, cwd=project, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    subprocess.run([binary], check=True, timeout=10)
+    published = binary.read_bytes(), stamp.read_bytes()
+    for body, reason in [("(unsafe v)", "this module may not vouch"),
+                         ("(primitive/load q)", "load through a raw pointer")]:
+        source.write_text(probe.replace("BODY", body))
+        r = subprocess.run(cmd, cwd=project, capture_output=True, text=True, timeout=120)
+        report = r.stdout + r.stderr
+        assert r.returncode and any(line.startswith("error: safe:") and reason in line
+                                    for line in report.splitlines()), report
+        assert (binary.read_bytes(), stamp.read_bytes()) == published
+
+
 def main():
     count = 0
     with tempfile.TemporaryDirectory(prefix="race-boundary-") as d:
+        check_build(Path(d) / "release")
+        count += 3
         path = Path(d) / "contract.coil"
         for body in ["(unsafe 1)", "(unsafe v)", "(unsafe (primitive/load q))",
                      "(do (unsafe v) 7)", "(if true (unsafe 7) v)"]:
