@@ -102,6 +102,9 @@
 (defstruct Cx
   [(locals (ArrayList Local))
    (loans (ArrayList Loan))
+   ;;; Loan lists are immutable. Share the empty one among the expressions
+   ;;; of this function that carry no loans.
+   (empty-loans Code)
    (targets (ArrayList Target))
    ;;; inside `(unsafe …)`
    (unsafe bool)
@@ -171,9 +174,7 @@
 (defn literal? [(node Code)] (-> bool)
   (not (or (primitive/code-list? node) (primitive/code-sym? node) (primitive/code-vector? node))))
 
-(defn no-loans [] (-> Code) (primitive/code-list-done (primitive/code-list-new)))
-
-(defn fresh [] (-> Res) (Res :loans (no-loans) :fresh true))
+(defn fresh [(cx (ref Cx))] (-> Res) (Res :loans (.empty-loans cx) :fresh true))
 
 (defn carrying [(loans Code)] (-> Res) (Res :loans loans :fresh false))
 
@@ -905,7 +906,7 @@
         ; a trait object is an exclusive reference: naming one lends it again
         (use-place (mut cx) node q (WExcl))
     (match want
-      (WDiscard [] (fresh))
+      (WDiscard [] (fresh cx))
       (WValue []
         (do (if (owner-type? cx content)
                 (check-write! cx node q "moved")
@@ -915,7 +916,7 @@
                 ; one copied from anywhere else is tied to where it was
                 (Res :loans (if (head-is? q "loc") (loans-of cx (primitive/code-int (get q 1))) (shared-loan q))
                      :fresh true)
-                (fresh))))
+                (fresh cx))))
       (WShared []
         (do (check-read! cx node q)
             (carrying (shared-loan q))))
@@ -935,7 +936,7 @@
   (match want
     (WDiscard [] r)
     ; a view keeps the loans of what it was made from
-    (WValue [] (if (view-type? cx (pointee (type-of node))) (Res :loans (.loans r) :fresh true) (fresh)))
+    (WValue [] (if (view-type? cx (pointee (type-of node))) (Res :loans (.loans r) :fresh true) (fresh cx)))
     (WBind [_] r)
     (_ (if (.fresh r) (borrow-value cx (pointee (type-of node)) r) r))))
 
@@ -946,10 +947,10 @@
 
 (defn eval-seq [(cx (mut Cx)) (forms Code) (from i64) (want Want)] (-> Res)
   (let [n (len forms)
-        (mut out) (fresh)]
+        (mut out) (fresh cx)]
     (for [i from n]
       (set! out (eval (mut cx) (get forms i) (if (= i (- n 1)) want (WDiscard)))))
-    (if (<= n from) (fresh) out)))
+    (if (<= n from) (fresh cx) out)))
 
 ;;; Evaluate every element of E from FROM on as a value, for a form whose own
 ;;; meaning the rules do not cover: its parts are still checked.
@@ -958,7 +959,7 @@
     (let [part (get e i)]
       (unless (primitive/code-keyword? part)
         (eval (mut cx) part (WValue)))))
-  (fresh))
+  (fresh cx))
 
 (defn eval-let [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (let [binds (get e 1)
@@ -1049,8 +1050,8 @@
                      (do (check-read! cx scrutinee (get q 0))
                          (if writable (excl-loan (get q 0)) (shared-loan (get q 0))))
                    lends (.loans (eval (mut cx) scrutinee (if writable (WExcl) (WShared))))
-                   :else (do (eval (mut cx) scrutinee (WValue)) (no-loans)))
-        (mut out) (fresh)
+                   :else (do (eval (mut cx) scrutinee (WValue)) (.empty-loans cx)))
+        (mut out) (fresh cx)
         (mut first) true]
     (for [i 2 (len e)]
       (let [arm (get e i)
@@ -1083,7 +1084,7 @@
 (defn push-target! [(cx (mut Cx)) (label Code) (is-loop bool) (want Want)] (-> i64)
   (push! (mut (.targets cx))
          (Target :label label :is-loop is-loop :depth (len (.locals cx)) :want want
-                 :loans (no-loans) :fresh true))
+                 :loans (.empty-loans cx) :fresh true))
   0)
 
 (defn pop-target! [(cx (mut Cx))] (-> Res)
@@ -1123,7 +1124,7 @@
         at (if labelled 2 1)
         i (find-target cx labelled label)]
     (if (< i 0)
-        (do (fail! e "safe: this break leaves to nothing the rules know") (fresh))
+        (do (fail! e "safe: this break leaves to nothing the rules know") (fresh cx))
         (let [t (get (.targets cx) i)]
           (when (> (len e) at)
             (let [r (eval (mut cx) (get e at) (.want t))
@@ -1138,22 +1139,22 @@
                     (Target :label (.label t) :is-loop (.is-loop t) :depth (.depth t) :want (.want t)
                             :loans (union (.loans t) carried)
                             :fresh (and (.fresh t) (.fresh r))))))
-          (fresh)))))
+          (fresh cx)))))
 
 (defn eval-field [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (let [base (field-base e)]
     (if (and (raw-held? (type-of base)) (not (trusted-base? (mut cx) base)))
         (do (need-unsafe! cx e "a field behind a raw pointer")
             (eval (mut cx) base (WValue))
-            (fresh))
+            (fresh cx))
         (let [q (place-of (mut cx) e)]
           (if (= (len q) 1)
               (use-place (mut cx) e (get q 0) want)
               ; a field of a value that is no place: of what a call returned
               (let [r (eval (mut cx) base (WShared))]
                 (match want
-                  (WDiscard [] (fresh))
-                  (WValue [] (fresh))
+                  (WDiscard [] (fresh cx))
+                  (WValue [] (fresh cx))
                   (WBind [mutable]
                     ; a `let` copies plain data: a number, or a struct of plain data
                     (let [t (type-of e) content (pointee t)]
@@ -1161,7 +1162,7 @@
                               (and (copy-type? cx content 0)
                                    (not (view-type? cx content))
                                    (not (raw-in? cx content 0 true))))
-                          (fresh)
+                          (fresh cx)
                           r)))
                   (_ r))))))))
 
@@ -1218,7 +1219,7 @@
         (fail! (get e 2) "safe: a view local is given only a view of what it already borrows; this one borrows what the local does not")))
     (let [q (place-of (mut cx) (get e 1))]
       (when (= (len q) 1) (check-write! cx e (get q 0) "written")))
-    (fresh)))
+    (fresh cx)))
 
 (defn eval-store-place [(cx (mut Cx)) (e Code)] (-> Res)
   (let [target (get e 1)]
@@ -1240,14 +1241,14 @@
           (if (= (len q) 1)
               (check-write! cx e (get q 0) "written")
               (do (eval (mut cx) target (WExcl)) 0))))
-    (fresh)))
+    (fresh cx)))
 
 (defn eval-load [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
   (let [source (get e 1)]
     (if (and (through-raw? source (type-of e)) (not (trusted-field? (mut cx) source)))
         (do (need-unsafe! cx e "a load through a raw pointer")
             (eval (mut cx) source (WValue))
-            (fresh))
+            (fresh cx))
         (do
           ; a load copies what it reads, which for an owner is a second owner of
           ; the same thing: the compiler does not see it as a move
@@ -1256,13 +1257,13 @@
           (let [q (place-of (mut cx) source)]
             (if (= (len q) 1)
                 (use-place (mut cx) e (get q 0) (WValue))
-                (do (eval (mut cx) source (WShared)) (fresh))))))))
+                (do (eval (mut cx) source (WShared)) (fresh cx))))))))
 
 (defn eval-cast [(cx (mut Cx)) (e Code)] (-> Res)
   (when (ref-type? (type-of e))
     (need-unsafe! cx e "a reference made by a cast"))
   (eval (mut cx) (get e 2) (WValue))
-  (fresh))
+  (fresh cx))
 
 ;;; Types as a function's declaration to another unit spells them. Like
 ;;; annotations, they come from the declaration, even for generated code.
@@ -1516,7 +1517,7 @@
         ; and how many of them come before the argument being looked at
         (mut before) 0
         loans (len (.loans cx))
-        (mut all) (no-loans)
+        (mut all) (.empty-loans cx)
         ; A method's module is the one that declares the type it is for (none for
         ; a slice). A method of a trait declared in checked code is implemented
         ; in checked code: Coil's own modules cannot name such a trait.
@@ -1536,20 +1537,19 @@
         ; the loans each argument holds while the call runs
         (mut each) (ArrayList::new [Code] (meta/expansion-allocator))]
     (for [i 1 (len e)]
-      (let [arg (get e i)]
-        (when (type-arguments? arg (get types (- i 1)))
+      (let [arg (get e i)
+            t (get types (- i 1))]
+        ; A keyword used as a value has a checked type. Only an argument
+        ; label lacks one, as in a call written with named arguments.
+        (when (and (primitive/code-keyword? arg) (symbol-is? t "unknown-type"))
+          (set! positional false))
+        (when (type-arguments? arg t)
+          (set! skipped (+ skipped 1))
           (for [j 0 (len arg)]
             (when (and (< j (len own-tparams)) (name-in? (get own-tparams j) drop-params)
                        (linear? (generics-of cx) (written-type (get arg j)) `()))
               (fail! arg (text3 "safe: a linear type is given to `" (meta/source (get own-tparams j))
                                 "`, which the callee may drop (it is bounded Droppable)")))))))
-    (for [i 1 (len e)]
-      ; A keyword used as a value has a checked type. Only an argument
-      ; label lacks one, as in a call written with named arguments.
-      (when (and (primitive/code-keyword? (get e i))
-                 (symbol-is? (get types (- i 1)) "unknown-type"))
-        (set! positional false))
-      (when (type-arguments? (get e i) (get types (- i 1))) (set! skipped (+ skipped 1))))
     (let [; `(+ a b c)` is the two-parameter method folded over its arguments:
           ; every argument past the first is taken as the second parameter is
           folded (and positional
@@ -1642,11 +1642,11 @@
       (cond (dyn-value-of? e t) (carrying all)
             (ref-type? t)
               (match want
-                (WValue [] (fresh))
+                (WValue [] (fresh cx))
                 (_ (carrying all)))
             ; a view is a value of its own that keeps what it was made from lent
             view (Res :loans all :fresh true)
-            :else (fresh)))))
+            :else (fresh cx)))))
 
 ;;; Arithmetic primitives, after stripping a possible module alias. A
 ;;; function with the same name has a declaration and never reaches here.
@@ -1686,7 +1686,7 @@
 ;;; declaration is not known. What it returns may borrow from any of them.
 (defn eval-dyn-call [(cx (mut Cx)) (e Code) (types (ref (ArrayList Code))) (want Want)] (-> Res)
   (let [loans (len (.loans cx))
-        (mut borrowed) (no-loans)]
+        (mut borrowed) (.empty-loans cx)]
     (for [i 1 (len e)]
       (let [arg (get e i)]
         (unless (or (primitive/code-keyword? arg) (type-arguments? arg (get types (- i 1))))
@@ -1703,9 +1703,9 @@
           view (view-type? cx t)]
       (if (or (ref-type? t) view)
           (match want
-            (WValue [] (if view (Res :loans borrowed :fresh true) (fresh)))
+            (WValue [] (if view (Res :loans borrowed :fresh true) (fresh cx)))
             (_ (carrying borrowed)))
-          (fresh)))))
+          (fresh cx)))))
 
 ;;; Call dispatch examines each argument's type. Keep those answers for
 ;;; the ownership checks that follow, including keyword and type positions.
@@ -1767,7 +1767,7 @@
   (let [t (pointee (type-of e))
         view (view-type? cx t)
         loans (len (.loans cx))
-        (mut all) (no-loans)]
+        (mut all) (.empty-loans cx)]
     (for [i 1 (len e)]
       (unless (primitive/code-keyword? (get e i))
         (guard-raw-flow! cx e (get e i))
@@ -1780,7 +1780,7 @@
             (set! all (union all (.loans r)))))))
     (drop-loans-to! (mut cx) loans)
     (when view (refuse-copied-exclusive! cx e t all))
-    (if view (Res :loans all :fresh true) (fresh))))
+    (if view (Res :loans all :fresh true) (fresh cx))))
 
 ;;; A form headed by a name the compiler resolves to something.
 (defn eval-resolved [(cx (mut Cx)) (e Code) (want Want)] (-> Res)
@@ -1822,12 +1822,12 @@
   (let [head (get e 0)
         name (base-name head)]
     (cond (arithmetic? name) (eval-parts (mut cx) e 1)
-          (or (= name "sizeof") (= name "alignof") (= name "offsetof")) (fresh)
+          (or (= name "sizeof") (= name "alignof") (= name "offsetof")) (fresh cx)
           (= name "zeroed")
             (do (unless (and (copy-type? cx (pointee (type-of e)) 0)
                              (not (raw-in? cx (pointee (type-of e)) 0 true)))
                   (need-unsafe! cx e "a zeroed owner or raw pointer"))
-                (fresh))
+                (fresh cx))
           :else
             (do (need-unsafe! cx e (text3 "`" (meta/source head) "`, which the rules do not cover,"))
                 (eval-parts (mut cx) e 1)))))
@@ -1853,16 +1853,16 @@
           (= name "loop") (eval-loop (mut cx) e (join-want cx e want))
           (= name "block*") (eval-block (mut cx) e (join-want cx e want))
           (= name "break") (eval-break (mut cx) e)
-          (= name "continue") (fresh)
+          (= name "continue") (fresh cx)
           (or (= name "and") (= name "or") (= name "not")) (eval-parts (mut cx) e 1)
           (= name "mut") (eval-mut (mut cx) e)
           (field-form? e) (eval-field (mut cx) e want)
           (and (= (len e) 3) (or (= base "set!") (= base "store!"))) (eval-store (mut cx) e)
           (and (= (len e) 2) (= base "load")) (eval-load (mut cx) e want)
           (and (= (len e) 3) (= base "cast")) (eval-cast (mut cx) e)
-          (or (= name "quote") (= name "quasiquote")) (fresh)
+          (or (= name "quote") (= name "quasiquote")) (fresh cx)
           ; a function's address is plain data; calling through it needs `unsafe`
-          (= base "fnptr-of") (fresh)
+          (= base "fnptr-of") (fresh cx)
           ; a function literal captures nothing: its body is a function of its own,
           ; and its value is a function pointer, which only `unsafe` code can call
           (or (= name "fn*") (= name "fn"))
@@ -1877,7 +1877,7 @@
                             (check-function! (mut (.declarations cx)) (.user cx) typed 2 (.tparams cx) `() (.closures cx) (.droppable cx))
                             (fail! e "safe: the types of this function's parameters are not known")))
                     :else (fail! e "safe: this function form is not covered by the rules"))
-              (fresh))
+              (fresh cx))
           :else (eval-resolved (mut cx) e want))))
 
 ;;; `(fn* [x…] BODY…)` with the types its function-pointer type gives it:
@@ -1921,16 +1921,16 @@
               (let [q (place-of (mut cx) e)]
                 (if (= (len q) 1)
                     (use-place (mut cx) e (get q 0) want)
-                    (fresh)))
-              (fresh))
+                    (fresh cx)))
+              (fresh cx))
         (primitive/code-vector? e)
           ; a vector the compiler gave no type is a list of type arguments
           (if (symbol-is? (type-of e) "unknown-type")
-              (fresh)
+              (fresh cx)
               (do (need-unsafe! cx e "an array")
                   (eval-parts (mut cx) e 0)))
-        (not (primitive/code-list? e)) (fresh)
-        (= (len e) 0) (fresh)
+        (not (primitive/code-list? e)) (fresh cx)
+        (= (len e) 0) (fresh cx)
         (expanded-by? e "safe.core.unsafe")
           (let [before (.unsafe cx)]
             (set! (.unsafe cx) true)
@@ -1938,7 +1938,7 @@
               (set! (.unsafe cx) before)
               r))
         (reads-after-scope? cx e want)
-          (do (eval-list (mut cx) e (WShared)) (fresh))
+          (do (eval-list (mut cx) e (WShared)) (fresh cx))
         :else (use-value cx e (eval-list (mut cx) e want) want)))
 
 ;;; ---- functions -------------------------------------------------------------------
@@ -2282,6 +2282,7 @@
         (mut named) (ArrayList::new [i64] a)
         (mut cx) (Cx :locals (ArrayList::new [Local] a)
                      :loans (ArrayList::new [Loan] a)
+                     :empty-loans `()
                      :targets (ArrayList::new [Target] a)
                      :unsafe false
                      :serial 0
@@ -2797,6 +2798,7 @@
   (let [a (meta/expansion-allocator)]
     (Cx :locals (ArrayList::new [Local] a)
         :loans (ArrayList::new [Loan] a)
+        :empty-loans `()
         :targets (ArrayList::new [Target] a)
         :unsafe false
         :serial 0
