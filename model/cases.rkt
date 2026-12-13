@@ -236,6 +236,21 @@
     (accept "an element of a pool is given a new value"
      ,(prog '() '(let ([p (pool-new (box int))])
                    (let ([h (insert p (box 1))]) (seq (set! (at p h) (box 2)) (* (at p h)))))))
+    (reject "writing an element cannot replace a moved pool field"
+     ,(prog '((struct Pools () ((a (pool int)) (b (pool int)))))
+            '(let ([p (new (Pools) (pool-new int) (pool-new int))])
+               (let ([h (insert (: p a) 3)])
+                 (let ([a (: p a)]) (set! (at (: p a) h) 4))))))
+    (accept "writing an element after putting the pool back"
+     ,(prog '((struct Pools () ((a (pool int)) (b (pool int)))))
+            '(let ([p (new (Pools) (pool-new int) (pool-new int))])
+               (let ([h (insert (: p a) 3)])
+                 (let ([a (: p a)]) (seq (set! (: p a) a) (set! (at (: p a) h) 4)))))))
+    (accept "writing an element while the other pool is moved out"
+     ,(prog '((struct Pools () ((a (pool int)) (b (pool int)))))
+            '(let ([p (new (Pools) (pool-new int) (pool-new int))])
+               (let ([h (insert (: p a) 3)])
+                 (let ([b (: p b)]) (set! (at (: p a) h) 4))))))
     (reject "an owner is not moved out through a reference that is no parameter: nothing gives it back"
      ,(prog '() '(let ([i 2]) (while i (seq (with mut g1 v (seq (* v) unit)) (set! i (+ i -1)))))))
     (accept "a variable made with nothing in it is filled through an out parameter"
@@ -917,6 +932,19 @@
     ;; ================================================== raw memory
     (accept "a raw pointer is plain data in safe code"
      ,(prog '() '(let ([a 1]) (let ([q (addr a)]) (let ([b (box q)]) a)))))
+    (reject "finding an address reads the box moved out of a field"
+     ,(prog '() '(let ([p (new (Pair) (box 1) (box 2))])
+                   (let ([b (: p b)]) (seq (addr (* (: p b))) unit)))))
+    (reject "taking an address cannot borrow a field possibly moved out"
+     ,(prog '() '(let ([p (new (Pair) (box 1) (box 2))])
+                   (seq (if0 0 (seq (: p b) unit) unit) (seq (addr (: p b)) unit)))))
+    (reject "taking an address conflicts with a live exclusive loan"
+     ,(prog '() '(let ([b (box 1)])
+                   (let ([r (mut b)]) (seq (addr (* b)) (* (* r)))))))
+    (accept "an address through the remaining field leaves no loan behind"
+     ,(prog '() '(let ([p (new (Pair) (box 1) (box 2))])
+                   (let ([b (: p b)])
+                     (let ([q (addr (* (: p a)))]) (seq (set! (: p a) b) (seq q unit)))))))
     (accept-unsafe "a raw pointer is followed inside unsafe"
      ,(prog '() '(let ([a 1]) (let ([q (addr a)]) (seq (unsafe (store q 5)) (unsafe (load q)))))))
     (accept-unsafe "raw allocation, freed by hand"

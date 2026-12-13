@@ -776,12 +776,13 @@ program wrongly accepted. A separate mutation removes the diagnostic at a
 `par` call. The generated worker still rejects the dropped linear result,
 so that test requires both diagnostics on the unmodified checker.
 
-The model suite now contains 258 hand-written cases. In a completed
+The model suite now contains 265 hand-written cases, including checks for
+taking an address and writing a pool element after a partial move. In a completed
 development run with 256 cases and 4,000 random programs (seed 7), the
 translator wrote 3,447 as Coil and set aside 809. The compiler refused
 1,079 ordinary cases. The report counted three reborrow cases separately.
-The remaining 2,365 gave the following results. This run preceded the last
-two model cases and the generic ownership changes in
+The remaining 2,365 gave the following results. This run preceded the latest
+model cases and the generic ownership changes in
 [Coil c47509db24a5](https://github.com/jimmyhmiller/coil/commit/c47509db24a5).
 
 | Model | Checker | Programs |

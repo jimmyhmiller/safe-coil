@@ -671,14 +671,17 @@
 ;; can the place p be assigned? Its variable and every part above it must be
 ;; there; p itself, or parts of it, may have been moved.
 (define (assignable? Γ p)
-  ;; an element of a pool is never moved out: its pool must be there
-  (match-define (cons x π) (or (path-of p) (reach-of p)))
-  (match (state-of Γ x)
-    ['live #t]
-    [(or 'moved 'maybe) (or (null? π) (mutant? 'set-inside-moved))]
-    [`(gone ,πs ,_) (or (mutant? 'set-inside-moved)
-                         (not (for/or ([g πs]) (and (list-prefix? g π) (not (equal? g π))))))]
-    [#f #f]))
+  (match (path-of p)
+    ;; An element has no move path of its own. Finding it reads the pool.
+    ;; A write to the element cannot reinitialize a missing pool field.
+    [#f (available? Γ p)]
+    [(cons x π)
+     (match (state-of Γ x)
+       ['live #t]
+       [(or 'moved 'maybe) (or (null? π) (mutant? 'set-inside-moved))]
+       [`(gone ,πs ,_) (or (mutant? 'set-inside-moved)
+                            (not (for/or ([g πs]) (and (list-prefix? g π) (not (equal? g π))))))]
+       [#f #f])]))
 (define (mark-moved Γ p)
   (match-define (cons x π) (path-of p))
   (if (or (mutant? 'no-moves) (and (pair? π) (mutant? 'part-unmarked)))
@@ -1313,7 +1316,10 @@
    -------------------------------------------- "unsafe"
    (chk Σ Γ Λ (unsafe e) τ L Γ_1)]
 
-  [(where σ ,(place-type (term Σ) (term Γ) (term p)))
+  ;; Coil forms a raw address by casting a shared borrow. Reading the
+  ;; place to find its address requires that borrow, even inside unsafe.
+  ;; The pointer itself carries no loan after the cast.
+  [(chk Σ Γ Λ (ref p) (ref σ) L Γ)
    -------------------------------------------- "addr"
    (chk Σ Γ Λ (addr p) (ptr σ) () Γ)]
 
