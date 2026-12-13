@@ -5,6 +5,7 @@
 (export strict-check)
 
 (import "safe.checking" :as checking)
+(import "coil.phase" :as phase)
 (import "coil.meta" :as meta)
 (import "coil.path" :as path)
 (import "coil.primitive" :as p)
@@ -102,4 +103,4 @@
                                                   safe.fn.place-of
                                                   safe.fn.place-of-mut))))
 
-(checker strict-check)
+(checker strict-check :modules (phase/OwnModules))

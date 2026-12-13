@@ -52,6 +52,38 @@ def manifest(directory, codecs):
         + '\n[metaprograms]\nuse = ["safe.strict"]\n')
 
 
+def borrowed_results(directory):
+    # The two imports export the same name and signature. Each result
+    # keeps a different argument lent, even after a call to the other.
+    for module, result in (("left", "x"), ("right", "y")):
+        (directory / "src" / f"{module}.coil").write_text(f"""(module client.{module})
+(export pick)
+(import "safe.core" :as core)
+(defn pick :safe/borrows "{result}" [(x (ref i64)) (y (ref i64))] (-> (ref i64)) {result})
+""")
+    probe = directory / "src/borrows.coil"
+    for first, second in (("left", "right"), ("right", "left")):
+        free = {"left": "y", "right": "x"}
+        for valid in (True, False):
+            write = free[second if valid else first]
+            probe.write_text(f"""(module client.borrows)
+(import "coil.primitive" :use [load])
+(import "client.{first}" :as a)
+(import "client.{second}" :as b)
+(defn main [] (-> i64)
+  (let [(mut x) 1 (mut y) 2]
+    (let [r (a/pick x y)] (set! {free[first]} 7) (load r))
+    (let [s (b/pick x y)] (set! {write} 9) (load s))))
+""")
+            r = run(directory, COIL, "check", probe, success=valid)
+            if not valid:
+                report = r.stdout + r.stderr
+                if (r.returncode != 1 or b"error: safe: this is written while it is lent" not in report
+                        or f"(set! {write} 9)".encode() not in report):
+                    raise SystemExit(f"wrong borrowing result for {second}.pick {report!r}")
+    print("qualified borrowing contracts passed in both call orders", flush=True)
+
+
 def build(directory, name, mode):
     args = ["--release"] if mode == "release" else ["-O1", "--sanitize=" + mode]
     env = os.environ.copy()
@@ -115,6 +147,11 @@ def main():
     args = parser.parse_args()
     if any(mode not in MODES for mode in args.modes):
         parser.error(f"expected one or more of {MODES}")
+    with tempfile.TemporaryDirectory(prefix="safe-borrows-") as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        manifest(root, codecs=False)
+        borrowed_results(root)
     with tempfile.TemporaryDirectory(prefix="safe-library-") as tmp:
         root = Path(tmp)
         shutil.copytree(ROOT / "tests/library", root / "src")

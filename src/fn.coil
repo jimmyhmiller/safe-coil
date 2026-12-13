@@ -262,7 +262,7 @@
 
 (defn head-named? [(f Code) (text String)] (-> bool)
   (and (primitive/code-list? f) (> (len f) 0) (primitive/code-sym? (get f 0))
-       (= (meta/source (get f 0)) text)))
+       (= (primitive/code-sym (get f 0)) text)))
 
 (defn marker? [(f Code)] (-> bool)
   (and (head-named? f "closure-site") (>= (len f) 4) (primitive/code-vector? (get f 1))
@@ -487,7 +487,9 @@
                     (mut kids) (primitive/code-list-new)]
                 (for k (iter f) (push! (mut kids) (rewrite k inner module (mut made))))
                 (let [out (primitive/code-list-like f `(~@kids))]
-                  (if (> (len (some-recorded out)) 0) (give-some out module made) out)))
+                  (match (definition-result out)
+                    (Some [r] (if (recorded-result? r) (give-some out (get r 1) module made) out))
+                    (None [] out))))
               f)
         :else f))
 
@@ -505,12 +507,24 @@
 ;;; whose `(Asked …)` is not yet a lambda's type? A module whose only lambda is
 ;;; missing still has its `(some …)` asked for, and refused.
 (defn asks-some? [(f Code)] (-> bool)
-  (or (some-asked? f) (> (len (some-recorded f)) 0)
+  (or (pending-result? f)
       (and (primitive/code-list? f)
            (block :found
              (for k (iter f)
-               (when (or (some-asked? k) (> (len (some-recorded k)) 0)) (return-from :found true)))
+               (when (pending-result? k) (return-from :found true)))
              false))))
+
+(defn pending-result? [(f Code)] (-> bool)
+  (match (definition-result f)
+    (Some [r] (or (some-result? r) (recorded-result? r)))
+    (None [] false)))
+
+;;; Most forms have no result. Inspect those without building any syntax.
+(defn definition-result [(f Code)] (-> (Option Code))
+  (let [at (if (head-named? f "defn*") (arrow-at f) -1)]
+    (if (and (> at 0) (= (len (get f at)) 2))
+        (Some (get (get f at) 1))
+        (None [Code]))))
 
 ;;; The index of the `(-> R)` of the definition F, or -1.
 (defn arrow-at [(f Code)] (-> i64)
@@ -521,10 +535,17 @@
 
 ;;; Is F a definition whose result is written `(some TRAIT ARG…)`?
 (defn some-asked? [(f Code)] (-> bool)
-  (and (head-named? f "defn*")
-       (let [at (arrow-at f)]
-         (and (> at 0) (= (len (get f at)) 2) (head-named? (get (get f at) 1) "some")
-              (> (len (get (get f at) 1)) 1)))))
+  (match (definition-result f)
+    (Some [r] (some-result? r))
+    (None [] false)))
+
+(defn some-result? [(r Code)] (-> bool)
+  (and (head-named? r "some") (> (len r) 1)))
+
+;;; The Asked this transform wrote, identified by the template's binding.
+(defn recorded-result? [(r Code)] (-> bool)
+  (and (primitive/code-list? r) (= (len r) 2) (primitive/code-sym? (get r 0))
+       (primitive/free-identifier=? (get r 0) `Asked)))
 
 ;;; F with its result `(Asked TRAIT-view ARG…)`; its lambdas are made once its
 ;;; body checks.
@@ -542,18 +563,6 @@
              (if (= i at) (primitive/code-list-like arrow `(~(get arrow 0) ~result)) (get f i))))
     (primitive/code-list-like f `(~@parts))))
 
-;;; The view the definition F asked for, `(V)` of a result `(Asked V)`, or `()`.
-(defn some-recorded [(f Code)] (-> Code)
-  (let [at (if (head-named? f "defn*") (arrow-at f) -1)]
-    (if (and (> at 0) (= (len (get f at)) 2))
-        (let [r (get (get f at) 1)]
-          ;; the Asked this transform wrote: its own template's identifier
-          (if (and (primitive/code-list? r) (= (len r) 2) (primitive/code-sym? (get r 0))
-                   (primitive/free-identifier=? (get r 0) `Asked))
-              `(~(get r 1))
-              `()))
-        `())))
-
 ;;; The qualified name of the type the head of T, a type, names.
 (defn type-head-name [(t Code)] (-> Code)
   (match (primitive/code-decl (if (primitive/code-list? t) (get t 0) t))
@@ -569,7 +578,7 @@
 
 ;;; The definition F, whose lambdas are made, with its result the type of the
 ;;; lambda it ends with, which implements the trait `:safe/some` names.
-(defn give-some [(f Code) (module Code) (made (ref Made))] (-> Code)
+(defn give-some [(f Code) (asked Code) (module Code) (made (ref Made))] (-> Code)
   (let [at (arrow-at f)
         tail (tail-of (get f (- (len f) 1)))
         made-as (block :found
@@ -580,8 +589,7 @@
     (if (= (len made-as) 0)
         (do (primitive/report f "safe: (some TRAIT) is the type of the lambda a function ends with, and this one ends with something else")
             f)
-        (let [asked (get (some-recorded f) 0)
-              same (and (primitive/code-sym? (type-head-name asked))
+        (let [same (and (primitive/code-sym? (type-head-name asked))
                         (primitive/code-eq (type-head-name asked) (type-head-name (get made-as 1))))
               name (get tail 0)
               result (if (and (> (len tail) 1) (primitive/code-vector? (get tail 1)))
@@ -609,14 +617,16 @@
 ;;; made in the order they are written; the names of their types count up from
 ;;; how many that module already has.
 (defn closures [(modules Code)] (-> Code)
-  (let [(mut out) (primitive/code-list-new)]
+  (let [(mut out) (primitive/code-list-new)
+        (mut changed) false]
     (for m (iter modules)
       (if (or (has-marker? m) (asks-some? m))
           (let [(mut made) (Made :defs `() :count (lambdas-in m) :traits `())
                 r (rewrite m `() m (mut made))]
+            (set! changed true)
             (push! (mut out) `(~@r ~@(.defs made))))
           (push! (mut out) m)))
-    `(~@out)))
+    (if changed (primitive/code-list-done (load out)) modules)))
 
 ;;; How many lambda types the module already has: forms `(defstruct X--lambdaN …)`.
 (defn lambdas-in [(m Code)] (-> i64)

@@ -7,9 +7,10 @@
 ; is the only one the program needs.
 (export safe-check)
 (import "safe.checking" :as checking)
+(import "coil.phase" :as phase)
 
 (defn safe-check [(modules Code)] (-> Code)
   (let [own (checking/own-modules modules)]
     (checking/check-modules modules own own)))
 
-(checker safe-check)
+(checker safe-check :modules (phase/OwnModules))
