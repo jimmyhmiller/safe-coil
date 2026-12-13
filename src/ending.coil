@@ -1,0 +1,12 @@
+;;; Collections implement this trait independently of the closures that
+;;; safe.end uses to consume them. Importing a collection alone therefore
+;;; needs no closure transform.
+(module safe.ending)
+(export Ending)
+
+;;; A collection that can be ended element by element: `take-next!` takes one
+;;; element out, None once there is none; `end-shell` ends the collection, which
+;;; holds nothing, and stops the program if it still does.
+(deftrait Ending [Self Item]
+  (take-next! [(c (mut Self))] (-> (Option Item)))
+  (end-shell [(c Self)] (-> void)))

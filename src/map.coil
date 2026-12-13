@@ -4,7 +4,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "safe.core" :use [unsafe outside? lend lend-mut stop Droppable])
-(import "safe.end" :use [Ending])
+(import "safe.ending" :use [Ending])
 
 ;;; One place in the table. `state` is 0 when it never held a pair, 1 while it
 ;;; holds one, 2 after its pair was removed. `key` and `value` hold values only

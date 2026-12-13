@@ -5,7 +5,7 @@
 (import "coil.alloc" :as alloc)
 (import "safe.core" :use [unsafe outside? lend lend-mut View Each EachMut SharedView CrossThread stop-index stop-range Droppable])
 (import "safe.alloc" :use [Alloc InArena Heap Arena ArenaRef room-in release-in])
-(import "safe.end" :use [Ending])
+(import "safe.ending" :use [Ending])
 
 ;;; A list of T, in memory from A (see safe.alloc). It owns its elements: they
 ;;; are freed with it. An index out of range stops the program. A list in an

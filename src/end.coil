@@ -6,15 +6,8 @@
 ;;;   (end-empty places)                  ; emptied by hand; stops if it is not
 (module safe.end)
 (export Ending Ends Ends-view Ends-own end-each end-empty)
-(import "safe.core" :use [unsafe])
+(import "safe.ending" :use [Ending] :reexport)
 (import "safe.fn" :use [deffn])
-
-;;; A collection that can be ended element by element: `take-next!` takes one
-;;; element out, None once there is none; `end-shell` ends the collection, which
-;;; holds nothing, and stops the program if it still does.
-(deftrait Ending [Self Item]
-  (take-next! [(c (mut Self))] (-> (Option Item)))
-  (end-shell [(c Self)] (-> void)))
 
 ;;; A closure that ends what it is given.
 (deffn Ends [T] [T] void)
