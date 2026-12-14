@@ -224,11 +224,11 @@
   (if (or (primitive/code-sym? t)
           (and (primitive/code-list? t) (> (len t) 0) (primitive/code-sym? (get t 0))))
       (primitive/code-type-shape t)
-      (primitive/UnknownShape)))
+      (primitive/TypeShape::UnknownShape)))
 
 (defn type-of [(node Code)] (-> Code)
   (match (primitive/type-of node)
-    (primitive/TypeIs [t] t)
+    (primitive/TypeAnswer::TypeIs [t] t)
     (_ `unknown-type)))
 
 (defn ref-type? [(t Code)] (-> bool)
@@ -285,8 +285,8 @@
 
 (defn has-drop? [(t Code)] (-> bool)
   (match (primitive/code-type-traits t)
-    (primitive/TraitsAre [names] (name-in? `coil.core.Drop names))
-    (primitive/TraitsUnknown [] true)))
+    (primitive/Traits::TraitsAre [names] (name-in? `coil.core.Drop names))
+    (primitive/Traits::TraitsUnknown [] true)))
 
 ;;; Is T a view: a struct its module marked with the trait `safe.core.View`? A
 ;;; view stands for the references it was made from. It is a local, an argument
@@ -298,8 +298,8 @@
        (not (head-is? t "array"))
        (not (symbol-is? t "unknown-type"))
        (match (primitive/code-type-traits t)
-         (primitive/TraitsAre [names] (name-in? `safe.core.View names))
-         (primitive/TraitsUnknown [] false))))
+         (primitive/Traits::TraitsAre [names] (name-in? `safe.core.View names))
+         (primitive/Traits::TraitsUnknown [] false))))
 
 ;;; Is T a view where CX is checked: a type marked View, or a type parameter of
 ;;; the function bounded by a closure trait. Such a parameter stands for a
@@ -315,39 +315,39 @@
 (defn cross-thread? [(t Code)] (-> bool)
   (and (declared-view? t)
        (match (primitive/code-type-traits t)
-         (primitive/TraitsAre [names] (name-in? `safe.core.CrossThread names))
-         (primitive/TraitsUnknown [] false))))
+         (primitive/Traits::TraitsAre [names] (name-in? `safe.core.CrossThread names))
+         (primitive/Traits::TraitsUnknown [] false))))
 
 (defn shared-view? [(t Code)] (-> bool)
   (and (declared-view? t)
        (match (primitive/code-type-traits t)
-         (primitive/TraitsAre [names] (name-in? `safe.core.SharedView names))
-         (primitive/TraitsUnknown [] false))))
+         (primitive/Traits::TraitsAre [names] (name-in? `safe.core.SharedView names))
+         (primitive/Traits::TraitsUnknown [] false))))
 
 (defn quiet-drop? [(t Code)] (-> bool)
   (and (declared-view? t)
        (match (primitive/code-type-traits t)
-         (primitive/TraitsAre [names] (name-in? `safe.core.QuietDrop names))
-         (primitive/TraitsUnknown [] false))))
+         (primitive/Traits::TraitsAre [names] (name-in? `safe.core.QuietDrop names))
+         (primitive/Traits::TraitsUnknown [] false))))
 
 ;;; Does every part of T satisfy PART? T is a struct or a sum; anything else is
 ;;; not known to.
 (defn copy-parts? [(cx (ref Cx)) (t Code) (depth i64)] (-> bool)
   (match (type-shape t)
-    (primitive/StructShape []
+    (primitive/TypeShape::StructShape []
       (block :all
         (for [i 0 (primitive/code-field-count t)]
           (unless (copy-type? cx (primitive/code-field-type t i) (+ depth 1))
             (return-from :all false)))
         true))
-    (primitive/SumShape []
+    (primitive/TypeShape::SumShape []
       (block :all
         (for [v 0 (primitive/code-variant-count t)]
           (for [i 0 (primitive/code-variant-fields t v)]
             (unless (copy-type? cx (primitive/code-variant-field-type t v i) (+ depth 1))
               (return-from :all false))))
         true))
-    (primitive/UnknownShape [] false)))
+    (primitive/TypeShape::UnknownShape [] false)))
 
 ;;; Do T's values own nothing, so that naming one copies it? A type parameter
 ;;; may stand for an owner. A type nested deeper than any real one is not
@@ -381,20 +381,20 @@
 
 (defn raw-parts? [(cx (ref Cx)) (t Code) (depth i64) (inside bool)] (-> bool)
   (match (type-shape t)
-    (primitive/StructShape []
+    (primitive/TypeShape::StructShape []
       (block :any
         (for [i 0 (primitive/code-field-count t)]
           (when (raw-in? cx (primitive/code-field-type t i) (+ depth 1) inside)
             (return-from :any true)))
         false))
-    (primitive/SumShape []
+    (primitive/TypeShape::SumShape []
       (block :any
         (for [v 0 (primitive/code-variant-count t)]
           (for [i 0 (primitive/code-variant-fields t v)]
             (when (raw-in? cx (primitive/code-variant-field-type t v i) (+ depth 1) inside)
               (return-from :any true))))
         false))
-    (primitive/UnknownShape [] true)))
+    (primitive/TypeShape::UnknownShape [] true)))
 
 ;;; Can a value of T hold raw memory, at any depth? Unknown types can, and an
 ;;; array counts: the library reads one without checking the index. Unless
@@ -431,7 +431,7 @@
 ;;; Has the struct type T a field that is itself raw memory?
 (defn struct-holds-raw? [(t Code)] (-> bool)
   (match (type-shape t)
-    (primitive/StructShape []
+    (primitive/TypeShape::StructShape []
       (block :any
         (for [i 0 (primitive/code-field-count t)]
           (when (raw-field? (primitive/code-field-type t i)) (return-from :any true)))
@@ -443,7 +443,7 @@
 (defn parameter-raw? [(cx (ref Cx)) (t Code)] (-> bool)
   (cond (primitive/code-sym? t)
           (cond (scalar-name? t) false
-                (match (type-shape t) (primitive/UnknownShape [] true) (_ false)) false
+                (match (type-shape t) (primitive/TypeShape::UnknownShape [] true) (_ false)) false
                 :else (raw-carrying? cx t 0))
         (raw-type? t) true
         (numeric-vector? t) false
@@ -799,7 +799,7 @@
 
 (defn expanded-by? [(node Code) (name String)] (-> bool)
   (match (primitive/code-macro-of node)
-    (primitive/ExpandedBy [q] (symbol-is? q name))
+    (primitive/Provenance::ExpandedBy [q] (symbol-is? q name))
     (_ false)))
 
 ;;; The library macros whose own code is taken on trust, as the library's
@@ -807,7 +807,7 @@
 ;;; wrote inside a use of one is checked as usual.
 (defn trusted? [(node Code)] (-> bool)
   (match (primitive/code-macro-of node)
-    (primitive/ExpandedBy [q]
+    (primitive/Provenance::ExpandedBy [q]
       (let [name (primitive/code-sym q)]
         (or (= name "coil.print.print") (= name "coil.print.println") (= name "coil.fmt.fmt")
             (= name "coil.panic.panic") (= name "coil.panic.unreachable")
@@ -1018,7 +1018,7 @@
   (block :found
     (unless (primitive/code-sym? (get arm 0)) (return-from :found `unknown-type))
     (match (type-shape sum)
-      (primitive/SumShape []
+      (primitive/TypeShape::SumShape []
         (for [v 0 (primitive/code-variant-count sum)]
           (when (and (symbol-is? (primitive/code-variant-name sum v) (base-name (get arm 0)))
                      (< field (primitive/code-variant-fields sum v)))
@@ -1273,7 +1273,7 @@
 (defn declared-params [(decl primitive/ProgramAnswer)] (-> Code)
   (block :found
     (match decl
-      (primitive/Answer [form]
+      (primitive/ProgramAnswer::Answer [form]
         (for [i 1 (len form)]
           (when (and (head-is? (get form i) "->") (primitive/code-vector? (get form (- i 1))))
             (let [(mut out) (primitive/code-list-new)]
@@ -1287,7 +1287,7 @@
 
 (defn declared-result [(decl primitive/ProgramAnswer)] (-> Code)
   (match decl
-    (primitive/Answer [form]
+    (primitive/ProgramAnswer::Answer [form]
       (let [arrow (arrow-index form)]
         (if (and (> arrow 0) (> (len (get form arrow)) 1)) (get (get form arrow) 1) `unknown)))
     (_ `unknown)))
@@ -1358,8 +1358,8 @@
 (defn in-arena? [(t Code)] (-> bool)
   (and (primitive/code-list? t)
        (match (primitive/code-type-traits t)
-         (primitive/TraitsAre [names] (name-in? `safe.alloc.InArena names))
-         (primitive/TraitsUnknown [] false))))
+         (primitive/Traits::TraitsAre [names] (name-in? `safe.alloc.InArena names))
+         (primitive/Traits::TraitsUnknown [] false))))
 
 ;;; Does a value of type T own nothing an arena would have to drop? Plain data,
 ;;; references, raw memory (its own module's), collections in an arena (whose
@@ -1382,19 +1382,19 @@
         :else
           (let [more `(~t ~@seen)]
             (match (type-shape t)
-              (primitive/StructShape []
+              (primitive/TypeShape::StructShape []
                 (block :all
                   (for [i 0 (primitive/code-field-count t)]
                     (unless (arena-safe? cx (primitive/code-field-type t i) more) (return-from :all false)))
                   true))
-              (primitive/SumShape []
+              (primitive/TypeShape::SumShape []
                 (block :all
                   (for [v 0 (primitive/code-variant-count t)]
                     (for [i 0 (primitive/code-variant-fields t v)]
                       (unless (arena-safe? cx (primitive/code-variant-field-type t v i) more)
                         (return-from :all false))))
                   true))
-              (primitive/UnknownShape [] false)))))
+              (primitive/TypeShape::UnknownShape [] false)))))
 
 ;;; E makes a collection in an arena: what it holds is never dropped, so it must
 ;;; own nothing outside the arena.
@@ -1406,8 +1406,8 @@
 ;;; Is T marked `safe.core.OneThread`: changed through a shared reference?
 (defn one-thread? [(t Code)] (-> bool)
   (match (primitive/code-type-traits t)
-    (primitive/TraitsAre [names] (name-in? `safe.core.OneThread names))
-    (primitive/TraitsUnknown [] false)))
+    (primitive/Traits::TraitsAre [names] (name-in? `safe.core.OneThread names))
+    (primitive/Traits::TraitsUnknown [] false)))
 
 ;;; Can a value of type T reach a OneThread value: is T one, or does a field, a
 ;;; variant's field or a type argument of T reach one? A type parameter may
@@ -1433,16 +1433,16 @@
                 (for [i 1 (len t)]
                   (when (reaches-one-thread? cx (get t i) more) (return-from :found true))))
               (match (type-shape t)
-                (primitive/StructShape []
+                (primitive/TypeShape::StructShape []
                   (for [i 0 (primitive/code-field-count t)]
                     (when (reaches-one-thread? cx (primitive/code-field-type t i) more)
                       (return-from :found true))))
-                (primitive/SumShape []
+                (primitive/TypeShape::SumShape []
                   (for [v 0 (primitive/code-variant-count t)]
                     (for [i 0 (primitive/code-variant-fields t v)]
                       (when (reaches-one-thread? cx (primitive/code-variant-field-type t v i) more)
                         (return-from :found true)))))
-                (primitive/UnknownShape [] 0))
+                (primitive/TypeShape::UnknownShape [] 0))
               false))))
 
 ;;; What `par` hands its other thread shares nothing that stays on one thread:
@@ -1507,11 +1507,11 @@
                  (module Code) (kind primitive/DeclKind) (name Code) (signature Code)] (-> Res)
   (let [facts (callee-info (mut (.declarations cx)) kind module name)
         params (match kind
-                 (primitive/MethodDecl []
+                 (primitive/DeclKind::MethodDecl []
                    (if (and (primitive/code-list? signature) (> (len signature) 0)) (get signature 0) `(unknown)))
                  (_ (.params facts)))
         result (match kind
-                 (primitive/MethodDecl []
+                 (primitive/DeclKind::MethodDecl []
                    (if (and (primitive/code-list? signature) (> (len signature) 1)) (get signature 1) `unknown))
                  (_ (.result facts)))
         (mut positional) true
@@ -1526,7 +1526,7 @@
         ; in checked code: Coil's own modules cannot name such a trait.
         external (not (or (checked-module? cx module)
                           (match kind
-                            (primitive/MethodDecl []
+                            (primitive/DeclKind::MethodDecl []
                               (and (primitive/code-list? signature) (> (len signature) 3)
                                    (checked-type? cx (get signature 3))))
                             (_ false))))
@@ -1559,7 +1559,7 @@
                       (not (head-is? params "unknown"))
                       (= (len params) 2)
                       (> (- (len e) 1 skipped) 2)
-                      (match kind (primitive/MethodDecl [] true) (_ false)))
+                      (match kind (primitive/DeclKind::MethodDecl [] true) (_ false)))
           params (if folded
                      (let [(mut spread) (primitive/code-list-new)]
                        (push! (mut spread) (get params 0))
@@ -1603,7 +1603,7 @@
                 (check-par-result! cx arg t))
               (when dynamic
                 (check-dyn-argument! arg param
-                                     (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                     (and (match kind (primitive/DeclKind::MethodDecl [] true) (_ false))
                                           (= (- i 1 before) 0)
                                           (self-param? param))))
               (when (and (> (len drop-params) 0) (linear-for-droppable? (generics-of cx) param t drop-params))
@@ -1793,28 +1793,28 @@
     (if (or (any-trait-object? types)
             ; A method through a trait object has no static declaration.
             (and (> (len e) 1)
-                 (match decl (primitive/Declared [_ _ _ _] false) (_ true))
+                 (match decl (primitive/DeclAnswer::Declared [_ _ _ _] false) (_ true))
                  (dyn-value-of? (get e 1) (get types 0))))
         (eval-dyn-call (mut cx) e types want)
         (match decl
-          (primitive/Declared [module kind name signature]
+          (primitive/DeclAnswer::Declared [module kind name signature]
             (match kind
-              (primitive/StructDecl []
+              (primitive/DeclKind::StructDecl []
                 (do (when (struct-holds-raw? (pointee (type-of e)))
                       (need-unsafe! cx e "building a struct that holds raw memory"))
                     (eval-built (mut cx) e)))
-              (primitive/VariantDecl []
+              (primitive/DeclKind::VariantDecl []
                 (do (when (variant-holds-raw? (pointee (type-of e)) e)
                       (need-unsafe! cx e "building a variant that holds raw memory"))
                     (eval-built (mut cx) e)))
-              (primitive/FunctionDecl [] (eval-call (mut cx) e types want module kind name signature))
-              (primitive/MethodDecl []
+              (primitive/DeclKind::FunctionDecl [] (eval-call (mut cx) e types want module kind name signature))
+              (primitive/DeclKind::MethodDecl []
                 (do (check-trait-self! (mut cx) e types signature)
                     (eval-call (mut cx) e types want module kind name signature)))
-              (primitive/ExternDecl []
+              (primitive/DeclKind::ExternDecl []
                 (do (need-unsafe! cx e "a call of an extern function")
                     (eval-parts (mut cx) e 1)))
-              (primitive/PrimitiveDecl [] (eval-primitive (mut cx) e want))
+              (primitive/DeclKind::PrimitiveDecl [] (eval-primitive (mut cx) e want))
               (_ (do (need-unsafe! cx e (text3 "`" (meta/source (get e 0)) "`"))
                      (eval-parts (mut cx) e 1)))))
           (_ (eval-primitive (mut cx) e want))))))
@@ -1966,8 +1966,8 @@
 (defn written-type [(t Code)] (-> Code)
   (cond (primitive/code-sym? t)
           (match (primitive/code-type-ref t)
-            (primitive/NamesType [name] name)
-            (primitive/NamesNoType [] t))
+            (primitive/TypeRef::NamesType [name] name)
+            (primitive/TypeRef::NamesNoType [] t))
         (and (primitive/code-list? t) (> (len t) 0))
           (let [(mut parts) (primitive/code-list-new)]
             (for part (iter t) (push! (mut parts) (written-type part)))
@@ -2063,7 +2063,7 @@
       (when (= start 0) (return-from :found (None [Code])))
       (let [method (sub text start (len text))]
         (match (meta/definition-source name)
-          (primitive/Answer [form]
+          (primitive/ProgramAnswer::Answer [form]
             (when (head-is? form "impl")
               (for part (iter form)
                 (when (and (primitive/code-list? part) (> (len part) 1)
@@ -2084,9 +2084,9 @@
     ;; the `defn` as written, whose names resolve where it was written: its
     ;; declaration to another unit is source text parsed again, without them
     ;; one a macro wrote is known by its declaration, written in its module
-    (primitive/FunctionDecl []
+    (primitive/DeclKind::FunctionDecl []
       (let [as-written (match (meta/definition-form name)
-                         (primitive/Answer [form]
+                         (primitive/ProgramAnswer::Answer [form]
                            (let [arrow (arrow-index form)]
                              (if (and (> arrow 0) (primitive/code-vector? (get form (- arrow 1))))
                                  (Some `(~form 2 ~arrow ()))
@@ -2096,13 +2096,13 @@
           (Some [found] (Some found))
           (None []
             (match decl
-              (primitive/Answer [form]
+              (primitive/ProgramAnswer::Answer [form]
                 (let [arrow (arrow-index form)]
                   (if (and (> arrow 0) (primitive/code-vector? (get form (- arrow 1))))
                       (Some `(~form 2 ~arrow ~module))
                       (None [Code]))))
               (_ (None [Code])))))))
-    (primitive/MethodDecl [] (method-form name))
+    (primitive/DeclKind::MethodDecl [] (method-form name))
     (_ (None [Code]))))
 
 ;;; The callee's annotation KEY, as one flag per parameter: does the annotation
@@ -2115,9 +2115,9 @@
             ; a function's declaration to another unit carries no annotations:
             ; they are asked for on their own
             text (match kind
-                   (primitive/FunctionDecl []
+                   (primitive/DeclKind::FunctionDecl []
                      (match annotations
-                       (primitive/Answer [pairs] (annotation-in pairs 0 (len pairs) key))
+                       (primitive/ProgramAnswer::Answer [pairs] (annotation-in pairs 0 (len pairs) key))
                        (_ (None [String]))))
                    (_ (annotation-in form (primitive/code-int (get found 1)) (- arrow 1) key)))]
         (match text
@@ -2127,11 +2127,11 @@
 
 (defn read-callee [(kind primitive/DeclKind) (module Code) (name Code)] (-> Callee)
   (let [decl (match kind
-               (primitive/FunctionDecl [] (meta/declaration name))
-               (_ (primitive/NotInProgram)))
+               (primitive/DeclKind::FunctionDecl [] (meta/declaration name))
+               (_ (primitive/ProgramAnswer::NotInProgram)))
         annotations (match kind
-                      (primitive/FunctionDecl [] (meta/annotations name))
-                      (_ (primitive/NotInProgram)))
+                      (primitive/DeclKind::FunctionDecl [] (meta/annotations name))
+                      (_ (primitive/ProgramAnswer::NotInProgram)))
         callee (callee-form kind module name decl)
         ; what the result may borrow from, when the callee says
         borrows (callee-flags kind annotations callee "safe/borrows")
@@ -2173,14 +2173,14 @@
 (defn callee-info [(declarations (mut Declarations)) (kind primitive/DeclKind) (module Code) (name Code)] (-> Callee)
   (let [key (primitive/code-sym name)
         cached (match kind
-                 (primitive/MethodDecl [] (get (.methods declarations) key))
+                 (primitive/DeclKind::MethodDecl [] (get (.methods declarations) key))
                  (_ (get (.functions declarations) key)))]
     (match cached
       (Some [facts] facts)
       (None []
         (let [facts (read-callee kind module name)]
           (match kind
-            (primitive/MethodDecl [] (set! (mut (.methods declarations)) key facts))
+            (primitive/DeclKind::MethodDecl [] (set! (mut (.methods declarations)) key facts))
             (_ (set! (mut (.functions declarations)) key facts)))
           facts)))))
 
@@ -2211,24 +2211,24 @@
         ;; declares by that name, when it declares one
         named (if (and (primitive/code-sym? head) (primitive/code-sym? module)
                        (match (primitive/code-decl (primitive/datum->syntax head (primitive/code-symbol module "." head)))
-                         (primitive/Declared [_ kind _ _] (match kind (primitive/TraitDecl [] true) (_ false)))
+                         (primitive/DeclAnswer::Declared [_ kind _ _] (match kind (primitive/DeclKind::TraitDecl [] true) (_ false)))
                          (_ false)))
                   (primitive/datum->syntax head (primitive/code-symbol module "." head))
                   head)]
     (if (not (primitive/code-sym? head))
         (None [Code])
         (match (primitive/code-decl named)
-          (primitive/Declared [_ kind q _]
+          (primitive/DeclAnswer::Declared [_ kind q _]
             (match kind
-              (primitive/TraitDecl []
+              (primitive/DeclKind::TraitDecl []
                 (let [erased-name (primitive/datum->syntax head (primitive/code-symbol q "-view"))
                       erased (if (primitive/code-list? bound)
                                  `(~erased-name ~@(primitive/code-slice bound 1 (len bound)))
                                  erased-name)]
                   (if (and (declared-view? erased)
                            (match (primitive/code-type-traits erased)
-                             (primitive/TraitsAre [names] (name-in? q names))
-                             (primitive/TraitsUnknown [] false)))
+                             (primitive/Traits::TraitsAre [names] (name-in? q names))
+                             (primitive/Traits::TraitsUnknown [] false)))
                       (Some q)
                       (None [Code]))))
               (_ (None [Code]))))
@@ -2257,8 +2257,8 @@
              t content]
          (and (primitive/code-sym? trait)
               (or (match (primitive/code-type-traits t)
-                    (primitive/TraitsAre [names] (name-in? trait names))
-                    (primitive/TraitsUnknown [] false))
+                    (primitive/Traits::TraitsAre [names] (name-in? trait names))
+                    (primitive/Traits::TraitsUnknown [] false))
                   (let [here (closure-bound-of (.closures cx) t)]
                     (and (primitive/code-sym? here) (primitive/code-eq here trait))))))))
 
@@ -2400,7 +2400,7 @@
 ;;; Does the declaration NAME resolves to have the qualified name Q?
 (defn decl-is? [(name Code) (q Code)] (-> bool)
   (match (primitive/code-decl name)
-    (primitive/Declared [_ _ found _] (primitive/code-eq found q))
+    (primitive/DeclAnswer::Declared [_ _ found _] (primitive/code-eq found q))
     (_ false)))
 
 ;;; Does BOUND, a bound as a type parameter vector writes it, name the trait Q?
@@ -2431,8 +2431,8 @@
 ;;; Is T marked `safe.core.Linear`?
 (defn declared-linear? [(t Code)] (-> bool)
   (match (primitive/code-type-traits t)
-    (primitive/TraitsAre [names] (name-in? `safe.core.Linear names))
-    (primitive/TraitsUnknown [] false)))
+    (primitive/Traits::TraitsAre [names] (name-in? `safe.core.Linear names))
+    (primitive/Traits::TraitsUnknown [] false)))
 
 ;;; Is a value of type T linear: is T marked `safe.core.Linear`, or does a
 ;;; field, a variant's field or a type argument of T hold one? A type parameter
@@ -2467,16 +2467,16 @@
                                (linear? g (get t i) more))
                       (return-from :found true)))))
               (match (type-shape t)
-                (primitive/StructShape []
+                (primitive/TypeShape::StructShape []
                   (for [i 0 (primitive/code-field-count t)]
                     (when (linear? g (primitive/code-field-type t i) more)
                       (return-from :found true))))
-                (primitive/SumShape []
+                (primitive/TypeShape::SumShape []
                   (for [v 0 (primitive/code-variant-count t)]
                     (for [i 0 (primitive/code-variant-fields t v)]
                       (when (linear? g (primitive/code-variant-field-type t v i) more)
                         (return-from :found true)))))
-                (primitive/UnknownShape [] 0))
+                (primitive/TypeShape::UnknownShape [] 0))
               false))))
 
 ;;; The type a trait impl `(impl [T…] TRAIT TYPE methods…)` is for: its second
@@ -2497,7 +2497,7 @@
 (defn module-drops [(module Code)] (-> Code)
   (let [(mut entries) (primitive/code-list-new)]
     (match (meta/module-impls module)
-      (primitive/Answer [forms]
+      (primitive/ProgramAnswer::Answer [forms]
         (for form (iter forms)
           (when (and (head-is? form "impl") (> (len form) 2))
             (let [target (impl-target form)]
@@ -2507,7 +2507,7 @@
                              (when (decl-is? part `coil.core.Drop) (return-from :drop true)))
                            false))
                 (match (primitive/code-decl (get target 0))
-                  (primitive/Declared [_ _ q _]
+                  (primitive/DeclAnswer::Declared [_ _ q _]
                     (let [drops (droppable-tparams form 1 (len form) module)
                           (mut out) (primitive/code-list-new)]
                       (for [i 1 (len target)]
@@ -2523,7 +2523,7 @@
 (defn dropped-arguments [(g Generics) (t Code)] (-> Code)
   (block :found
     (match (primitive/code-decl (get t 0))
-      (primitive/Declared [module _ q _]
+      (primitive/DeclAnswer::Declared [module _ q _]
         (let [rules (match (get (.drops g) (primitive/code-sym module))
                        (Some [entries] entries)
                        (None [] (module-drops module)))]
@@ -2563,7 +2563,7 @@
         :else
           (block :found
             (match (type-shape t)
-              (primitive/StructShape []
+              (primitive/TypeShape::StructShape []
                 (for [i 0 (primitive/code-field-count t)]
                   (let [inside (moved-in moved (primitive/code-str (primitive/code-field-name t i)))]
                     (unless (head-is? inside "whole")
@@ -2577,7 +2577,7 @@
 ;;; A function literal's are its enclosing function's, checked with them.
 (defn check-drops! [(g Generics) (form Code)] (-> i64)
   (match (meta/drops-in form)
-    (primitive/DropsAre [drops]
+    (primitive/DropsAnswer::DropsAre [drops]
       (for d (iter drops)
         (let [t (get d 0)]
           ; given by value to a trait method through a bound: the impl takes it,
@@ -2586,7 +2586,7 @@
           (when (and (not (symbol-is? (get d 3) "given")) (linear-left? g t (get d 2)))
             (fail! (get d 1) (dropped-message t)))))
       0)
-    (primitive/DropsUnknown [why]
+    (primitive/DropsAnswer::DropsUnknown [why]
       (fail! form (text2 "safe: the compiler cannot say what this drops: " (primitive/code-str why))))))
 
 ;;; What the type T says ends a value of it (`:safe/ends`), read off the form
@@ -2595,7 +2595,7 @@
   (let [head (if (primitive/code-list? t) (get t 0) t)]
     (if (primitive/code-sym? head)
         (match (meta/definition-form head)
-          (primitive/Answer [form] (if (primitive/code-list? form)
+          (primitive/ProgramAnswer::Answer [form] (if (primitive/code-list? form)
                                        (annotation-in form 2 (len form) "safe/ends")
                                        (None [String])))
           (_ (None [String])))
@@ -2615,7 +2615,7 @@
             (Some [x] (return-from :found (Some x)))
             (None [] 0))))
       (match (type-shape t)
-        (primitive/StructShape []
+        (primitive/TypeShape::StructShape []
           (for [i 0 (primitive/code-field-count t)]
             (match (ends-of (primitive/code-field-type t i) (- depth 1))
               (Some [x] (return-from :found (Some x)))
@@ -2682,12 +2682,12 @@
 (defn check-linear-impl! [(g Generics) (form Code) (heads Code)] (-> i64)
   (if (not (and (head-is? form "impl") (>= (len heads) 2)
                 (match (primitive/code-decl (get heads 0))
-                  (primitive/Declared [_ kind _ _] (match kind (primitive/TraitDecl [] true) (_ false)))
+                  (primitive/DeclAnswer::Declared [_ kind _ _] (match kind (primitive/DeclKind::TraitDecl [] true) (_ false)))
                   (_ false))
                 (linear? g (written-type (get heads 1)) `())))
       0
       (match (primitive/code-decl (get heads 0))
-        (primitive/Declared [_ _ trait _]
+        (primitive/DeclAnswer::Declared [_ _ trait _]
           (for part (iter form)
             (when (and (primitive/code-list? part) (> (len part) 0) (primitive/code-sym? (get part 0)))
               (let [arrow (arrow-index part)]
@@ -2739,7 +2739,7 @@
           ; `Self`. Inherent impls and a trait's own default methods have none.
           self-type (if (and (head-is? form "impl") (>= (len heads) 2)
                              (match (primitive/code-decl (get heads 0))
-                               (primitive/Declared [_ kind _ _] (match kind (primitive/TraitDecl [] true) (_ false)))
+                               (primitive/DeclAnswer::Declared [_ kind _ _] (match kind (primitive/DeclKind::TraitDecl [] true) (_ false)))
                                (_ false)))
                         `(~(get heads 1))
                         `())
@@ -2777,7 +2777,7 @@
            (block :found
              (for part (iter form)
                (when (match (primitive/code-decl part)
-                       (primitive/Declared [_ _ name _] (or (symbol-is? name "safe.core.QuietDrop")
+                       (primitive/DeclAnswer::Declared [_ _ name _] (or (symbol-is? name "safe.core.QuietDrop")
                                                             (symbol-is? name "safe.core.SharedView")
                                                             (symbol-is? name "safe.core.CrossThread")
                                                             (symbol-is? name "safe.core.OneThread")
@@ -2787,7 +2787,7 @@
              false))
       (let [t (get form (- (len form) 1))]
         (match (primitive/code-decl (if (primitive/code-list? t) (get t 0) t))
-          (primitive/Declared [declared _ _ _]
+          (primitive/DeclAnswer::Declared [declared _ _ _]
             (if (primitive/code-eq declared module)
                 0
                 (fail! form "safe: only the module that declares a type may say its drop is quiet, that it is shared, that it crosses threads, that it stays on one, or that it is linear")))
@@ -2839,7 +2839,7 @@
            (block :found
              (for part (iter form)
                (when (match (primitive/code-decl part)
-                       (primitive/Declared [_ _ name _] (symbol-is? name "safe.alloc.Alloc"))
+                       (primitive/DeclAnswer::Declared [_ _ name _] (symbol-is? name "safe.alloc.Alloc"))
                        (_ false))
                  (return-from :found true)))
              false))
@@ -2889,17 +2889,17 @@
       (let [t (pointee (type-of (field-base form)))]
         (name-in? (if (primitive/code-list? t) (get t 0) t) hidden))
       (match (primitive/code-decl form)
-        (primitive/Declared [home kind name signature]
+        (primitive/DeclAnswer::Declared [home kind name signature]
           (match kind
             ; A type application, e.g. (Map Key bool), resolves to
             ; the same declaration, but only a construction has a value type.
-            (primitive/StructDecl []
+            (primitive/DeclKind::StructDecl []
               (and (name-in? name hidden)
-                   (match (primitive/type-of form) (primitive/TypeIs [_] true) (_ false))))
-            (primitive/FunctionDecl [] (name-in? name hidden))
+                   (match (primitive/type-of form) (primitive/TypeAnswer::TypeIs [_] true) (_ false))))
+            (primitive/DeclKind::FunctionDecl [] (name-in? name hidden))
             ; A borrowing method may return a checked view, never a raw
             ; slice of an owner's storage that could outlive that owner.
-            (primitive/MethodDecl []
+            (primitive/DeclKind::MethodDecl []
               (and (name-in? home vouchers)
                    (primitive/code-list? signature) (> (len signature) 1)
                    (head-is? (get signature 1) "slice")))
@@ -2916,7 +2916,7 @@
         (do
           (when (and (> (len hidden) 0) (internal-use? vouchers hidden form)
                      (not (match (primitive/code-macro-of form)
-                            (primitive/ExpandedBy [q] (name-in? (module-of-name q) vouchers))
+                            (primitive/Provenance::ExpandedBy [q] (name-in? (module-of-name q) vouchers))
                             (_ false))))
             (fail! form "safe: this is private to the library; use the public operations of its type"))
           (for part (iter form) (check-access! checked vouchers hidden part)))))
@@ -2930,12 +2930,12 @@
   (and (primitive/code-vector? part) (symbol-is? (type-of part) "unknown-type")
        (or (and (= i 1)
                 (match (primitive/code-decl form)
-                  (primitive/Declared [_ kind _ _]
+                  (primitive/DeclAnswer::Declared [_ kind _ _]
                     (match kind
-                      (primitive/FunctionDecl [] true)
-                      (primitive/MethodDecl [] true)
-                      (primitive/StructDecl [] true)
-                      (primitive/VariantDecl [] true)
+                      (primitive/DeclKind::FunctionDecl [] true)
+                      (primitive/DeclKind::MethodDecl [] true)
+                      (primitive/DeclKind::StructDecl [] true)
+                      (primitive/DeclKind::VariantDecl [] true)
                       (_ false)))
                   (_ false)))
            (and (= i 2) (primitive/code-sym? (get form 0))
@@ -2953,8 +2953,8 @@
       (let [part (get form i)]
         (when (or body (and (primitive/code-list? part) (not (call-types? form i part))))
           (when (match (primitive/code-macro-of part)
-                  (primitive/Handwritten [] true)
-                  (primitive/ExpandedBy [q]
+                  (primitive/Provenance::Handwritten [] true)
+                  (primitive/Provenance::ExpandedBy [q]
                     (let [home (module-of-name q)]
                       (and (name-in? home checked) (not (name-in? home vouchers)))))
                   (_ false))

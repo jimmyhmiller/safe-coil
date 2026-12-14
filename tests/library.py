@@ -8,6 +8,7 @@ import lzma
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -40,6 +41,39 @@ def expect(result, output):
     if result.stdout != output or result.stderr:
         raise SystemExit(f"{result.args} expected {output!r}, "
                          f"got {result.stdout!r} and {result.stderr!r}")
+
+
+def readme_examples(parent):
+    """Run the two examples and make the edits suggested in the README."""
+    readme = (ROOT / "README.md").read_text()
+    points, ticket = re.findall(r"^```clojure\n(.*?)^```", readme, re.M | re.S)
+    manifest_text, = re.findall(r"^```toml\n(.*?)^```", readme, re.M | re.S)
+    if points != (ROOT / "examples/points.coil").read_text():
+        raise SystemExit("examples/points.coil and the README disagree")
+
+    directory = parent / "sketch"
+    source = directory / "src/main.coil"
+    source.parent.mkdir(parents=True)
+    (parent / "safe-coil").symlink_to(ROOT, target_is_directory=True)
+    (parent / "meta-meta-coil").symlink_to(ROOT.parent / "meta-meta-coil", target_is_directory=True)
+    (directory / "Coil.toml").write_text(manifest_text)
+
+    def exercise(good, output, bad, diagnostic):
+        source.write_text(good)
+        run(directory, COIL, "check")
+        expect(run(directory, COIL, "run"), output)
+        source.write_text(bad)
+        refusal = run(directory, COIL, "check", success=False)
+        if refusal.returncode != 1 or diagnostic not in refusal.stdout + refusal.stderr:
+            raise SystemExit(f"expected {diagnostic!r}, got {refusal}")
+
+    lines = points.splitlines(keepends=True)
+    i = next(i for i, line in enumerate(lines) if "(println " in line)
+    lines[i], lines[i + 1] = lines[i + 1], lines[i]
+    exercise(points, b"(3, 4)\n", "".join(lines), b"safe: this is lent exclusively while it is lent")
+    exercise(ticket, b"Admit one, ticket 42\n", ticket.replace("(redeem ticket)", "(.number ticket)"),
+             b"safe: a linear `sketch.main.Ticket` is dropped here: call redeem")
+    print("README programs and both refusals passed", flush=True)
 
 
 def manifest(directory, codecs):
@@ -147,6 +181,8 @@ def main():
     args = parser.parse_args()
     if any(mode not in MODES for mode in args.modes):
         parser.error(f"expected one or more of {MODES}")
+    with tempfile.TemporaryDirectory(prefix="safe-readme-") as tmp:
+        readme_examples(Path(tmp))
     with tempfile.TemporaryDirectory(prefix="safe-borrows-") as tmp:
         root = Path(tmp)
         (root / "src").mkdir()

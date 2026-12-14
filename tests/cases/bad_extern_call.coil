@@ -12,6 +12,6 @@
 (defn eat [(r Res)] (-> i64) (.id r))
 (defn peek [(r (ref Res))] (-> (ref i64)) (field r id))
 (import "coil.cc" :as cc)
-(extern strlen :cc (cc/C) [(ptr i8)] (-> u64))
+(extern strlen :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
 (defn main [] (-> i64) (primitive/cast i64 (strlen c"abc")))
 (import "coil.primitive" :as primitive)

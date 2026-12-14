@@ -30,7 +30,7 @@
 (import "coil.cc" :as cc)
 (import "coil.simd" :as simd)
 
-(extern memmem :cc (cc/C) [(ptr u8) isize (ptr u8) isize] (-> (ptr u8)))
+(extern memmem :cc (cc/NativeCc::C) [(ptr u8) isize (ptr u8) isize] (-> (ptr u8)))
 
 (defn check-range :inline (Always) [(s (ref Str)) (lo i64) (hi i64)] (-> void)
   (when (or (< lo 0) (> lo hi) (> hi (Str::len s)))

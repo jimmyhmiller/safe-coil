@@ -29,8 +29,8 @@
                     (Err [_] -1)
                     (Ok [s]
                         (match s
-                          (sp/Exited [code] code)
-                          (sp/Signaled [sig] (+ 128 sig))))))))))
+                          (sp/ExitStatus::Exited [code] code)
+                          (sp/ExitStatus::Signaled [sig] (+ 128 sig))))))))))
 
 (impl Drop Pipe
   (drop [(p (mut Pipe))] (-> void)

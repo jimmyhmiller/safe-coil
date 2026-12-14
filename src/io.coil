@@ -29,7 +29,7 @@
 (import "coil.fs" :as fs)
 (import "coil.cc" :as cc)
 
-(extern isatty :cc (cc/C) [i32] (-> i32))
+(extern isatty :cc (cc/NativeCc::C) [i32] (-> i32))
 
 (defn is-tty? [(fd i64)] (-> bool)
   (and (>= fd 0) (<= fd 2147483647) (unsafe (!= (isatty (primitive/cast i32 fd)) 0))))

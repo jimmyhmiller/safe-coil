@@ -28,10 +28,10 @@
   (let [key (os/os-pick `u32 `u64 `u64)]
     `(do
        (extern ~(public-name `pthread_key_create)
-         :cc (cc/C) [(ptr ~key) (fnptr (cc/C) [(ptr i8)] void)] (-> i32))
-       (extern ~(public-name `pthread_getspecific) :cc (cc/C) [~key] (-> (ptr i8)))
-       (extern ~(public-name `pthread_setspecific) :cc (cc/C) [~key (ptr i8)] (-> i32))
-       (defn ~(public-name `key-new) [(destroy (fnptr (cc/C) [(ptr i8)] void))] (-> i64)
+         :cc (cc/NativeCc::C) [(ptr ~key) (fnptr (cc/NativeCc::C) [(ptr i8)] void)] (-> i32))
+       (extern ~(public-name `pthread_getspecific) :cc (cc/NativeCc::C) [~key] (-> (ptr i8)))
+       (extern ~(public-name `pthread_setspecific) :cc (cc/NativeCc::C) [~key (ptr i8)] (-> i32))
+       (defn ~(public-name `key-new) [(destroy (fnptr (cc/NativeCc::C) [(ptr i8)] void))] (-> i64)
          (unsafe
            (let [(mut key) (: 0 ~key)]
              (when (!= (pthread_key_create (mut key) destroy) (: 0 i32))
@@ -67,7 +67,7 @@
 ;;; The value, lent exclusively for as long as this lives.
 (defstruct Exclusive [T] [(cell (ptr (Cell T)))])
 
-(defn key-of [(slot (ptr Slot)) (destroy (fnptr (cc/C) [(ptr i8)] void))] (-> i64)
+(defn key-of [(slot (ptr Slot)) (destroy (fnptr (cc/NativeCc::C) [(ptr i8)] void))] (-> i64)
   (unsafe
     (let [ready (field slot ready)]
       (if (= (atomic/cas ready 0 1) 0)
@@ -78,7 +78,7 @@
 
 ;;; This thread's cell of the thread-local whose shared part is SLOT, made the
 ;;; first time the thread asks. DESTROY frees a cell when its thread ends.
-(defn cell-of [T] [(slot (ptr Slot)) (destroy (fnptr (cc/C) [(ptr i8)] void))] (-> (Local T))
+(defn cell-of [T] [(slot (ptr Slot)) (destroy (fnptr (cc/NativeCc::C) [(ptr i8)] void))] (-> (Local T))
   (unsafe
     (let [key (key-of slot destroy)
           found (key-get key)]
@@ -162,7 +162,7 @@
   (let [slot (primitive/fresh-identifier "slot")
         destroy (primitive/fresh-identifier "destroy")]
     `(do (def ~slot (primitive/alloc-static Slot (primitive/zeroed Slot)))
-         (defn ~destroy :cc (cc/C) [(raw (ptr i8))] (-> void)
+         (defn ~destroy :cc (cc/NativeCc::C) [(raw (ptr i8))] (-> void)
            (unsafe (destroy-cell [~type] raw)))
          (defn ~name [] (-> (Local ~type))
            (let [local (unsafe (cell-of [~type] ~slot (primitive/fnptr-of ~destroy)))]

@@ -19,8 +19,8 @@
 
 ;;; A value whose type implements the trait D is the object of, on the heap.
 (defstruct Own [D] [(at (ptr u8))
-                    (view (fnptr (cc/C) [(ptr u8)] D))
-                    (free (fnptr (cc/C) [(ptr u8)] void))])
+                    (view (fnptr (cc/NativeCc::C) [(ptr u8)] D))
+                    (free (fnptr (cc/NativeCc::C) [(ptr u8)] void))])
 
 (impl [D] Drop (Own D)
   (drop [(self (mut (Own D)))] (-> void)

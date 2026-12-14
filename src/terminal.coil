@@ -34,19 +34,19 @@
 
 (defstruct Pollfd [(fd i32) (events i16) (ready i16)])
 
-(extern tcgetattr :cc (cc/C) [i32 (ptr Termios)] (-> i32))
+(extern tcgetattr :cc (cc/NativeCc::C) [i32 (ptr Termios)] (-> i32))
 
-(extern cfmakeraw :cc (cc/C) [(ptr Termios)] (-> void))
+(extern cfmakeraw :cc (cc/NativeCc::C) [(ptr Termios)] (-> void))
 
-(extern tcsetattr :cc (cc/C) [i32 i32 (ptr Termios)] (-> i32))
+(extern tcsetattr :cc (cc/NativeCc::C) [i32 i32 (ptr Termios)] (-> i32))
 
-(extern ioctl :cc (cc/C) [i32 u64 ...] (-> i32))
+(extern ioctl :cc (cc/NativeCc::C) [i32 u64 ...] (-> i32))
 
-(extern poll :cc (cc/C) [(ptr Pollfd) u32 i32] (-> i32))
+(extern poll :cc (cc/NativeCc::C) [(ptr Pollfd) u32 i32] (-> i32))
 
-(extern pthread_sigmask :cc (cc/C) [i32 (ptr u32) (ptr u32)] (-> i32))
+(extern pthread_sigmask :cc (cc/NativeCc::C) [i32 (ptr u32) (ptr u32)] (-> i32))
 
-(extern sigpending :cc (cc/C) [(ptr u32)] (-> i32))
+(extern sigpending :cc (cc/NativeCc::C) [(ptr u32)] (-> i32))
 
 ;;; Block HUP, INT, QUIT, PIPE, TERM and TSTP before switching modes.
 ;;; Threads started in this scope inherit the mask. An external interrupt

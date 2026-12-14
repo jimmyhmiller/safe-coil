@@ -23,12 +23,12 @@
   ; restricts direct access. A typo must not expose a private constructor.
   (for name (iter opaque)
     (unless (match (p/code-decl name)
-              (p/Declared [_ kind id _]
-                          (and (p/code-eq name id)
-                               (match kind
-                                 (p/StructDecl [] true)
-                                 (p/FunctionDecl [] true)
-                                 (_ false))))
+              (p/DeclAnswer::Declared [_ kind id _]
+                                      (and (p/code-eq name id)
+                                           (match kind
+                                             (p/DeclKind::StructDecl [] true)
+                                             (p/DeclKind::FunctionDecl [] true)
+                                             (_ false))))
               (_ false))
       (p/error (p/code-str "safe: expected a qualified struct or function in Opaque, got "
                            (p/code-source name)))))

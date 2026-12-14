@@ -95,47 +95,47 @@
 (defstruct Decoder
   [(kind i64) (gzip ZStream) (bzip BStream) (xz XStream) (handle (ptr i8))])
 
-(extern zlibVersion :cc (cc/C) [] (-> (ptr i8)))
+(extern zlibVersion :cc (cc/NativeCc::C) [] (-> (ptr i8)))
 
-(extern inflateInit2_ :cc (cc/C) [(ptr ZStream) i32 (ptr i8) i32] (-> i32))
+(extern inflateInit2_ :cc (cc/NativeCc::C) [(ptr ZStream) i32 (ptr i8) i32] (-> i32))
 
-(extern inflate :cc (cc/C) [(ptr ZStream) i32] (-> i32))
+(extern inflate :cc (cc/NativeCc::C) [(ptr ZStream) i32] (-> i32))
 
-(extern inflateEnd :cc (cc/C) [(ptr ZStream)] (-> i32))
+(extern inflateEnd :cc (cc/NativeCc::C) [(ptr ZStream)] (-> i32))
 
-(extern BZ2_bzDecompressInit :cc (cc/C) [(ptr BStream) i32 i32] (-> i32))
+(extern BZ2_bzDecompressInit :cc (cc/NativeCc::C) [(ptr BStream) i32 i32] (-> i32))
 
-(extern BZ2_bzDecompress :cc (cc/C) [(ptr BStream)] (-> i32))
+(extern BZ2_bzDecompress :cc (cc/NativeCc::C) [(ptr BStream)] (-> i32))
 
-(extern BZ2_bzDecompressEnd :cc (cc/C) [(ptr BStream)] (-> i32))
+(extern BZ2_bzDecompressEnd :cc (cc/NativeCc::C) [(ptr BStream)] (-> i32))
 
-(extern lzma_stream_decoder :cc (cc/C) [(ptr XStream) u64 u32] (-> i32))
+(extern lzma_stream_decoder :cc (cc/NativeCc::C) [(ptr XStream) u64 u32] (-> i32))
 
-(extern lzma_code :cc (cc/C) [(ptr XStream) i32] (-> i32))
+(extern lzma_code :cc (cc/NativeCc::C) [(ptr XStream) i32] (-> i32))
 
-(extern lzma_end :cc (cc/C) [(ptr XStream)] (-> void))
+(extern lzma_end :cc (cc/NativeCc::C) [(ptr XStream)] (-> void))
 
-(extern LZ4F_createDecompressionContext :cc (cc/C) [(ptr (ptr i8)) u32] (-> u64))
+(extern LZ4F_createDecompressionContext :cc (cc/NativeCc::C) [(ptr (ptr i8)) u32] (-> u64))
 
 (extern LZ4F_decompress
         :cc
-        (cc/C)
+        (cc/NativeCc::C)
         [(ptr i8) (ptr u8) (ptr u64) (ptr u8) (ptr u64) (ptr i8)]
         (-> u64))
 
-(extern LZ4F_isError :cc (cc/C) [u64] (-> u32))
+(extern LZ4F_isError :cc (cc/NativeCc::C) [u64] (-> u32))
 
-(extern LZ4F_freeDecompressionContext :cc (cc/C) [(ptr i8)] (-> u64))
+(extern LZ4F_freeDecompressionContext :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
 
-(extern ZSTD_createDStream :cc (cc/C) [] (-> (ptr i8)))
+(extern ZSTD_createDStream :cc (cc/NativeCc::C) [] (-> (ptr i8)))
 
-(extern ZSTD_initDStream :cc (cc/C) [(ptr i8)] (-> u64))
+(extern ZSTD_initDStream :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
 
-(extern ZSTD_decompressStream :cc (cc/C) [(ptr i8) (ptr Window) (ptr Window)] (-> u64))
+(extern ZSTD_decompressStream :cc (cc/NativeCc::C) [(ptr i8) (ptr Window) (ptr Window)] (-> u64))
 
-(extern ZSTD_isError :cc (cc/C) [u64] (-> u32))
+(extern ZSTD_isError :cc (cc/NativeCc::C) [u64] (-> u32))
 
-(extern ZSTD_freeDStream :cc (cc/C) [(ptr i8)] (-> u64))
+(extern ZSTD_freeDStream :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
 
 (defn init! [(d (mut Decoder))] (-> bool)
   (unsafe (case (.kind d)

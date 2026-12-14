@@ -61,7 +61,7 @@
   (unsafe (take! [T] (primitive/cast (ptr T) address))))
 
 ;;; Start BODY on a new thread, handing it the addresses in SLOTS.
-(defn start [(body (fnptr (cc/C) [(ptr i8)] (ptr i8))) (slots (slice (ptr i8)))] (-> Running)
+(defn start [(body (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8))) (slots (slice (ptr i8)))] (-> Running)
   (unsafe
     (let [(mut running) (Running :thread (primitive/zeroed Thread) :slots slots)]
       (when (!= (Thread::spawn (mut (.thread running)) body (primitive/cast (ptr i8) (data slots)))
@@ -185,12 +185,12 @@
           second-callee `(~@(primitive/code-slice second 0 (first-argument second)))
           site (primitive/code-call-site)
           worker (primitive/code-hoist `(worker ~site)
-                                       `(defn _ :cc (cc/C) [(~raw (ptr i8))] (-> (ptr i8))
+                                       `(defn _ :cc (cc/NativeCc::C) [(~raw (ptr i8))] (-> (ptr i8))
                                           (~@callee ~@read)
                                           (done)))
           witness (primitive/code-hoist `(witness ~site)
                                         `(defn _ [~@type-names ~result-type]
-                                           [(callee (fnptr (cc/C) [~@callee-types] ~result-type))
+                                           [(callee (fnptr (cc/NativeCc::C) [~@callee-types] ~result-type))
                                             ~@witness-params] (-> i64)
                                            0))]
       `(let [~@binders]

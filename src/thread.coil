@@ -26,7 +26,7 @@
 (import "coil.meta" :as meta)
 (import "coil.string" :use [format])
 
-(extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_detach :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 
 ;;; What a thread and its task share. `callee` is the function the thread calls,
 ;;; and `slots` holds the address of each argument, which the thread takes.
@@ -84,7 +84,7 @@
   (unsafe (load (field (primitive/cast (ptr Packet) raw) callee))))
 
 ;;; Start BODY on a new thread, to call CALLEE with the argument addresses in SLOTS.
-(defn begin [R] [(body (fnptr (cc/C) [(ptr i8)] (ptr i8))) (callee (ptr i8)) (slots (slice (ptr i8)))] (-> (Task R))
+(defn begin [R] [(body (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8))) (callee (ptr i8)) (slots (slice (ptr i8)))] (-> (Task R))
   (unsafe
     (let [result (room-in [R Heap] (Heap) 1)
           packet (data (must (alloc/alloc [Packet] (alloc/malloc-allocator) 1)))]
@@ -195,12 +195,12 @@
             worker (primitive/code-hoist `(spawn-worker ~site)
                                          (if quiet
                                              `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
-                                                (let [~code (primitive/cast (fnptr (cc/C) [~@types] void) (callee-of ~raw))]
+                                                (let [~code (primitive/cast (fnptr (cc/NativeCc::C) [~@types] void) (callee-of ~raw))]
                                                   ; through the address the launch kept
                                                   (unsafe (~code ~@taken))
                                                   (deliver ~raw (Done))))
                                              `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
-                                                (let [~code (primitive/cast (fnptr (cc/C) [~@types] ~result-type) (callee-of ~raw))]
+                                                (let [~code (primitive/cast (fnptr (cc/NativeCc::C) [~@types] ~result-type) (callee-of ~raw))]
                                                   ; deliver drops the value only for a task that
                                                   ; was detached or dropped, which R Droppable
                                                   ; alone may be (Task's detach and Drop)
@@ -210,7 +210,7 @@
                                             [~@parameters
                                              ; last, so that the arguments have told the
                                              ; types a generic callee is taken at
-                                             (callee (fnptr (cc/C) [~@types] ~returns))] (-> (Task ~task-type))
+                                             (callee (fnptr (cc/NativeCc::C) [~@types] ~returns))] (-> (Task ~task-type))
                                             (unsafe
                                               (let [~slots (slots-for ~count)]
                                                 ~@kept-values

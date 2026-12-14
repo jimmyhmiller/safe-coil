@@ -11,4 +11,4 @@
 (defn strict-check [(modules Code)] (-> Code)
   (library/check-interface modules (checking/own-modules modules) `()))
 
-(checker strict-check :modules (phase/OwnModules))
+(checker strict-check :modules (phase/Modules::OwnModules))

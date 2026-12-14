@@ -146,7 +146,7 @@
        ;; a closure that borrows, erased: the address of the closure and the
        ;; function that runs it. A view that keeps the closure lent exclusively.
        (defstruct ~view-name ~@(tparams tps)
-         [(at (ptr u8)) (tramp (fnptr (cc/C) [(ptr u8) ~@params] ~result))])
+         [(at (ptr u8)) (tramp (fnptr (cc/NativeCc::C) [(ptr u8) ~@params] ~result))])
        (impl ~@(tparams tps) View ~view-self)
        (impl ~@(tparams tps) QuietDrop ~view-self)
        (impl ~@(tparams tps) Drop ~view-self (drop [(self (mut ~view-self))] (-> void) 0))
@@ -165,7 +165,7 @@
        ;; a closure that owns, erased: the closure on the heap, the function that
        ;; runs it and the one that drops it
        (defstruct ~own-name ~@(tparams tps)
-         [(at (ptr u8)) (tramp (fnptr (cc/C) [(ptr u8) ~@params] ~result)) (free (fnptr (cc/C) [(ptr u8)] void))])
+         [(at (ptr u8)) (tramp (fnptr (cc/NativeCc::C) [(ptr u8) ~@params] ~result)) (free (fnptr (cc/NativeCc::C) [(ptr u8)] void))])
        (impl ~@(tparams tps) Drop ~own-self
          (drop [(self (mut ~own-self))] (-> void)
            (unsafe (let [free (load (field self free))] (free (load (field self at)))))
@@ -267,7 +267,7 @@
 (defn marker? [(f Code)] (-> bool)
   (and (head-named? f "closure-site") (>= (len f) 4) (primitive/code-vector? (get f 1))
        (match (primitive/code-macro-of f)
-         (primitive/ExpandedBy [q] (or (primitive/code-eq q `safe.fn.lambda)
+         (primitive/Provenance::ExpandedBy [q] (or (primitive/code-eq q `safe.fn.lambda)
                                        (primitive/code-eq q `safe.fn.lambda-own)
                                        (primitive/code-eq q `safe.fn.lambda-once)))
          (_ false))))
@@ -325,7 +325,7 @@
 
 (defn type-of-or-fail [(node Code) (what String)] (-> Code)
   (match (primitive/type-of node)
-    (primitive/TypeIs [t] t)
+    (primitive/TypeAnswer::TypeIs [t] t)
     (_ (do (primitive/report node (text3 "lambda: the type of " what " is not known; a closure captures a place whose type the compiler has settled"))
            `unknown))))
 
@@ -566,7 +566,7 @@
 ;;; The qualified name of the type the head of T, a type, names.
 (defn type-head-name [(t Code)] (-> Code)
   (match (primitive/code-decl (if (primitive/code-list? t) (get t 0) t))
-    (primitive/Declared [_ _ q _] q)
+    (primitive/DeclAnswer::Declared [_ _ q _] q)
     (_ `())))
 
 ;;; The expression F ends with: the last form of its body, and of a `let*` or a
@@ -637,4 +637,4 @@
         (set! n (+ n 1))))
     n))
 
-(transform closures :modules (phase/OwnModules))
+(transform closures :modules (phase/Modules::OwnModules))

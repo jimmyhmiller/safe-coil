@@ -70,13 +70,13 @@
    (file u32)
    (fork u32)])
 
-(extern getattrlistbulk :cc (cc/C) [i32 (ptr Attributes) (ptr u8) u64 u64] (-> i32))
+(extern getattrlistbulk :cc (cc/NativeCc::C) [i32 (ptr Attributes) (ptr u8) u64 u64] (-> i32))
 
-(extern __getdirentries64 :cc (cc/C) [i32 (ptr u8) u64 (ptr i64)] (-> i64))
+(extern __getdirentries64 :cc (cc/NativeCc::C) [i32 (ptr u8) u64 (ptr i64)] (-> i64))
 
-(extern getattrlist :cc (cc/C) [(ptr i8) (ptr Attributes) (ptr u8) u64 u32] (-> i32))
+(extern getattrlist :cc (cc/NativeCc::C) [(ptr i8) (ptr Attributes) (ptr u8) u64 u32] (-> i32))
 
-(extern getdtablesize :cc (cc/C) [] (-> i32))
+(extern getdtablesize :cc (cc/NativeCc::C) [] (-> i32))
 
 (defn ptr :inline (Always) [(s (ref Str))] (-> (ptr u8))
   (unsafe (data (.items (.bytes (.in s))))))

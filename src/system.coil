@@ -31,13 +31,13 @@
 
 (require-darwin)
 
-(extern _NSGetArgv :cc (cc/C) [] (-> (ptr (ptr (ptr i8)))))
+(extern _NSGetArgv :cc (cc/NativeCc::C) [] (-> (ptr (ptr (ptr i8)))))
 
 ;;; On arm64 Darwin, st_mode follows the 4-byte device number. The
 ;;; remaining 136 bytes after st_nlink include the aligned 64-bit inode.
 (defstruct Stat [(device i32) (mode u16) (links u16) (rest (array i64 17))])
 
-(extern fstat :cc (cc/C) [i32 (ptr Stat)] (-> i32))
+(extern fstat :cc (cc/NativeCc::C) [i32 (ptr Stat)] (-> i32))
 
 ;;; Darwin F_SETNOSIGPIPE makes write report EPIPE for this descriptor.
 ;;; Keep the process signal disposition unchanged, including for children.
@@ -84,7 +84,7 @@
                  (let [kind (& (cast i64 (.mode st)) 0xf000)]
                    (or (= kind 0x8000) (= kind 0x1000) (= kind 0xc000)))))))
 
-(extern sysctlbyname :cc (cc/C) [(ptr i8) (ptr i32) (ptr u64) (ptr i8) u64] (-> i32))
+(extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i32) (ptr u64) (ptr i8) u64] (-> i32))
 
 (defn cpus [] (-> i64)
   (unsafe (let [(mut n) (cast i32 1)

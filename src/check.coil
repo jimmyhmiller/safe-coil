@@ -13,4 +13,4 @@
   (let [own (checking/own-modules modules)]
     (checking/check-modules modules own own)))
 
-(checker safe-check :modules (phase/OwnModules))
+(checker safe-check :modules (phase/Modules::OwnModules))
