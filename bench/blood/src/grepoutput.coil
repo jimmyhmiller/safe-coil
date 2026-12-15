@@ -83,7 +83,7 @@
             (mut result) (Str::with-capacity n)]
         (if (= (.path-sep o) #\/)
             (mem/append! (mut result) path 0 n)
-            (for i (range 0 n)
+            (for [i (range 0 n)]
               (let [ch (Str::byte path i)]
                 (Str::push! (mut result) (if (= ch #\/) (.path-sep o) ch)))))
         result)))
@@ -96,7 +96,7 @@
     ; File links use the displayed path, including --path-separator.
     ; Escape controls that could terminate or alter the OSC sequence.
     (Str::push-text! (mut b) "\x1b;]8;;file://")
-    (for i (range 0 (Str::len path))
+    (for [i (range 0 (Str::len path))]
       (let [v (c/byte path i)]
         (if (or (< v 32) (= v 127))
             (do
@@ -212,7 +212,7 @@
 ;;; preview counts decoded characters, preserving complete UTF-8 scalars.
 (defn preview-end [(data (ref Str)) (start i64) (end i64) (columns i64)] (-> i64)
   (let [(mut i) start]
-    (for j (range 0 columns)
+    (for [j (range 0 columns)]
       (when (>= i end) (break))
       (set! i (+ i (c/width (c/rune data i end 0) 0))))
     i))
@@ -227,7 +227,7 @@
   (let [(mut at) lo
         (mut marked) false
         (mut extra) 0]
-    (for i (range 0 (.count batch))
+    (for [i (range 0 (.count batch))]
       (when (or (< focus 0) (= focus i))
         (let [item (Vec::at (.items batch) i)
               start (.. item span start)
@@ -304,7 +304,7 @@
               (when measured
                 (set! more 0)
                 (when detailed
-                  (for i (range 0 (.count batch))
+                  (for [i (range 0 (.count batch))]
                     (when (>= (.. (Vec::at (.items batch) i) span start) cut)
                       (set! more (+ more 1))))))
               (preview! (mut b) more)))))
@@ -320,7 +320,7 @@
              (batch (ref Batch))] (-> i64)
   (let [(mut extra) 0]
     (if (and (or selected (.invert o)) (.only o) (> (.count batch) 0))
-        (for i (range 0 (.count batch))
+        (for [i (range 0 (.count batch))]
           (let [n (one-hit! (mut b) o path data line (Vec::at (.items batch) i))]
             (set! extra (+ extra n))))
         (let [each
@@ -328,7 +328,7 @@
                      (.vim o)
                      (> (.count batch) 0))
               count (if each (.count batch) 1)]
-          (for i (range 0 count)
+          (for [i (range 0 count)]
             (let [col
                     (if (and (or selected (.invert o)) (> (.count batch) 0))
                         (let [piece (Vec::at (.items batch) i)]
@@ -351,7 +351,7 @@
                 (end i64)
                 (batch (ref Batch))] (-> void)
   (let [(mut at) start]
-    (for i (range 0 (.count batch))
+    (for [i (range 0 (.count batch))]
       (let [piece (Vec::at (.items batch) i)]
         (mem/append! (mut output) data at (.. piece span start))
         (let [lo (Str::len output)]
@@ -396,7 +396,7 @@
   (let [(mut extra) 0
         (mut source) (.start line)
         (mut number) (.number line)]
-    (for i (range 0 (.count batch))
+    (for [i (range 0 (.count batch))]
       (let [piece (Vec::at (.items batch) i)
             lo (.. piece span start)
             delta (- lo (.start line))
@@ -522,7 +522,7 @@
   (if (valid? s lo hi)
       (do
         (Str::push-text! (mut b) "{\"text\":\"")
-        (for i (range lo hi)
+        (for [i (range lo hi)]
           (let [ch (Str::byte s i)]
             (case ch
               #\" (Str::push-text! (mut b) "\\\"")
@@ -573,7 +573,7 @@
   (Str::push-int! (mut b) (.offset line))
   (Str::push-text! (mut b) ",\"submatches\":[")
   (when (or selected (.invert o))
-    (for i (range 0 (.count batch))
+    (for [i (range 0 (.count batch))]
       (let [item (Vec::at (.items batch) i)
             lo (.. item span start)
             hi (.. item span end)]
@@ -594,7 +594,7 @@
   (Str::push-int! (mut b) (/ nanos 1000000000))
   (Str::push! (mut b) #\.)
   (let [(mut div) 100000000]
-    (for i (range 0 6)
+    (for [i (range 0 6)]
       (Str::push! (mut b) (cast u8 (+ 48 (% (/ nanos div) 10))))
       (set! div (/ div 10)))))
 

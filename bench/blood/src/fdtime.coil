@@ -47,7 +47,7 @@
               (return-from :done (None [i64])))
             (set! seconds (+ (* h 3600) (* minute 60) sec))))
         (let [(mut days) (+ (- (year-start y) (year-start 1970)) (- d 1))]
-          (for j (range 1 m) (set! days (+ days (month-days y j))))
+          (for [j (range 1 m)] (set! days (+ days (month-days y j))))
           (Some (+ (* days 86400) seconds))))))
 
 (defn unit [(name (ref Str))] (-> i64)

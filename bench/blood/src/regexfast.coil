@@ -135,7 +135,7 @@
       (let [inst (Vec::at (.code p) pc)
             set (Vec::at (.. p classes sets) (.arg inst))]
         (when (or (.neg set) (!= (& (.flags inst) FOLD) 0)) (return-from :ascii false))
-        (for i (range (.first set) (.limit set))
+        (for [i (range (.first set) (.limit set))]
           (let [item (Vec::at (.. p classes members) i)]
             (when (or (.neg item) (!= (.kind item) c/K-LITERAL) (>= (.hi item) 128))
               (return-from :ascii false))))
@@ -145,7 +145,7 @@
   (block
     :gap
       (let [set (Vec::at (.. p classes sets) (.arg (Vec::at (.code p) pc)))]
-        (for i (range 0 (Str::len s))
+        (for [i (range 0 (Str::len s))]
           (unless (member? set (c/byte s i)) (return-from :gap true)))
         false)))
 
@@ -219,9 +219,9 @@
   ; Transpose ASCII membership to a lookup by the low nibble. The high
   ; nibble chooses one of eight bits in the returned byte.
   (let [set (Vec::at (.. p classes sets) (.arg (Vec::at (.code p) pc)))]
-    (for low (range 0 16)
+    (for [low (range 0 16)]
       (let [(mut bits) 0]
-        (for high (range 0 8)
+        (for [high (range 0 8)]
           (when (member? set (+ (* high 16) low))
             (set! bits (| bits (<< 1 high)))))
         (Str::push! (mut out) (cast u8 bits))))))
@@ -255,7 +255,7 @@
 (defn equal-at? :inline (Always) [(s (ref Str)) (at i64) (hi i64) (target (ref Str))] (-> bool)
   (block :equal
     (when (> (Str::len target) (- hi at)) (return-from :equal false))
-    (for i (range 0 (Str::len target))
+    (for [i (range 0 (Str::len target))]
       (when (!= (Str::byte s (+ at i)) (Str::byte target i)) (return-from :equal false)))
     true))
 
@@ -441,7 +441,7 @@
                       (not (includes? p inst set (c/rune s prev left flags))))
               (break))
             (set! begin prev)))
-        (for i (range begin left)
+        (for [i (range begin left)]
           (let [ch (c/byte s i)]
             (set! count (advance s right links count ch))
             (when (> count (Vec::len links))

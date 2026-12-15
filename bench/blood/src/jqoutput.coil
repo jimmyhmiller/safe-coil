@@ -62,7 +62,7 @@
     (if (and (= (j/kind v) j/Array) (not (and (j/canonical? v) compact (not (.. out opt sorted)))))
         (do
           (Str::push! (mut (.bytes out)) 91)
-          (for i (range (j/n v))
+          (for [i (range (j/n v))]
             (when (.failed out) (break))
             (when (> i 0) (Str::push! (mut (.bytes out)) 44))
             (unless compact (j/indent! (mut (.bytes out)) (+ level 1)))
@@ -83,8 +83,8 @@
     (Str::push! (mut (.bytes out)) 10)
     (let [width (.. out opt indent)]
       (if (< width 0)
-          (for i (range depth) (Str::push! (mut (.bytes out)) 9))
-          (for i (range (* width depth)) (Str::push! (mut (.bytes out)) 32))))))
+          (for [i (range depth)] (Str::push! (mut (.bytes out)) 9))
+          (for [i (range (* width depth))] (Str::push! (mut (.bytes out)) 32))))))
 
 (defn style! [(out (mut Output)) (kind i64)] (-> void)
   (when (.. out opt color)
@@ -113,7 +113,7 @@
             sort (and object (.. out opt sorted))
             order (if sort (j/key-order d v) (Vec::new [i64]))]
         (Str::push! (mut (.bytes out)) (if object 123 91))
-        (for i (range (j/n v))
+        (for [i (range (j/n v))]
           (when (.failed out) (break))
           (when (> i 0) (Str::push! (mut (.bytes out)) 44))
           (newline! (mut out) (+ depth 1))

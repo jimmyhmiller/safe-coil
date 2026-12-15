@@ -6,11 +6,11 @@
 (import "safe.vec" :use [Vec])
 (defn sum-to [(n i64) (extra (Box i64))] (-> i64)
   (let [(mut total) (Box::into extra)]
-    (for i (range 0 n) (set! total (+ total i)))
+    (for [i (range 0 n)] (set! total (+ total i)))
     total))
 (defn squares [(n i64)] (-> (Vec i64))
   (let [(mut v) (Vec::new [i64])]
-    (for i (range 0 n) (Vec::push! (mut v) (* i i)))
+    (for [i (range 0 n)] (Vec::push! (mut v) (* i i)))
     v))
 (defn idle [] (-> i64) 0)
 (defn nine [(a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i (Box i64))] (-> i64)

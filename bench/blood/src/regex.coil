@@ -182,15 +182,15 @@
                   n (* 2 (Vec::len (.. re program names)))]
               (when (>= (Vec::len (.. re program literals)) threshold)
                 (set! (.dictionary re) (Some (Arc::new (ac/compile (.. re program literals))))))
-              (for i (range 0 n)
+              (for [i (range 0 n)]
                 (Vec::push! (mut (.result re)) -1))
               (if (.. re program complex)
-                  (for i (range 0 (+ n (.. re program guards)))
+                  (for [i (range 0 (+ n (.. re program guards)))]
                     (Vec::push! (mut (.. re back slots)) -1))
                   (do
-                    (for i (range 0 (Vec::len (.. re program code)))
+                    (for [i (range 0 (Vec::len (.. re program code)))]
                       (Vec::push! (mut (.. re pike seen)) 0))
-                    (for i (range 2 n)
+                    (for [i (range 2 n)]
                       (Vec::push! (mut (.. re pike tags)) -1))))
               (Some re))))))
 
@@ -352,7 +352,7 @@
     :else (let [hit (literal/find text at to (.prefix p) (.prefix-probe p))] (if (= hit to) -1 hit))))
 
 (defn clear-captures! [(result (mut (Vec i64)))] (-> void)
-  (for i (range 2 (Vec::len result)) (set! (mut result) i -1)))
+  (for [i (range 2 (Vec::len result))] (set! (mut result) i -1)))
 
 ;;; A strict end anchor determines the only possible positions of a fixed
 ;;; suffix. Walk that chain in reverse, decoding only its own scalars.
@@ -371,7 +371,7 @@
             flags (.flags p)
             (mut pos) to]
         (when whole (clear-captures! (mut result)))
-        (for pc (range 1 (+ (.suffix p) 1))
+        (for [pc (range 1 (+ (.suffix p) 1))]
           (let [ins (Vec::at (.code p) pc)
                 op (.op ins)]
             (cond
@@ -447,14 +447,14 @@
   (let [i (.count out)
         n (Vec::len tags)]
     (put! (mut (.threads out)) i (Thread :pc pc :start start))
-    (for j (range 0 n)
+    (for [j (range 0 n)]
       (put! (mut (.captures out)) (+ (* i n) j) (get tags j)))
     (set! (.count out) (+ i 1))))
 
 (defn record! [(result (mut (Vec i64))) (start i64) (end i64) (tags (ref (Vec i64)))] (-> void)
   (set! (mut result) 0 start)
   (set! (mut result) 1 end)
-  (for j (range 0 (Vec::len tags)) (set! (mut result) (+ j 2) (get tags j))))
+  (for [j (range 0 (Vec::len tags))] (set! (mut result) (+ j 2) (get tags j))))
 
 ;;; Expand one thread's epsilon closure in order, retaining the first visit to
 ;;; each instruction at a given input position. Two threads arriving there
@@ -534,15 +534,15 @@
   (let [n (Vec::len (.tags vm))]
     (set! (.count out) 0)
     (set! (.epoch vm) (+ (.epoch vm) 1))
-    (for i (range 0 (.count current))
+    (for [i (range 0 (.count current))]
       (let [thread (Vec::at (.threads current) i)]
         (when (and (>= (get result 0) 0) (> (.start thread) (get result 0))) (break))
-        (for j (range 0 n)
+        (for [j (range 0 n)]
           (set! (mut (.tags vm)) j (get (.captures current) (+ (* n i) j))))
         (when (expand! p (mut vm) (mut out) (mut result) text from to at ch thread)
           (break))))
     (when (and (not (.overflow vm)) (< (get result 0) 0) (or (not (.anchored p)) (= at from)))
-      (for j (range 0 n) (set! (mut (.tags vm)) j -1))
+      (for [j (range 0 n)] (set! (mut (.tags vm)) j -1))
       (expand! p
                (mut vm)
                (mut out)
@@ -624,7 +624,7 @@
         (if (= (& flags FOLD) 0)
             (let [n (- b a)]
               (when (> n (- to at)) (return-from :end -1))
-              (for i (range 0 n)
+              (for [i (range 0 n)]
                 (when (!= (Str::byte text (+ a i)) (Str::byte text (+ at i)))
                   (return-from :end -1)))
               (+ at n))
@@ -650,7 +650,7 @@
     :answer
       (if (and (not (.mixed p)) (>= (.extra inst) 0))
           (let [(mut pos) at]
-            (for i (range 0 (.extra inst))
+            (for [i (range 0 (.extra inst))]
               (when (<= pos from) (return-from :answer -1))
               (set! pos (c/previous text from pos (.flags p))))
             (run! p (mut vm) text from to pos (.arg inst) at))
@@ -663,7 +663,7 @@
               (< upper 0) (set! pos from)
               (.mixed p) (set! pos (if (< (- at from) (* 4 upper)) from (- at (* 4 upper))))
               :else
-              (for i (range 0 upper)
+              (for [i (range 0 upper)]
                 (when (= pos from) (break))
                 (set! pos (c/previous text from pos (.flags p)))))
             (while (and (<= pos at) (> (.fuel vm) 0))
@@ -773,7 +773,7 @@
     (set! (.. re back top) 0)
     (set! (.. re back used) 0)
     (set! (.. re back fuel) (+ 1000000 (* 512 (- to from))))
-    (for i (range 0 (Vec::len (.. re back slots)))
+    (for [i (range 0 (Vec::len (.. re back slots)))]
       (set! (mut (.. re back slots)) i -1))
     (while (<= at to)
       (set! at (candidate (.program re) text from to at))
@@ -781,7 +781,7 @@
       (set! (mut (.. re back slots)) 0 at)
       (let [end (run! (.program re) (mut (.back re)) text from to at (.. re program entry) -1)]
         (when (>= end 0)
-          (for i (range 0 (Vec::len (.result re)))
+          (for [i (range 0 (Vec::len (.result re)))]
             (set! (mut (.result re)) i (get (.. re back slots) i)))
           (set! (mut (.result re)) 1 end)
           (break))

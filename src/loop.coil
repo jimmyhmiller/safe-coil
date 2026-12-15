@@ -1,19 +1,33 @@
 ;;; `for` for safe collections.
 ;;;
-;;; `(for (ref NAME) XS BODY…)` and `(for (mut NAME) XS BODY…)` loop over a
+;;; `(for [(ref NAME) XS] BODY…)` and `(for [(mut NAME) XS] BODY…)` loop over a
 ;;; collection that hands out references to its elements (`Each`, `EachMut` of
 ;;; `safe.core`), as `each` and `each-mut` do: Coil's own `for` hands each element
 ;;; out as a value of a type parameter, which can never be a reference. Any other
-;;; `for` is Coil's own.
+;;; `for` is Coil's own, binding vector and all. A `(ref NAME)` or `(mut NAME)`
+;;; binding is the vector's only one.
 (module safe.loop)
 (import "coil.primitive" :as primitive)
 (export for)
 (import "coil.core" :as core :use *)
 (import "safe.core" :use [each each-mut])
 
-(defn for [(binding Code) (xs Code) & (body Code)] (-> Code)
-  (cond (and (primitive/code-list? binding) (= (len binding) 2) (primitive/code-eq (get binding 0) `ref))
-          `(each [~(get binding 1) ~xs] ~@body)
-        (and (primitive/code-list? binding) (= (len binding) 2) (primitive/code-eq (get binding 0) `mut))
-          `(each-mut [~(get binding 1) ~xs] ~@body)
-        :else `(core/for ~binding ~xs ~@body)))
+;;; Whether pattern P is `(HEAD NAME)`.
+(defn reference? [(p Code) (head Code)] (-> bool)
+  (and (primitive/code-list? p)
+       (and (not (primitive/code-vector? p))
+            (and (= (len p) 2) (primitive/code-eq (get p 0) head)))))
+
+(defn for [(bindings Code) & (body Code)] (-> Code)
+  (cond (and (primitive/code-vector? bindings) (= (len bindings) 2) (reference? (get bindings 0) `ref))
+          `(each [~(get (get bindings 0) 1) ~(get bindings 1)] ~@body)
+        (and (primitive/code-vector? bindings) (= (len bindings) 2) (reference? (get bindings 0) `mut))
+          `(each-mut [~(get (get bindings 0) 1) ~(get bindings 1)] ~@body)
+        (and (primitive/code-vector? bindings)
+             (block :found
+               (core/for [p (iter bindings)]
+                 (when (or (reference? p `ref) (reference? p `mut)) (return-from :found true)))
+               false))
+          (primitive/error "for: a (ref NAME) or (mut NAME) binding over a safe collection is the vector's only one: (for [(ref NAME) XS] body…)")
+        :else `(core/for ~bindings ~@body)))
+

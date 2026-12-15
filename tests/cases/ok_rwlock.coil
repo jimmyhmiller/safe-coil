@@ -15,7 +15,7 @@
     (each [n (Reading::get reading)] (set! sum (+ sum (primitive/load n))))
     sum))
 (defn fill! [(numbers (Arc (RwLock (Vec i64)))) (from i64) (count i64)] (-> void)
-  (for i (range 0 count)
+  (for [i (range 0 count)]
     (let [(mut writing) (RwLock::write (Arc::get numbers))]
       (Vec::push! (mut (Writing::get-mut (mut writing))) (+ from i))))
   0)

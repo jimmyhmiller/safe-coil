@@ -42,7 +42,7 @@
   (if (.object row)
       (let [n (/ (len (.items row)) 2)
             (mut object) (j/object-room! (mut d) n)]
-        (for i (range n)
+        (for [i (range n)]
           (j/put! (mut d) (mut object) (get (.items row) (* 2 i)) (get (.items row) (+ 1 (* 2 i)))))
         (j/finish! (mut d) j/Object (.lo object)))
       (j/pack! (mut d) j/Array (.items row) 0 (len (.items row)))))
@@ -63,11 +63,11 @@
       (when (or (< depth open) (and (not leaf) (or (= depth 0) (!= depth open))))
         (return-from :out (Err (Str::from "unexpected JSON stream depth"))))
       (when (= depth 0) (return-from :out (Ok (j/item d event 1))))
-      (for i (range 1 open)
+      (for [i (range 1 open)]
         (let [previous (.key (Vec::at (.stack b) i))]
           (unless (= (j/compare d previous (j/item d keys (- i 1))) 0)
             (return-from :out (Err (Str::from "JSON stream left a container open"))))))
-      (for i (range open depth)
+      (for [i (range open depth)]
         (let [key (if (= i 0) (j/nil) (j/item d keys (- i 1)))
               object (= (j/kind (j/item d keys i)) j/StringValue)]
           (Vec::push! (mut (.stack b))

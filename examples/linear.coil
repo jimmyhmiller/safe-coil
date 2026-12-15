@@ -81,7 +81,7 @@
 (defn fan-out [(n i64)] (-> i64)
   (let [(mut threads) (Vec::new [Thread])
         (mut total) 0]
-    (for i (range 1 (+ n 1))
+    (for [i (range 1 (+ n 1))]
       (Vec::push! (mut threads) (start i)))
     (let [(mut join-all) (lambda (Ends Thread) [(mut total)] [t] (set! total (+ total (join t))))]
       (end-each threads (mut join-all)))
@@ -196,7 +196,7 @@
 
 (defn tally [(buckets i64)] (-> Tally)
   (let [(mut counts) (Vec::new [i64])]
-    (for i (range 0 buckets) (Vec::push! (mut counts) 0))
+    (for [i (range 0 buckets)] (Vec::push! (mut counts) 0))
     (Tally :counts counts)))
 
 (defn record! [(t (mut Tally)) (bucket i64)] (-> void)
@@ -273,7 +273,7 @@
 
 (defn member-of [(members (ref (Vec Member))) (index i64)] (-> i64)
   (let [(mut k) -1]
-    (for i (range 0 (Vec::len members))
+    (for [i (range 0 (Vec::len members))]
       (when (= (.index (.h (Vec::at members i))) index) (set! k i)))
     k))
 

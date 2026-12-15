@@ -12,7 +12,7 @@
   (let [(mut people) (Vec::new [Person])]
     (Vec::push! (mut people) (Person :name (Str::from "Ada") :age 36))
     (Vec::push! (mut people) (Person :name (Str::from "Grace") :age -1))
-    (for i (range 0 (Vec::len people))
+    (for [i (range 0 (Vec::len people))]
       (let [line (describe (Vec::at people i))]
         (println "{} ({} bytes)" line (Str::len line))))
     ; a string in memory a Lease gives, formatted into and copied from the same lease

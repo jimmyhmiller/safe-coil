@@ -52,7 +52,7 @@
     (when fold (return-from :done 0))
     (let [n (Str::len pattern)
           (mut star) -1]
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (let [b (Str::byte pattern i)]
           (when (or (= b 63) (= b 91) (= b 92) (= b 123)) (return-from :done 0))
           (when (= b 42)
@@ -65,7 +65,7 @@
 ;;; leaving such a pattern for the full matcher.
 (defn possible? [(pattern (ref Str)) (prefix (ref Str))] (-> bool)
   (block :answer
-    (for i (range 0 (Str::len prefix))
+    (for [i (range 0 (Str::len prefix))]
       (when (>= i (Str::len pattern)) (return-from :answer false))
       (let [ch (Str::byte pattern i)]
         (when (or (= ch 42) (= ch 63) (= ch 91) (= ch 92) (= ch 123))
@@ -175,7 +175,7 @@
     :found
       (let [env (sys/environment)
             (mut home) (Str::new)]
-        (for i (range 0 (Vec::len env))
+        (for [i (range 0 (Vec::len env))]
           (let [v (Vec::at env i)
                 n (Str::len v)]
             (when (and (> n 16) (mem/same? v 0 16 "XDG_CONFIG_HOME="))
@@ -205,7 +205,7 @@
                                 (= (Str::byte a i) (Str::byte b i)))
                       (when (= (Str::byte a i) 47) (set! common (+ i 1)))
                       (set! i (+ i 1)))
-                    (for k (range common (Str::len a))
+                    (for [k (range common (Str::len a))]
                       (when (= (Str::byte a k) 47) (Str::push-text! (mut relative) "../")))
                     (mem/append! (mut relative) b common (Str::len b))
                     relative))))))
@@ -250,7 +250,7 @@
                                               15))))))))))))
     (when (> (Vec::len extra) 0)
       (let [relative (from-cwd prefix)]
-        (for i (range 0 (Vec::len extra))
+        (for [i (range 0 (Vec::len extra))]
           (load-rules! (mut rules) (Vec::at extra i) base relative 0 (.fold opts)))))
     (Scope :rules (Arc::new rules) :repo repo)))
 
@@ -285,7 +285,7 @@
         (let [repo (or (.repo parent) (!= (& files 1) 0))
               before (Arc::get (.rules parent))
               (mut rules) (Vec::new [Rule])]
-          (for i (range 0 (Vec::len before))
+          (for [i (range 0 (Vec::len before))]
             (let [r (Vec::at before i)]
               (Vec::push! (mut rules)
                           (Rule
@@ -321,7 +321,7 @@
   (let [rules (Arc::get (.rules scope))
         (mut rank) -1
         (mut excluded) false]
-    (for i (range 0 (Vec::len rules))
+    (for [i (range 0 (Vec::len rules))]
       (let [r (Vec::at rules i)]
         (when (and (>= (.rank r) rank)
                    (or dir (not (.directory r)))

@@ -262,12 +262,12 @@
 
 (defn arg [(p (ref Program)) (head i64) (index i64)] (-> i64)
   (let [(mut at) head]
-    (for j (range 0 index) (set! at (.b (node p at))))
+    (for [j (range 0 index)] (set! at (.b (node p at))))
     (.a (node p at))))
 
 (defn function-id [(p (ref Program)) (id i64)] (-> i64)
   (block :found
-    (for i (range 0 (len (.funcs p)))
+    (for [i (range 0 (len (.funcs p)))]
       (when (= (.id (Vec::at (.funcs p) i)) id) (return-from :found i)))
     -1))
 
@@ -305,7 +305,7 @@
                   :c 0
                   :d 0))
     (Vec::push! (mut (.lines p)) 0)
-    (for i (range 0 user-slot)
+    (for [i (range 0 user-slot)]
       (add-slot! (mut p)
                  (Str::from (case i
                               v-fs "FS"
@@ -531,7 +531,7 @@
     (unless (= (kind r) ident) (fail! (mut r) "expected variable") (return-from :id 0))
     (let [name (token-text r)]
       (advance! (mut r))
-      (for i (range 0 (len (.params r)))
+      (for [i (range 0 (len (.params r)))]
         (let [id (get (.params r) i)]
           (when (Str::eq? name (Vec::at (.names (.pg r)) id)) (return-from :id id))))
       (let [id (add-global! (mut (.pg r)) name)]
@@ -984,7 +984,7 @@
         (let [name (token-text r)]
           (when (Str::eq? name (Vec::at (.names (.pg r)) id))
             (fail! (mut r) "function name used as a parameter"))
-          (for i (range 0 (len (.params r)))
+          (for [i (range 0 (len (.params r)))]
             (when (Str::eq? name (Vec::at (.names (.pg r)) (get (.params r) i)))
               (fail! (mut r) "duplicate parameter name")))
           (let [slot (add-slot! (mut (.pg r)) name true)]
@@ -1025,7 +1025,7 @@
 ;;; actual argument to be an array, even through mutually recursive calls.
 (defn resolve-calls! [(p (mut Program))] (-> void)
   (block :done
-    (for i (range 1 (len (.code p)))
+    (for [i (range 1 (len (.code p)))]
       (let [n (node p i)
             op (.op n)
             slot
@@ -1047,12 +1047,12 @@
     (let [(mut changed) true]
       (while changed
         (set! changed false)
-        (for i (range 1 (len (.code p)))
+        (for [i (range 1 (len (.code p)))]
           (let [n (node p i)]
             (when (= (.op n) invoke)
               (let [params (borrow (.params (Vec::at (.funcs p) (.b n))))
                     (mut args) (.a n)]
-                (for j (range 0 (len params))
+                (for [j (range 0 (len params))]
                   (when (= args 0) (break))
                   (let [item (node p args)
                         actual (node p (.a item))]

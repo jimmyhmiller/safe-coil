@@ -78,7 +78,7 @@
               (Some [t]
                     (let [label (tree/path t (.root t))]
                       (render! (mut r) o label t))))
-            (for i (range 0 (Vec::len (.roots o)))
+            (for [i (range 0 (Vec::len (.roots o)))]
               (let [path (Vec::at (.roots o) i)
                     t (fs/scan config path (mut state))]
                 (render! (mut r) o path t)

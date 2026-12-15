@@ -28,14 +28,14 @@
 (defn expands? [(s (ref Str))] (-> bool)
   (block :yes
     (let [n (Str::len s)]
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (when (and (= (Str::byte s i) 123) (> (token s i n) 0))
           (return-from :yes true))))
     false))
 
 (defn valid? [(args (ref (Vec Str))) (batch bool)] (-> bool)
   (let [(mut fields) 0]
-    (for i (range 0 (Vec::len args))
+    (for [i (range 0 (Vec::len args))]
       (when (expands? (Vec::at args i)) (set! fields (+ fields 1))))
     (or (not batch) (<= fields 1))))
 
@@ -71,16 +71,16 @@
   (when (> (Vec::len (.names b)) 0)
     (let [(mut argv) (Vec::new [Str])
           (mut appended) false]
-      (for i (range 0 (Vec::len args))
+      (for [i (range 0 (Vec::len args))]
         (let [arg (Vec::at args i)]
           (if (expands? arg)
               (do
                 (set! appended true)
-                (for j (range 0 (Vec::len (.names b)))
+                (for [j (range 0 (Vec::len (.names b)))]
                   (Vec::push! (mut argv) (expand arg (Vec::at (.names b) j)))))
               (Vec::push! (mut argv) (clone arg)))))
       (unless appended
-        (for j (range 0 (Vec::len (.names b)))
+        (for [j (range 0 (Vec::len (.names b)))]
           (Vec::push! (mut argv) (clone (Vec::at (.names b) j)))))
       (let [status (proc/run! argv)]
         (when (< status 0)

@@ -46,6 +46,6 @@
 (defn indices [(T Indexed)] [(data (ref T)) (n i64) (reverse bool)] (-> (Vec i64))
   (let [(mut order) (Vec::new [i64])]
     (Vec::reserve! (mut order) n)
-    (for i (range 0 n) (Vec::push! (mut order) i))
+    (for [i (range 0 n)] (Vec::push! (mut order) i))
     (sort! data (mut order) reverse)
     order))

@@ -189,7 +189,7 @@
             (compiled (Option Query))] (-> i64)
   (let [queue (Jobs::start first n)
         (mut tasks) (Vec::new [(Task Outcome)])]
-    (for i (range 1 n)
+    (for [i (range 1 n)]
       (Vec::push! (mut tasks) (launch s queue compiled)))
     (let [(mut total)
             (match (move compiled)

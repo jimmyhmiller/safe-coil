@@ -117,7 +117,7 @@
       (let [doubled (* 2 (len (.items v)))
             size (cond (> need doubled) need (< doubled 4) 4 :else doubled)
             bigger (room-in [T A] (field v alloc) size)]
-        (for i (range 0 (.count v))
+        (for [i (range 0 (.count v))]
           (store! (primitive/index (data bigger) i)
                   (take! [T] (primitive/index (data (.items v)) i))))
         (release-in [T A] (field v alloc) (.items v))
@@ -336,7 +336,7 @@
 (impl [(T Clone Droppable)] Clone (Vec T)
   (clone [(v (ref (Vec T)))] (-> (Vec T))
     (let [(mut out) (Vec::new [T])]
-      (for i (range 0 (Vec::len v))
+      (for [i (range 0 (Vec::len v))]
         (Vec::push! (mut out) (clone (Vec::at v i))))
       out)))
 
@@ -369,7 +369,7 @@
   (drop [(self (mut (VecIn T A)))] (-> void)
     (unsafe
       (when (drops? (field self alloc))
-        (for i (range 0 (.count self))
+        (for [i (range 0 (.count self))]
           (let [value (take! [T] (primitive/index (data (.items self)) i))] 0)))
       (release-in [T A] (field self alloc) (.items self))
       0)))

@@ -20,23 +20,23 @@
 
 (defn keep [(T Droppable) (F (Test T))] [(xs (ref (Vec T))) (test (mut F))] (-> (Vec i64))
   (let [(mut out) (Vec::new [i64])]
-    (for i (range 0 (len xs))
+    (for [i (range 0 (len xs))]
       (when (Test::run (mut test) (Vec::at xs i)) (Vec::push! (mut out) i)))
     out))
 
 (defn turn [(T Droppable) (U Droppable) (F (Turn T U))] [(xs (ref (Vec T))) (f (mut F))] (-> (Vec U))
   (let [(mut out) (Vec::new [U])]
-    (for (ref x) xs (Vec::push! (mut out) (Turn::run (mut f) x)))
+    (for [(ref x) xs] (Vec::push! (mut out) (Turn::run (mut f) x)))
     out))
 
 (defn fold [(A Droppable) (T Droppable) (F (Step A T))] [(xs (ref (Vec T))) (start A) (f (mut F))] (-> A)
   (let [(mut acc) start]
-    (for (ref x) xs (set! acc (Step::run (mut f) acc x)))
+    (for [(ref x) xs] (set! acc (Step::run (mut f) acc x)))
     acc))
 
 ;;; Sort XS in place: insertion sort, by BEFORE.
 (defn sort-by! [(T Droppable) (F (Before T))] [(xs (mut (Vec T))) (before (mut F))] (-> void)
-  (for i (range 1 (len xs))
+  (for [i (range 1 (len xs))]
     (let [(mut j) i]
       (while (and (> j 0) (Before::run (mut before) (Vec::at xs j) (Vec::at xs (- j 1))))
         (Vec::swap! (mut xs) j (- j 1))
@@ -84,13 +84,13 @@
     (Vec::push! (mut orders) (order 4 "ada" 3000 2))
 
     (let [(mut all) (rules 10000 "ada")]
-      (for (mut o) orders
-        (for (mut r) all (Rule::run (mut r) (mut o)))))
+      (for [(mut o) orders]
+        (for [(mut r) all] (Rule::run (mut r) (mut o)))))
 
     (let [min-cents 2000
           (mut big) (lambda (Test Order) [(ref min-cents)] [o] (>= (.cents o) min-cents))]
       (print "orders over {}: " min-cents)
-      (for (ref i) (keep orders (mut big)) (print "{} " (.id (Vec::at orders i))))
+      (for [(ref i) (keep orders (mut big))] (print "{} " (.id (Vec::at orders i))))
       (println ""))
 
     (let [(mut cents-of) (lambda (Turn Order i64) [] [o] (.cents o))
@@ -100,6 +100,6 @@
 
     (let [(mut by-cents) (lambda (Before Order) [] [a b] (< (.cents a) (.cents b)))]
       (sort-by! (mut orders) (mut by-cents)))
-    (for (ref o) orders
+    (for [(ref o) orders]
       (println "#{} {} {}" (.id o) (.customer o) (.cents o))))
   0)

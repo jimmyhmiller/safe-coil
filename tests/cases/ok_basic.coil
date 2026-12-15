@@ -14,7 +14,7 @@
 (defn main [] (-> i64)
   (let [(mut l) (Line :a (Pt :x 1 :y 2) :b (Pt :x 3 :y 4)) (mut total) 0]
     (bump (mut (.a l)))
-    (for i (range 0 3) (set! total (+ total i)))
+    (for [i (range 0 3)] (set! total (+ total i)))
     (let [r (pick (.a l) (.b l))] (println "{} {}" (.x r) total))
     (both (mut (.a l)) (.b l))
     total))

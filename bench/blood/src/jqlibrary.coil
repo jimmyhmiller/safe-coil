@@ -25,7 +25,7 @@
 
 (defn cached [(libs (ref (Vec Library))) (file (ref File))] (-> i64)
   (block :out
-    (for i (range (len libs))
+    (for [i (range (len libs))]
       (when (same? (.. (Vec::at libs i) file path) (.path file))
         (return-from :out i)))
     -1))
@@ -88,7 +88,7 @@
         (mut folder) (Str::copy base)]
     (assert (> (Str::len root) 0))
     (mem/append! (mut folder) name 0 start)
-    (for n (range 2)
+    (for [n (range 2)]
       (let [(mut path) (Str::copy root)]
         (when (!= (Str::byte path (- (Str::len path) 1)) 47)
           (Str::push! (mut path) 47))
@@ -114,7 +114,7 @@
     (unless (valid? name) (return-from :out (Err (Str::from "invalid module name"))))
     (let [(mut files) (Vec::new [File])
           size (case (j/kind search) j/Array (j/n search) j/Missing 0 1)]
-      (for i (range size)
+      (for [i (range size)]
         (let [item (if (= (j/kind search) j/Array) (j/item d search i) search)]
           (when (or (= (j/kind item) j/Null) (and (= (j/kind item) j/StringValue) (= (j/n item) 0)))
             (return-from :out (Ok files)))
@@ -127,9 +127,9 @@
                     (return-from :out (Err (Str::from "module search path leaves its library root"))))
               (Some [base]
                     (if (< parent 0)
-                        (for root (range (len roots)) (add! (mut files) roots root base name data))
+                        (for [root (range (len roots))] (add! (mut files) roots root base name data))
                         (add! (mut files) roots (.. (Vec::at libs parent) file root) base name data)))))))
-      (for root (range (len roots))
+      (for [root (range (len roots))]
         (when (= (Str::len (Vec::at roots root)) 0) (break))
         (add! (mut files) roots root (Str::new) name data))
       (Ok files))))
@@ -144,7 +144,7 @@
 
 (defn extend [(d (mut Doc)) (v Value)] (-> j/Builder)
   (let [(mut b) (j/object d)]
-    (for i (range (j/n v))
+    (for [i (range (j/n v))]
       (let [k (j/key d v i)
             item (j/child d v i)]
         (j/put! (mut d) (mut b) k item)))

@@ -36,7 +36,7 @@
     (unless (= (j/kind v) j/Literal) (return-from :done (None [i64])))
     (let [s (j/extract doc v)
           (mut n) (: 0 i128)]
-      (for i (range 0 (Str::len s))
+      (for [i (range 0 (Str::len s))]
         (let [digit (- (cast i64 (Str::byte s i)) 48)]
           (when (or (< digit 0) (> digit 9)) (return-from :done (None [i64])))
           (set! n (+ (* n 10) (cast i128 digit)))
@@ -117,7 +117,7 @@
             (if dir
                 (let [path (if (= depth 0) (clone name) (files/joined prefix name))
                       id (tree/directory! (mut p) parent depth path a flags)]
-                  (for i (range 1 (j/n v))
+                  (for [i (range 1 (j/n v))]
                     (unless (import-node! doc
                                           (j/child doc v i)
                                           id
@@ -208,7 +208,7 @@
         (mem/clear! (mut out)))
       (when dir
         (let [children (hierarchy/children family id)]
-          (for i (range 0 (Vec::len children))
+          (for [i (range 0 (Vec::len children))]
             (Str::push! (mut out) 44)
             (unless (export-node! (mut out) t family (Vec::at children i) fd)
               (return-from :answer false))))

@@ -5,5 +5,5 @@
 (defn main [] (-> i64)
   (let [(mut xs) (Vec::new [i64])]
     (Vec::push! (mut xs) 3)
-    (for (ref x) xs (Vec::push! (mut xs) x))
+    (for [(ref x) xs] (Vec::push! (mut xs) x))
     0))

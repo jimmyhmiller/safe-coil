@@ -17,7 +17,7 @@
     out))
 
 (defn html! [(out (mut Str)) (s (ref Str))] (-> void)
-  (for i (range (Str::len s))
+  (for [i (range (Str::len s))]
     (let [c (Str::byte s i)]
       (case (cast i64 c)
         38 (Str::push-text! (mut out) "&amp;")
@@ -28,7 +28,7 @@
         (Str::push! (mut out) c)))))
 
 (defn uri! [(out (mut Str)) (s (ref Str))] (-> void)
-  (for i (range (Str::len s))
+  (for [i (range (Str::len s))]
     (let [c (Str::byte s i)]
       (if (or (q/name-start? c) (t/digit? c) (= c 45) (= c 46) (= c 126))
           (Str::push! (mut out) c)
@@ -84,7 +84,7 @@
   (block :out
     (let [(mut v) 0
           (mut count) 0]
-      (for i (range (Str::len s))
+      (for [i (range (Str::len s))]
         (let [b (cast i64 (Str::byte s i))]
           (when (= b 61) (break))
           (let [x (decode64 b)]
@@ -113,7 +113,7 @@
     (do
       (when (= op q/CSV) (Str::push! (mut out) 34))
       (when (= op q/Shell) (Str::push! (mut out) 39))
-      (for i (range (j/start v) (j/end v))
+      (for [i (range (j/start v) (j/end v))]
         (let [c (Str::byte (j/text d v) i)]
           (cond
             (and (= op q/CSV) (= c 34)) (Str::push-text! (mut out) "\"\"")
@@ -136,7 +136,7 @@
             sep (cond (= op q/CSV) 44 (= op q/TSV) 9 :else 32)]
         (unless (or array (= op q/Shell))
           (return-from :out (Err (str-of "{} cannot be csv-formatted, only array" (j/article v)))))
-        (for i (range (if array (j/n v) 1))
+        (for [i (range (if array (j/n v) 1))]
           (let [x (if array (j/item d v i) v)]
             (when (j/container? x)
               (when (= op q/Shell)
@@ -188,7 +188,7 @@
   (block
     :out
       (let [(mut n) 0]
-        (for i (range lo hi)
+        (for [i (range lo hi)]
           (let [c (Str::byte s i)]
             (unless (t/digit? c) (return-from :out -1))
             (set! n (+ (* n 10) (- (cast i64 c) 48)))))
@@ -224,7 +224,7 @@
                      (>= second 0)
                      (<= second 60))
             (let [(mut days) (+ (year-start year) day -1)]
-              (for m (range 1 month) (set! days (+ days (month-days year m))))
+              (for [m (range 1 month)] (set! days (+ days (month-days year m))))
               (return-from :out (Ok (j/integer (+ (* days 86400) (* hour 3600) (* minute 60) second))))))))
       (Err (str-of "date \"{}\" does not match \"%Y-%m-%dT%H:%M:%SZ\"" s)))))
 

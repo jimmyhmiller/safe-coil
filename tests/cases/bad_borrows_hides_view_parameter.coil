@@ -10,5 +10,5 @@
         n 1]
     (Vec::push! (mut v) 5)
     (let [r (pass (Seen :s (Vec::slice v 0 1)) n)]
-      (for i (range 0 100) (Vec::push! (mut v) i))
+      (for [i (range 0 100)] (Vec::push! (mut v) i))
       (primitive/load (Slice::at (field r s) 0)))))

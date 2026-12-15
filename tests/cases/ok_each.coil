@@ -15,7 +15,7 @@
 (defn main [] (-> i64)
   (let [(mut v) (Vec::new [i64])
         (mut names) (Vec::new [Str])]
-    (for i (range 0 5) (Vec::push! (mut v) i))
+    (for [i (range 0 5)] (Vec::push! (mut v) i))
     (double! (mut v))
     (each-mut [x v] (set! x (+ 1 (primitive/load x))))
     (let [(mut middle) (Vec::slice-mut (mut v) 1 4)]

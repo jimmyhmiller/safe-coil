@@ -52,9 +52,9 @@
                 :first 0
                 :tail 0
                 :mask 0)]
-        (for i (range 256)
+        (for [i (range 256)]
           (Vec::push! (mut (.buckets index)) (Member :prefix empty :id -1))))
-      (for i (range (j/n v))
+      (for [i (range (j/n v))]
         (let [key (j/key d v i)
               start (- (j/start key) 1)
               cell (+ (.at v) (* 2 i) 1)
@@ -78,10 +78,10 @@
                 (mut body) (scan/layout (.base l) (+ start size))]
             (scan/step! (mut header) (.input d) size type)
             (when (= type Nested)
-              (for k (range (len (.slots l))) (Vec::push! (mut (.slots body)) -1))
+              (for [k (range (len (.slots l)))] (Vec::push! (mut (.slots body)) -1))
               (unless (scan/describe! (mut body) d item cell) (return-from :out (new)))
               (scan/prefix! (mut body) (.input d) (.at body) scan/Fixed)
-              (for k (range (len (.slots body)))
+              (for [k (range (len (.slots body)))]
                 (let [slot (get (.slots body) k)]
                   (when (>= slot 0)
                     (set! (.target (Vec::at-mut (mut (.steps body)) slot)) (target l k))))))
@@ -114,7 +114,7 @@
             (mut at) (+ start 1)
             (mut seen) (cast u64 0)]
         (unless (and (> n 0) (< start end) (= (Str::byte s start) 123)) (return-from :miss -1))
-        (for i (range n)
+        (for [i (range n)]
           (when (>= (+ at 16) end) (return-from :miss -1))
           (let [entry (lookup index s at)
                 id (.id entry)]

@@ -170,7 +170,7 @@
       (let [n (- end start)
             m (- to from)
             count (if (< n m) n m)]
-        (for k (range 0 count)
+        (for [k (range 0 count)]
           (let [x (Str::byte a (+ start k))
                 y (Str::byte b (+ from k))]
             (when (!= x y) (return-from :result (if (< x y) -1 1)))))
@@ -183,6 +183,6 @@
   (check-range a lo hi)
   (and (= (- hi lo) (size b))
        (block :ok
-         (for i (range lo hi)
+         (for [i (range lo hi)]
            (when (!= (Str::byte a i) (nth b (- i lo))) (return-from :ok false)))
          true)))

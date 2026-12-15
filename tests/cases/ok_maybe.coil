@@ -5,7 +5,7 @@
 (import "safe.maybe" :use [Maybe if-found when-found])
 (defn find :safe/borrows "xs" [(xs (ref (Vec i64))) (want i64)] (-> (Maybe i64))
   (block :out
-    (for i (range 0 (len xs))
+    (for [i (range 0 (len xs))]
       (when (= (get xs i) want) (return-from :out (Maybe::found (Vec::at xs i)))))
     (Maybe::nothing)))
 (defn main [] (-> i64)

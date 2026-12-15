@@ -64,7 +64,7 @@
         y (+ (.year date) carry)
         month (- (.month date) (* carry 12))
         (mut days) (+ (calendar/year-start y) (.day date) -1)]
-    (for i (range 1 month) (set! days (+ days (calendar/month-days y i))))
+    (for [i (range 1 month)] (set! days (+ days (calendar/month-days y i))))
     (+ (* days 86400) (* 3600 (.hour date)) (* 60 (.minute date)) (.second date))))
 
 (defn component [(d (ref Doc)) (v Value) (i i64)] (-> i64)
@@ -77,7 +77,7 @@
         (return-from :out (if (valid? x) (Some x) (None [f64])))))
     (unless (and (= (j/kind v) j/Array) (>= (j/n v) 3) (<= (j/n v) 8))
       (return-from :out (None [f64])))
-    (for i (range (j/n v))
+    (for [i (range (j/n v))]
       (let [item (j/item d v i)]
         (unless (and (j/numeric? item) (<= (math/abs (j/magnitude d item)) 1000000.0))
           (return-from :out (None [f64])))))
@@ -182,7 +182,7 @@
 (defn number! [(out (mut Str)) (n i64) (width i64) (padding i64)] (-> void)
   (let [text (str-of "{}" n)]
     (unless (= padding 45)
-      (for i (range (Str::len text) width)
+      (for [i (range (Str::len text) width)]
         (Str::push! (mut out) (if (= padding 95) 32 48))))
     (Str::append! (mut out) text)))
 
@@ -305,7 +305,7 @@
 (defn letters! [(s (ref Str)) (p (mut Fields)) (name (ref Str)) (width i64)] (-> bool)
   (block :out
     (unless (<= (+ (.pos p) width) (Str::len s)) (return-from :out false))
-    (for i (range width)
+    (for [i (range width)]
       (unless (= (| (Str::byte s (+ (.pos p) i)) 32) (| (Str::byte name i) 32))
         (return-from :out false)))
     (set! (.pos p) (+ (.pos p) width))
@@ -313,7 +313,7 @@
 
 (defn named! [(s (ref Str)) (p (mut Fields)) (month bool)] (-> bool)
   (block :out
-    (for i (range (if month 12 7))
+    (for [i (range (if month 12 7))]
       (let [name (if month (month-name (+ i 1)) (weekday-name i))]
         (when (or (letters! s (mut p) name (Str::len name)) (letters! s (mut p) name 3))
           (if month (set! (.. p date month) (+ i 1)) (set! (.weekday p) i))

@@ -87,7 +87,7 @@
 ;;; same directory are both valid searches, even on different threads.
 (defn seen? [(ancestors (ref (Vec Identity))) (a (ref files/Attr))] (-> bool)
   (block :found
-    (for i (range 0 (Vec::len ancestors))
+    (for [i (range 0 (Vec::len ancestors))]
       (let [d (Vec::at ancestors i)]
         (when (and (= (.dev d) (.dev a)) (= (.ino d) (.ino a)))
           (return-from :found true))))
@@ -127,7 +127,7 @@
       (let [ancestors (borrow (.seen parent))
             n (Vec::len ancestors)]
         (Vec::reserve! (mut seen) (+ n 1))
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           (let [id (Vec::at ancestors i)]
             (Vec::push! (mut seen) (Identity :dev (.dev id) :ino (.ino id)))))
         (track! (mut seen) info)))
@@ -297,7 +297,7 @@
   (let [(mut batch) other]
     (when (.failed batch) (set! (.failed out) true))
     (Vec::reserve! (mut (.paths out)) (Vec::len (.paths batch)))
-    (for i (range 0 (Vec::len (.paths batch)))
+    (for [i (range 0 (Vec::len (.paths batch)))]
       (Vec::push! (mut (.paths out))
                   (replace! (mut (Vec::at-mut (mut (.paths batch)) i)) (Str::new)))
       (when (> (.sort out) 1)
@@ -314,7 +314,7 @@
           (mut paths) (.paths results)
           (mut out) (Vec::new [Str])]
       (Vec::reserve! (mut out) n)
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (let [j (Vec::at order i)]
           (Vec::push! (mut out) (replace! (mut (Vec::at-mut (mut paths) j)) (Str::new)))))
       (Some out))))
@@ -336,7 +336,7 @@
             (let [n (jobs/workers (.jobs opts))
                   queue (Jobs::start first n)
                   (mut tasks) (Vec::new [(Task Found)])]
-              (for i (range 1 n)
+              (for [i (range 1 n)]
                 (Vec::push! (mut tasks) (spawn (gather (Jobs::clone queue) plan))))
               (let [(mut result) (gather (Jobs::clone queue) plan)]
                 (loop (match (Vec::pop! (mut tasks))

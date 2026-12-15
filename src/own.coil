@@ -4,7 +4,7 @@
 ;;;   (let [(mut shapes) (Vec::new [(Own (dyn Shape))])]
 ;;;     (Vec::push! (mut shapes) (own Shape (Square :side 3)))
 ;;;     (Vec::push! (mut shapes) (own Shape (Circle :r 2)))
-;;;     (for (mut s) shapes (grow (Own::get-mut (mut s)) 1)))
+;;;     (for [(mut s) shapes] (grow (Own::get-mut (mut s)) 1)))
 ;;;
 ;;; A `(dyn T)` is an exclusive reference: it lends, it does not own. An `Own`
 ;;; owns the value and drops it, as the value's own type drops it. It keeps no

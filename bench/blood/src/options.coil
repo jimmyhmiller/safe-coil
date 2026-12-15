@@ -21,14 +21,14 @@
   (block :done
     (let [n (Str::len option)]
       (if (= n 2)
-          (for j (range 0 (size short))
+          (for [j (range 0 (size short))]
             (when (= (nth short j) (Str::byte option 1)) (return-from :done true)))
           (let [(mut start) 0]
-            (for j (range 0 (+ (size long) 1))
+            (for [j (range 0 (+ (size long) 1))]
               (when (or (= j (size long)) (= (nth long j) 32))
                 (when (= (- n 2) (- j start))
                   (let [(mut equal) true]
-                    (for k (range 0 (- n 2))
+                    (for [k (range 0 (- n 2))]
                       (when (!= (Str::byte option (+ 2 k)) (nth long (+ start k)))
                         (set! equal false)))
                     (when equal (return-from :done true))))
@@ -104,7 +104,7 @@
 
 (defn lower [(s (ref Str))] (-> Str)
   (let [(mut out) (Str::with-capacity (Str::len s))]
-    (for i (range 0 (Str::len s))
+    (for [i (range 0 (Str::len s))]
       (let [c (Str::byte s i)]
         (Str::push! (mut out) (if (and (>= c 65) (<= c 90)) (| c 32) c))))
     out))
@@ -157,7 +157,7 @@
                     (and binary has-i (= suffix n))
                     (and (!= suffix n) (or (!= (+ suffix 1) n) (!= (Str::byte unit (- suffix i)) 98))))
             (return-from :done -1))
-          (for k (range 0 power)
+          (for [k (range 0 power)]
             (when (> value (/ 9223372036854775807 factor)) (return-from :done -1))
             (set! value (* value factor)))
           (/ value denominator)))))

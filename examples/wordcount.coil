@@ -25,7 +25,7 @@
         (None [] (break))
         (Some [line]
           (let [(mut word) (Str::new)]
-            (for i (range 0 (+ (Str::len line) 1))
+            (for [i (range 0 (+ (Str::len line) 1))]
               (let [b (if (< i (Str::len line)) (Str::byte line i) #\space)]
                 (if (= b #\space)
                     (when (> (Str::len word) 0)
@@ -42,9 +42,9 @@
         lines (Channel::new [Str])
         (mut workers) (Vec::new [(Task i64)])
         (mut seen) 0]
-    (for i (range 0 4)
+    (for [i (range 0 4)]
       (Vec::push! (mut workers) (spawn (work (Channel::clone lines) (Arc::clone totals)))))
-    (for i (range 0 1000)
+    (for [i (range 0 1000)]
       (Channel::send! lines (Str::from "the quick brown fox jumps over the lazy dog"))
       (Channel::send! lines (Str::from "the dog barks and the fox runs")))
     (Channel::close! lines)

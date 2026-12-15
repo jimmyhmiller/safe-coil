@@ -39,7 +39,7 @@
 (defn number [(s (ref Str)) (at i64) (n i64) (signed bool)] (-> i64)
   (let [(mut x) (cast i64 (Str::byte s at))]
     (when (and signed (>= x 128)) (set! x (- x 256)))
-    (for i (range 1 n) (set! x (+ (* x 256) (cast i64 (Str::byte s (+ at i))))))
+    (for [i (range 1 n)] (set! x (+ (* x 256) (cast i64 (Str::byte s (+ at i))))))
     x))
 
 (defn header [(s (ref Str)) (at i64) (width i64)] (-> (Option Table))
@@ -91,7 +91,7 @@
 (defn setting [] (-> (Option Str))
   (block :out
     (let [env (sys/environment)]
-      (for i (range (len env))
+      (for [i (range (len env))]
         (let [entry (Vec::at env i)]
           (when (and (>= (Str::len entry) 3) (t/matches? entry 0 "TZ="))
             (let [lo (if (and (> (Str::len entry) 3) (= (Str::byte entry 3) 58)) 4 3)]
@@ -100,7 +100,7 @@
 
 (defn zone-name? [(name (ref Str))] (-> bool)
   (block :out
-    (for i (range (Str::len name))
+    (for [i (range (Str::len name))]
       (let [c (Str::byte name i)]
         (unless (or (and (>= c 65) (<= c 90))
                     (and (>= c 97) (<= c 122))
@@ -184,7 +184,7 @@
             dot-b (take! s (mut p) 46)
             weekday (digits s (mut p) 6)]
         (unless (and dot-a dot-b (> week 0) (> month 0)) (set! (.ok p) false))
-        (for i (range 1 month) (set! day (+ day (calendar/month-days year i))))
+        (for [i (range 1 month)] (set! day (+ day (calendar/month-days year i))))
         (let [first (% (+ 7 (% (+ day 4) 7)) 7)
               pos (+ (% (+ weekday 7 (- first)) 7) (* 7 (- week 1)))]
           (set! day (+ day (if (>= pos (calendar/month-days year month)) (- pos 7) pos)))))

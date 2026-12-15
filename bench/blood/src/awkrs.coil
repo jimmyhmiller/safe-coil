@@ -104,7 +104,7 @@
              (partial bool)] (-> bool)
   (set! (.epoch w) (+ 1 (.epoch w)))
   (set! (.n out) 0)
-  (for i (range 0 (.n in))
+  (for [i (range 0 (.n in))]
     (let [thread (get (.threads in) i)]
       (when (and (>= (.first w) 0) (> (.start thread) (.first w))) (break))
       (expand! (mut w) (mut out) pg thread text base at ch initial partial)))
@@ -122,7 +122,7 @@
       (let [b (Str::byte text at)]
         (when (or (< b 194) (> b 244) (<= (+ at (if (< b 224) 2 (if (< b 240) 3 4))) n))
           (return-from :answer false))
-        (for j (range (+ at 1) n)
+        (for [j (range (+ at 1) n)]
           (when (!= (& (Str::byte text j) 192) 128) (return-from :answer false)))
         true)))
 

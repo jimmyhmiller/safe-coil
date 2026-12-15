@@ -40,7 +40,7 @@
 
 (defn cmp [(a (ref Str)) (b (ref Str))] (-> i64)
   (block :result
-    (for i (range 0 (math/min (Str::len a) (Str::len b)))
+    (for [i (range 0 (math/min (Str::len a) (Str::len b)))]
       (let [d (- (cast i64 (Str::byte a i)) (cast i64 (Str::byte b i)))]
         (unless (= d 0) (return-from :result d))))
     (- (Str::len a) (Str::len b))))
@@ -58,7 +58,7 @@
 
 (defn nonzero? [(s (ref Str)) (first i64) (end i64)] (-> bool)
   (block :found
-    (for i (range first end)
+    (for [i (range first end)]
       (let [b (Str::byte s i)]
         (when (or (= b 101) (= b 69)) (break))
         (when (and (>= b 49) (<= b 57)) (return-from :found true))))
@@ -150,7 +150,7 @@
 (defn numeric? [(s (ref Str)) (start i64) (end i64) (at i64)] (-> bool)
   (block :test
     (when (= start at) (return-from :test false))
-    (for i (range at end)
+    (for [i (range at end)]
       (unless (space? (Str::byte s i)) (return-from :test false)))
     true))
 
@@ -163,7 +163,7 @@
         (when (or (< c 194) (> c 244)) (return-from :width 1))
         (let [n (if (< c 224) 2 (if (< c 240) 3 4))]
           (when (> (+ at n) end) (return-from :width 1))
-          (for j (range 1 n)
+          (for [j (range 1 n)]
             (let [d (Str::byte s (+ at j))]
               (unless (and (>= d 128) (< d 192)) (return-from :width 1))))
           (let [second (Str::byte s (+ at 1))]
@@ -259,7 +259,7 @@
                           (and (not upper) (>= byte 65) (<= byte 90)) (+ byte 32)
                           :else byte))
             (let [(mut cp) (& (cast i64 byte) (case n 2 31 3 15 7))]
-              (for j (range 1 n)
+              (for [j (range 1 n)]
                 (set! cp (+ (* cp 64) (& (cast i64 (Str::byte s (+ i j))) 63))))
               (let [r (Rune :value (cast u32 cp))
                     t (if upper (unicode/to-upper r) (unicode/to-lower r))]
@@ -309,7 +309,7 @@
                 (and (= q 13) (< i end) (= (Str::byte s i) 10)) (set! i (+ 1 i))
                 (and (>= q 48) (<= q 55))
                 (let [(mut oct) (- (cast i64 q) 48)]
-                  (for j (range 0 2)
+                  (for [j (range 0 2)]
                     (when (or (>= i end) (< (Str::byte s i) 48) (> (Str::byte s i) 55)) (break))
                     (set! oct (+ (* 8 oct) (- (cast i64 (Str::byte s i)) 48)))
                     (set! i (+ i 1)))
@@ -317,7 +317,7 @@
                 (and (or (= q 120) (= q 117)) (< i end) (>= (hex-value (byte-at s i)) 0))
                 (let [(mut value) 0
                       unicode (= q 117)]
-                  (for j (range 0 (if unicode 8 2))
+                  (for [j (range 0 (if unicode 8 2))]
                     (when (>= i end) (break))
                     (let [digit (hex-value (byte-at s i))]
                       (when (< digit 0) (break))

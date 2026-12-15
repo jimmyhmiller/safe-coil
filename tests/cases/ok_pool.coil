@@ -7,7 +7,7 @@
   (let [(mut pool) (Pool::new [(Box Pt)])
         a (Pool::insert! (mut pool) (Box::new (Pt :x 1 :y 2)))
         b (Pool::insert! (mut pool) (Box::new (Pt :x 3 :y 4)))]
-    (for i (range 0 10) (Pool::insert! (mut pool) (Box::new (Pt :x i :y i))))
+    (for [i (range 0 10)] (Pool::insert! (mut pool) (Box::new (Pt :x i :y i))))
     (println "{} {}" (.x (Box::get (Pool::at pool a))) (.x (Box::get (Pool::at pool b))))
     (let [old (replace! (mut (Pool::at-mut (mut pool) a)) (Box::new (Pt :x 9 :y 9)))]
       (println "{} {}" (.x (Box::get old)) (.x (Box::get (Pool::at pool a)))))

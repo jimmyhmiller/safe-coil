@@ -23,7 +23,7 @@
 (defn rows! [(out (mut Str)) (v (ref View)) (ids (ref (Vec i64))) (total i64)] (-> void)
   (let [t (borrow (.tree v))]
     (Str::push! (mut out) 91)
-    (for i (range 0 (Vec::len ids))
+    (for [i (range 0 (Vec::len ids))]
       (let [id (Vec::at ids i)
             n (node t id)
             size (value v id)]
@@ -52,7 +52,7 @@
       json (Str::push-text! (mut out) ",\"by_ext\":[")
       (and (> count 0) (> (.top o) 0)) (Str::push-text! (mut out) "\nBy extension:\n")
       :else 0)
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (when (>= i (.top o)) (break))
       (let [r (Vec::at (.rows ext) (Vec::at (.order ext) i))]
         (if json
@@ -111,7 +111,7 @@
   (let [t (borrow (.tree v))
         total (tree/totals t (.apparent v))
         (mut shown) false]
-    (for i (range 0 (Vec::len ids))
+    (for [i (range 0 (Vec::len ids))]
       (let [id (Vec::at ids i)
             n (node t id)
             link (= (.kind n) Link)]
@@ -131,7 +131,7 @@
     (let [r (rank/select v o)]
       (cond
         (.paths o)
-        (for i (range 0 (Vec::len (.entries r)))
+        (for [i (range 0 (Vec::len (.entries r)))]
           (put! (mut out) (tree/path (.tree v) (Vec::at (.entries r) i)))
           (Str::push! (mut out) (if (.zero o) 0 10)))
         (.flat o) (group! (mut out) v o (.entries r) "\nTop entries:\n" 0)

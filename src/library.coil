@@ -15,7 +15,7 @@
 ;;; source, skipping synthetic imports such as the one added by --use.
 (defn source-file [(m Code)] (-> String)
   (block :found
-    (for form (iter (p/code-rest m))
+    (for [form (iter (p/code-rest m))]
       (let [file (p/code-file form)]
         (when (and (> (len file) 0) (!= (get file 0) #\<))
           (return-from
@@ -27,7 +27,7 @@
 
 (defn library-root [(modules Code)] (-> String)
   (block :found
-    (for m (iter modules)
+    (for [m (iter modules)]
       (when (p/code-eq (get m 0) `safe.library)
         (let [file (source-file m)
               tail "src/library.coil"]
@@ -66,8 +66,8 @@
                              safe.compression))
         (mut allowed) (p/code-list-new)
         (mut root) ""]
-    (for m (iter modules)
-      (for name (iter names)
+    (for [m (iter modules)]
+      (for [name (iter names)]
         (when (p/code-eq (get m 0) name)
           ; An incremental submission can contain just the function being
           ; changed. Require the library provenance only when granting trust.

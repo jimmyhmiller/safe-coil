@@ -153,7 +153,7 @@
     (Vec::push! (mut lines) (Str::from "2 +"))
     (Map::insert! (mut vars) (cast i64 #\x) 12)
     (Map::insert! (mut vars) (cast i64 #\y) 4)
-    (for i (range 0 (len lines))
+    (for [i (range 0 (len lines))]
       (let [text (Vec::at lines i)
             tree (parse ar text)]
         (match (eval tree vars)

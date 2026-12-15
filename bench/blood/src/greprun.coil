@@ -33,7 +33,7 @@
     :status
       (let [(mut buf) (Str::with-capacity 65536)]
         (unless (.quiet o)
-          (for i (range 0 (Vec::len (.items targets)))
+          (for [i (range 0 (Vec::len (.items targets)))]
             (let [t (Vec::at (.items targets) i)]
               (if (= (.path-sep o) #\/)
                   (out/path-line! (mut buf) o (.path t))
@@ -70,7 +70,7 @@
         (mut total) (Outcome)]
     (loop (let [first (next-job s)]
             (when (or (< first 0) (>= first n)) (break))
-            (for i (range first (+ first (.batch s)))
+            (for [i (range first (+ first (.batch s)))]
               (when (>= i n) (break))
               (let [t (Vec::at (.. s targets items) i)
                     result
@@ -111,7 +111,7 @@
                       :publisher (Publisher :ordered ordered)
                       :batch batch))
         (mut tasks) (Vec::new [(Task Outcome)])]
-    (for i (range 1 jobs)
+    (for [i (range 1 jobs)]
       (let [job
               (match (search/share query)
                 (None [] (spawn (worker (Arc::clone shared))))

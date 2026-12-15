@@ -301,7 +301,7 @@
   (and (>= start 0)
        (<= start (- (Str::len s) count))
        (let [(mut bits) 0]
-         (for i (range 0 count)
+         (for [i (range 0 count)]
            (set! bits (| (<< bits 8) (cast i64 (Str::byte s (+ start i))))))
          (= bits wanted))))
 
@@ -310,7 +310,7 @@
     :yes
       (let [at (- (Str::len path) (size suffix))]
         (when (or (<= at 0) (!= (Str::byte path (- at 1)) 46)) (return-from :yes false))
-        (for i (range 0 (size suffix))
+        (for [i (range 0 (size suffix))]
           (let [b (Str::byte path (+ at i))
                 lower (if (and (>= b 65) (<= b 90)) (+ b 32) b)]
             (when (!= lower (nth suffix i)) (return-from :yes false))))

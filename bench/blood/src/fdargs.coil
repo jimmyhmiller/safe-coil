@@ -100,7 +100,7 @@
             (mut limits) false
             (mut exec) false
             now (sys/unix-seconds)]
-        (for i (range 0 (Vec::len args))
+        (for [i (range 0 (Vec::len args))]
           (let [a (Vec::at args i)
                 key (borrow (.opt a))
                 value (borrow (.value a))]
@@ -219,7 +219,7 @@
               (or (= strip 1) (and (= strip 0) (= (Vec::len (.roots o)) 0) (not exec) (not (.zero o)))))
         (when (= (Vec::len (.roots o)) 0) (Vec::push! (mut (.roots o)) (Str::from ".")))
         (unless (.full o)
-          (for i (range 0 (Vec::len (.patterns o)))
+          (for [i (range 0 (Vec::len (.patterns o)))]
             (let [pat (Vec::at (.patterns o) i)
                   end (Str::len pat)]
               (when (< (mem/find-byte pat 0 end 47) end)

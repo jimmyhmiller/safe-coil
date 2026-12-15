@@ -59,7 +59,7 @@
     (Mul [a b] (compile-expr (Box::get a) (mut c)) (compile-expr (Box::get b) (mut c)) (emit! (mut c) (Times)))
     (Less [a b] (compile-expr (Box::get a) (mut c)) (compile-expr (Box::get b) (mut c)) (emit! (mut c) (Lt)))
     (Call [func args]
-          (for (ref arg) args (compile-expr arg (mut c)))
+          (for [(ref arg) args] (compile-expr arg (mut c)))
           (emit! (mut c) (CallOp :func func :args (len args)))))
   0)
 
@@ -72,7 +72,7 @@
       (_ (panic "patch!: not a jump")))))
 
 (defn compile-block [(stmts (ref (Vec Stmt))) (c (mut (Vec Op)))] (-> void)
-  (for (ref s) stmts
+  (for [(ref s) stmts]
     (match s
       (Set [slot value] (compile-expr value (mut c)) (emit! (mut c) (Store slot)))
       (While [test body]
@@ -108,7 +108,7 @@
   (let [(mut stack) (Vec::new [i64])
         (mut frames) (Vec::new [Frame])
         (mut steps) 0]
-    (for i (range 0 (.locals (Vec::at code entry))) (Vec::push! (mut stack) 0))
+    (for [i (range 0 (.locals (Vec::at code entry)))] (Vec::push! (mut stack) 0))
     (Vec::push! (mut frames) (Frame :func entry :pc 0 :base 0))
     (block :done
       (loop
@@ -128,7 +128,7 @@
                                (set! (.pc (Vec::at-mut (mut frames) top)) to)))
             (CallOp [func args]
                     (let [base (- (len stack) args)]
-                      (for i (range args (.locals (Vec::at code func))) (Vec::push! (mut stack) 0))
+                      (for [i (range args (.locals (Vec::at code func)))] (Vec::push! (mut stack) 0))
                       (Vec::push! (mut frames) (Frame :func func :pc 0 :base base))))
             (Ret [] (let [result (pop! (mut stack))]
                    (while (> (len stack) (.base frame)) (pop! (mut stack)))
@@ -183,8 +183,8 @@
       (Vec::push! (mut body) (Return (Num 0)))
       (Vec::push! (mut funcs) (Func :name (Str::from "main") :params 0 :locals 1 :body body)))
     (let [(mut code) (Vec::new [Chunk])]
-      (for (ref f) funcs (Vec::push! (mut code) (compile f)))
-      (for i (range 0 (len funcs))
+      (for [(ref f) funcs] (Vec::push! (mut code) (compile f)))
+      (for [i (range 0 (len funcs))]
         (println "{}: {} ops" (.name (Vec::at funcs i)) (len (field (Vec::at code i) ops))))
       (println "result {}" (run code 1))))
   0)

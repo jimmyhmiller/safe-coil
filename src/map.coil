@@ -22,7 +22,7 @@
   (unsafe
     (match (alloc/alloc [(Entry K V)] (alloc/malloc-allocator) count)
       (Some [memory]
-        (do (for i (range 0 count)
+        (do (for [i (range 0 count)]
               (store! (field (primitive/index (data memory) i) state) 0))
             memory))
       (None [] (panic "safe: out of memory")))))
@@ -35,7 +35,7 @@
           ; Mask first. A valid Hash may be the largest signed integer.
           start (& h (- n 1))]
       (block :found
-        (for step (range 0 n)
+        (for [step (range 0 n)]
           (let [i (& (+ start step) (- n 1))
                 entry (primitive/index (data (.entries m)) i)
                 state (load (field entry state))]
@@ -67,7 +67,7 @@
   (unsafe
     (let [old (.entries m)
           bigger (room [K V] (* 2 (len old)))]
-      (for i (range 0 (len old))
+      (for [i (range 0 (len old))]
         (let [entry (primitive/index (data old) i)]
           (when (= (load (field entry state)) 1)
             (place! bigger (load (field entry hash))
@@ -92,7 +92,7 @@
 (defn full-from [K V] [(m (ref (Map K V))) (i i64)] (-> i64)
   (unsafe
     (block :found
-      (for at (range i (len (.entries m)))
+      (for [at (range i (len (.entries m)))]
         (when (= (load (field (primitive/index (data (.entries m)) at) state)) 1)
           (return-from :found at)))
       -1)))
@@ -185,7 +185,7 @@
 (impl [(K Droppable) (V Droppable)] Drop (Map K V)
   (drop [(self (mut (Map K V)))] (-> void)
     (unsafe
-      (for i (range 0 (len (.entries self)))
+      (for [i (range 0 (len (.entries self)))]
         (let [entry (primitive/index (data (.entries self)) i)]
           (when (= (load (field entry state)) 1)
             (let [key (take! [K] (field entry key))

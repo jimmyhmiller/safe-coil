@@ -53,7 +53,7 @@
   (if (>= n 8)
       (mem/word s at)
       (let [(mut word) (cast u64 0)]
-        (for i (range n)
+        (for [i (range n)]
           (set! word (| word (p/ishl (cast u64 (Str::byte s (+ at i))) (cast u64 (* i 8))))))
         word)))
 
@@ -104,7 +104,7 @@
         (j/container? v)
         (let [object (= tag j/Object)]
           (unless (delimiter! (mut l) (.input d) (if object 123 91)) (return-from :out false))
-          (for i (range (j/n v))
+          (for [i (range (j/n v))]
             (when (and (> i 0) (not (delimiter! (mut l) (.input d) 44))) (return-from :out false))
             (when object
               (let [k (j/key d v i)]
@@ -157,7 +157,7 @@
       (let [count (- (len (.cells d)) (.base l))]
         (when (or (not (j/container? v)) (> count 1024) (> (- end (.at l)) 32768))
           (return-from :out false))
-        (for i (range count) (Vec::push! (mut (.slots l)) -1))
+        (for [i (range count)] (Vec::push! (mut (.slots l)) -1))
         (unless (and (describe! (mut l) d v -1) (= (.at l) end)) (return-from :out false))
         (prefix! (mut l) (.input d) end Fixed)
         true)))
@@ -265,7 +265,7 @@
     :miss
       (let [(mut at) start
             end (Str::len s)]
-        (for k (range (len steps))
+        (for [k (range (len steps))]
           (let [step (Vec::at steps k)
                 size (cast i64 (.size step))
                 i (+ at size)]

@@ -106,7 +106,7 @@
 (defn declarations-for [(checked Code)] (-> Declarations)
   (let [a (meta/expansion-allocator)
         (mut drops) (HashMap::new [String Code] a)]
-    (for module (iter checked)
+    (for [module (iter checked)]
       (when (primitive/code-sym? module)
         (set! (mut drops) (primitive/code-sym module) (module-drops module))))
     (Declarations :functions (HashMap::new [String Callee] a)
@@ -165,7 +165,7 @@
 (defn base-name [(head Code)] (-> String)
   (let [text (primitive/code-sym head)
         (mut start) 0]
-    (for [i 0 (len text)]
+    (for [i (range 0 (len text))]
       (when (and (= (get text i) #\/) (< (+ i 1) (len text))) (set! start (+ i 1))))
     (sub text start (len text))))
 
@@ -180,7 +180,7 @@
 
 (defn name-in? [(name Code) (names Code)] (-> bool)
   (block :found
-    (for n (iter names)
+    (for [n (iter names)]
       (when (primitive/code-eq n name) (return-from :found true)))
     false))
 
@@ -196,8 +196,8 @@
         (= (len b) 0) a
         :else
           (let [(mut out) (primitive/code-list-new)]
-            (for x (iter a) (push! (mut out) x))
-            (for x (iter b) (unless (name-in? x a) (push! (mut out) x)))
+            (for [x (iter a)] (push! (mut out) x))
+            (for [x (iter b)] (unless (name-in? x a) (push! (mut out) x)))
             (primitive/code-list-done (load out)))))
 
 ;;; Keep the creating expression's source span on the abstract place.
@@ -211,7 +211,7 @@
 ;;; extend their lifetime, but storing a view or leaving a block cannot.
 (defn refuse-dropped! [(node Code) (loans Code)] (-> i64)
   (block :done
-    (for l (iter loans)
+    (for [l (iter loans)]
       (let [root (place-root (loan-place l))]
         (when (head-is? root "dropped")
           (let [(mut d) (problem "S0011" "borrowed temporary is dropped at the end of this statement"
@@ -348,14 +348,14 @@
   (match (type-shape t)
     (primitive/TypeShape::StructShape []
       (block :all
-        (for [i 0 (primitive/code-field-count t)]
+        (for [i (range 0 (primitive/code-field-count t))]
           (unless (copy-type? cx (primitive/code-field-type t i) (+ depth 1))
             (return-from :all false)))
         true))
     (primitive/TypeShape::SumShape []
       (block :all
-        (for [v 0 (primitive/code-variant-count t)]
-          (for [i 0 (primitive/code-variant-fields t v)]
+        (for [v (range 0 (primitive/code-variant-count t))]
+          (for [i (range 0 (primitive/code-variant-fields t v))]
             (unless (copy-type? cx (primitive/code-variant-field-type t v i) (+ depth 1))
               (return-from :all false))))
         true))
@@ -387,7 +387,7 @@
     (and (primitive/code-sym? name)
          (let [text (primitive/code-sym name)
                (mut dot) -1]
-           (for [i 0 (len text)]
+           (for [i (range 0 (len text))]
              (when (= (get text i) #\.) (set! dot i)))
            (and (> dot 0) (name-in? (primitive/code-symbol (sub text 0 dot)) (.user cx)))))))
 
@@ -395,14 +395,14 @@
   (match (type-shape t)
     (primitive/TypeShape::StructShape []
       (block :any
-        (for [i 0 (primitive/code-field-count t)]
+        (for [i (range 0 (primitive/code-field-count t))]
           (when (raw-in? cx (primitive/code-field-type t i) (+ depth 1) inside)
             (return-from :any true)))
         false))
     (primitive/TypeShape::SumShape []
       (block :any
-        (for [v 0 (primitive/code-variant-count t)]
-          (for [i 0 (primitive/code-variant-fields t v)]
+        (for [v (range 0 (primitive/code-variant-count t))]
+          (for [i (range 0 (primitive/code-variant-fields t v))]
             (when (raw-in? cx (primitive/code-variant-field-type t v i) (+ depth 1) inside)
               (return-from :any true))))
         false))
@@ -445,7 +445,7 @@
   (match (type-shape t)
     (primitive/TypeShape::StructShape []
       (block :any
-        (for [i 0 (primitive/code-field-count t)]
+        (for [i (range 0 (primitive/code-field-count t))]
           (when (raw-field? (primitive/code-field-type t i)) (return-from :any true)))
         false))
     (_ false)))
@@ -466,20 +466,20 @@
         :else
           (or (raw-carrying? cx (get t 0) 0)
               (block :any
-                (for [i 1 (len t)]
+                (for [i (range 1 (len t))]
                   (when (parameter-raw? cx (get t i)) (return-from :any true)))
                 false))))
 
 (defn any-raw-parameter? [(cx (ref Cx)) (types Code)] (-> bool)
   (block :any
-    (for t (iter types)
+    (for [t (iter types)]
       (when (parameter-raw? cx t) (return-from :any true)))
     false))
 
 ;;; Is an argument of the call E raw memory, or something that holds some?
 (defn any-raw-argument? [(cx (ref Cx)) (e Code) (types (ref (ArrayList Code)))] (-> bool)
   (block :any
-    (for [i 1 (len e)]
+    (for [i (range 1 (len e))]
       (let [arg (get e i)]
         (unless (or (primitive/code-keyword? arg) (literal? arg)
                     (symbol-is? (get types (- i 1)) "unknown-type"))
@@ -494,7 +494,7 @@
       (match (String::find name "--lambda")
         (Some [at]
           (when (and (> at 0) (< (+ at 8) (len name)))
-            (for [i (+ at 8) (len name)]
+            (for [i (range (+ at 8) (len name))]
               (let [c (get name i)]
                 (when (or (< c #\0) (> c #\9)) (return-from :found (None [String])))))
             (return-from :found (Some (sub name 0 at)))))
@@ -516,7 +516,7 @@
             (format a "(dyn {})" (type-name (primitive/code-dyn-trait t)))
           (primitive/code-list? t)
             (let [(mut out) (StringBuilder::from a "(")]
-              (for [i 0 (len t)]
+              (for [i (range 0 (len t))]
                 (when (> i 0) (push-str! (mut out) " "))
                 (push-str! (mut out) (type-name (get t i))))
               (push-str! (mut out) ")")
@@ -587,7 +587,7 @@
 ;;; Does a match arm's pattern vector PATTERN bind BINDER?
 (defn pattern-binds? [(pattern Code) (binder Code)] (-> bool)
   (block :binds
-    (for b (iter pattern)
+    (for [b (iter pattern)]
       (when (binds? b binder) (return-from :binds true)))
     false))
 
@@ -619,7 +619,7 @@
           (let [(mut out) (primitive/code-list-new)]
             (push! (mut out) (get code 0))
             (push! (mut out) (get code 1))
-            (for [i 2 (len code)]
+            (for [i (range 2 (len code))]
               (let [arm (get code i)]
                 (unless (and (primitive/code-list? arm) (> (len arm) 1) (primitive/code-vector? (get arm 1))
                              (pattern-binds? (get arm 1) binder))
@@ -644,7 +644,7 @@
             (when (and seen (same-binding? binder bid node))
               (return-from :found (Some node)))
           (or (primitive/code-list? node) (primitive/code-vector? node))
-            (for part (iter (if (primitive/code-list? node) (visible-parts node binder) node))
+            (for [part (iter (if (primitive/code-list? node) (visible-parts node binder) node))]
               (match (find-use part child binder bid (mut seen))
                 (Some [site] (return-from :found (Some site)))
                 (None [] 0)))
@@ -665,7 +665,7 @@
   (cond (same-occurrence? form binder) true
         (or (primitive/code-list? form) (primitive/code-vector? form))
           (block :found
-            (for part (iter form) (when (holds-occurrence? part binder) (return-from :found true)))
+            (for [part (iter form)] (when (holds-occurrence? part binder) (return-from :found true)))
             false)
         :else false))
 
@@ -674,7 +674,7 @@
 
 (defn later-use [(cx (ref Cx)) (binder Code) (bid i64)] (-> (Option Witness))
   (block :found
-    (for [k 0 (- (len (.path cx)) 1)]
+    (for [k (range 0 (- (len (.path cx)) 1))]
       (let [parent (get (.path cx) k)
             child (get (.path cx) (+ k 1))
             again (runs-again? parent)
@@ -702,7 +702,7 @@
 ;;; spelling for a diagnostic, never use the spelling to identify a place.
 (defn binder-of [(cx (ref Cx)) (serial i64)] (-> Code)
   (block :found
-    (for l (iter (.locals cx))
+    (for [l (iter (.locals cx))]
       (when (= (.serial l) serial) (return-from :found (.binder l))))
     (.empty-loans cx)))
 
@@ -711,17 +711,17 @@
 (defn live-use [(cx (ref Cx)) (holder i64) (depth i64)] (-> (Option Witness))
   (block :found
     (when (< holder 0) (return-from :found (witness (InFlight) (.empty-loans cx) cx)))
-    (for id (iter (.pinned cx))
+    (for [id (iter (.pinned cx))]
       (when (= id holder)
         (return-from :found (witness (OnDrop) (binder-of cx holder) cx))))
-    (for l (iter (.locals cx))
+    (for [l (iter (.locals cx))]
       (when (= (.serial l) holder)
         (match (later-use cx (.binder l) (.bid l))
           (Some [w] (return-from :found (Some w)))
           (None [] 0))))
     ; A chain of borrows is no longer than the locals in scope.
     (when (< depth (len (.locals cx)))
-      (for l (iter (.loans cx))
+      (for [l (iter (.loans cx))]
         (let [root (place-root (.place l))]
           (when (and (!= (.holder l) holder)
                      (head-is? root "loc")
@@ -749,10 +749,10 @@
 (defn par-argument [(cx (ref Cx)) (name Code)] (-> (Option Code))
   (block :found
     (when (primitive/code-sym? name)
-      (for e (iter (.path cx))
+      (for [e (iter (.path cx))]
         (when (and (head-is? e "let*") (expanded-by? (get e 1) "safe.par.par"))
           (let [binds (get e 1)]
-            (for [k 0 (/ (len binds) 2)]
+            (for [k (range 0 (/ (len binds) 2))]
               (let [b (get binds (* k 2))
                     binder (if (head-is? b "mut") (get b 1) b)]
                 (when (and (primitive/code-sym? binder) (primitive/bound-identifier=? binder name))
@@ -837,11 +837,11 @@
     (when (and (primitive/code-list? call) (> (len call) 1))
       (match (meta/path node)
         (primitive/ProgramAnswer::Answer [path]
-          (for step (iter path)
+          (for [step (iter path)]
             (when (same-occurrence? (get step 0) call)
               (let [end (primitive/code-int (get step 1))
                     (mut position) 0]
-                (for [i 1 (+ end 1)]
+                (for [i (range 1 (+ end 1))]
                   (let [part (get call i)]
                     (unless (or (primitive/code-keyword? part)
                                 (and (primitive/code-vector? part) (type-arguments? part (type-of part))))
@@ -928,7 +928,7 @@
           (detail! (mut d) "holder" holder)
           (related! (mut d) "borrow" (.origin loan)
                     (format a "`{}` borrows `{}` here" holder borrowed))
-          (for step (iter (.through w))
+          (for [step (iter (.through w))]
             (if (primitive/code-sym? (get step 0))
                 (let [next (meta/source (get step 0))]
                   (related! (mut d) "reborrow" (get step 1)
@@ -961,7 +961,7 @@
 (defn check-place! [(cx (mut Cx)) (node Code) (q Code) (access Access)] (-> i64)
   (let [write (match access (ReadPlace [] false) (_ true))]
     (block :done
-      (for [i 0 (len (.loans cx))]
+      (for [i (range 0 (len (.loans cx)))]
         (let [(mut l) (get (.loans cx) i)]
           (when (and (or write (and (.excl l) (= (.argument l) 0)))
                      (overlap? (.place l) q))
@@ -979,7 +979,7 @@
   (check-place! (mut cx) node q (ReadPlace)))
 
 (defn hold! [(cx (mut Cx)) (holder i64) (loans Code) (origin Code)] (-> i64)
-  (for l (iter loans)
+  (for [l (iter loans)]
     (push! (mut (.loans cx))
            (Loan :holder holder :place (loan-place l) :excl (loan-excl? l)
                  :origin origin :argument 0 :reported false)))
@@ -987,7 +987,7 @@
 
 (defn loans-of [(cx (ref Cx)) (holder i64)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for [i 0 (len (.loans cx))]
+    (for [i (range 0 (len (.loans cx)))]
       (let [l (get (.loans cx) i)]
         (when (= (.holder l) holder)
           (push! (mut out) (if (.excl l) `(~(.place l) mut) `(~(.place l) shr))))))
@@ -1048,7 +1048,7 @@
        (let [i (find-local (mut cx) e)]
          (and (>= i 0)
               (block :found
-                (for [k 0 (len (.trusted cx))]
+                (for [k (range 0 (len (.trusted cx)))]
                   (when (= (get (.trusted cx) k) (.serial (get (.locals cx) i))) (return-from :found true)))
                 false)))))
 
@@ -1126,12 +1126,12 @@
                       (> (len node) 1)
                       (primitive/code-sym? (value-form node))
                       (primitive/bound-identifier=? (.binder l) (value-form node)))]
-    (for x (iter loans)
+    (for [x (iter loans)]
       (cond (not (primitive/code-eq (place-root (loan-place x)) own)) (do (push! (mut out) x) 0)
             (and gives-up (primitive/code-eq (loan-place x) own))
-              (do (for held (iter (temporary-loan node true)) (push! (mut out) held)) 0)
+              (do (for [held (iter (temporary-loan node true))] (push! (mut out) held)) 0)
             (and (.reference l) (through-deref? (loan-place x)))
-              (do (for held (iter (loans-of cx (.serial l)))
+              (do (for [held (iter (loans-of cx (.serial l)))]
                     (push! (mut out) held))
                   0)
             :else
@@ -1329,14 +1329,14 @@
 (defn eval-seq [(cx (mut Cx)) (forms Code) (from i64) (want Want)] (-> Res)
   (let [n (len forms)
         (mut out) (fresh cx)]
-    (for [i from n]
+    (for [i (range from n)]
       (set! out (eval (mut cx) (get forms i) (if (= i (- n 1)) want (WDiscard)))))
     (if (<= n from) (fresh cx) out)))
 
 ;;; Evaluate every element of E from FROM on as a value, for a form whose own
 ;;; meaning the rules do not cover: its parts are still checked.
 (defn eval-parts [(cx (mut Cx)) (e Code) (from i64)] (-> Res)
-  (for [i from (len e)]
+  (for [i (range from (len e))]
     (let [part (get e i)]
       (unless (primitive/code-keyword? part)
         (eval (mut cx) part (WValue)))))
@@ -1346,7 +1346,7 @@
   (let [binds (get e 1)
         locals (len (.locals cx))
         loans (len (.loans cx))]
-    (for [k 0 (/ (len binds) 2)]
+    (for [k (range 0 (/ (len binds) 2))]
       (let [binder (get binds (* k 2))
             init (get binds (+ (* k 2) 1))
             mutable (head-is? binder "mut")
@@ -1398,7 +1398,7 @@
     (unless (primitive/code-sym? (get arm 0)) (return-from :found `unknown-type))
     (match (type-shape sum)
       (primitive/TypeShape::SumShape []
-        (for [v 0 (primitive/code-variant-count sum)]
+        (for [v (range 0 (primitive/code-variant-count sum))]
           (when (and (symbol-is? (primitive/code-variant-name sum v) (base-name (get arm 0)))
                      (< field (primitive/code-variant-fields sum v)))
             (return-from :found (primitive/code-variant-field-type sum v field)))))
@@ -1409,7 +1409,7 @@
 ;;; raw memory?
 (defn variant-holds-raw? [(sum Code) (e Code)] (-> bool)
   (block :any
-    (for [k 0 64]
+    (for [k (range 0 64)]
       (let [t (payload-type sum e k)]
         (when (symbol-is? t "unknown-type") (return-from :any false))
         (when (raw-field? t) (return-from :any true))))
@@ -1435,14 +1435,14 @@
                    :else (do (eval (mut cx) scrutinee (WValue)) (.empty-loans cx)))
         (mut out) (fresh cx)
         (mut first) true]
-    (for [i 2 (len e)]
+    (for [i (range 2 (len e))]
       (let [arm (get e i)
             locals (len (.locals cx))
             loans (len (.loans cx))]
         (if (and (primitive/code-list? arm) (> (len arm) 0))
             (let [binds? (and (> (len arm) 1) (primitive/code-vector? (get arm 1)))]
               (when binds?
-                (for [k 0 (len (get arm 1))]
+                (for [k (range 0 (len (get arm 1)))]
                   (let [b (get (get arm 1) k)]
                     (if (primitive/code-sym? b)
                         (if (and lends (owner-type? cx (payload-type sum arm k)))
@@ -1596,9 +1596,9 @@
   (let [l (get (.locals cx) at)
         held (loans-of cx (.serial l))
         r (eval (mut cx) (get e 2) (WValue))]
-    (for x (iter (.loans r))
+    (for [x (iter (.loans r))]
       (unless (block :covered
-                (for h (iter held)
+                (for [h (iter held)]
                   (when (and (prefix? (loan-place h) (loan-place x))
                              (or (symbol-is? (get x 1) "shr") (symbol-is? (get h 1) "mut")))
                     (return-from :covered true)))
@@ -1665,10 +1665,10 @@
   (block :found
     (match decl
       (primitive/ProgramAnswer::Answer [form]
-        (for [i 1 (len form)]
+        (for [i (range 1 (len form))]
           (when (and (head-is? (get form i) "->") (primitive/code-vector? (get form (- i 1))))
             (let [(mut out) (primitive/code-list-new)]
-              (for p (iter (get form (- i 1)))
+              (for [p (iter (get form (- i 1)))]
                 (if (and (primitive/code-list? p) (= (len p) 2))
                     (push! (mut out) (get p 1))
                     (return-from :found `(unknown))))
@@ -1700,7 +1700,7 @@
           (if (primitive/code-eq pattern name) `(~actual) `())
         (and (primitive/code-list? pattern) (primitive/code-list? actual) (= (len pattern) (len actual)))
           (block :found
-            (for [i 0 (len pattern)]
+            (for [i (range 0 (len pattern))]
               (let [b (bound-to (get pattern i) (get actual i) name)]
                 (when (= (len b) 1) (return-from :found b))))
             `())
@@ -1722,7 +1722,7 @@
     (if (primitive/code-sym? head)
         (let [text (meta/source head)
               (mut start) 0]
-          (for [i 0 (len text)]
+          (for [i (range 0 (len text))]
             (when (and (= (get text i) #\.) (< (+ i 1) (len text))) (set! start (+ i 1))))
           (primitive/code-symbol (sub text start (len text))))
         `unknown-type)))
@@ -1826,13 +1826,13 @@
             (match (type-shape t)
               (primitive/TypeShape::StructShape []
                 (block :all
-                  (for [i 0 (primitive/code-field-count t)]
+                  (for [i (range 0 (primitive/code-field-count t))]
                     (unless (arena-safe? cx (primitive/code-field-type t i) more) (return-from :all false)))
                   true))
               (primitive/TypeShape::SumShape []
                 (block :all
-                  (for [v 0 (primitive/code-variant-count t)]
-                    (for [i 0 (primitive/code-variant-fields t v)]
+                  (for [v (range 0 (primitive/code-variant-count t))]
+                    (for [i (range 0 (primitive/code-variant-fields t v))]
                       (unless (arena-safe? cx (primitive/code-variant-field-type t v i) more)
                         (return-from :all false))))
                   true))
@@ -1875,16 +1875,16 @@
           (let [more `(~t ~@seen)]
             (block :found
               (when (primitive/code-list? t)
-                (for [i 1 (len t)]
+                (for [i (range 1 (len t))]
                   (when (reaches-one-thread? cx (get t i) more) (return-from :found true))))
               (match (type-shape t)
                 (primitive/TypeShape::StructShape []
-                  (for [i 0 (primitive/code-field-count t)]
+                  (for [i (range 0 (primitive/code-field-count t))]
                     (when (reaches-one-thread? cx (primitive/code-field-type t i) more)
                       (return-from :found true))))
                 (primitive/TypeShape::SumShape []
-                  (for [v 0 (primitive/code-variant-count t)]
-                    (for [i 0 (primitive/code-variant-fields t v)]
+                  (for [v (range 0 (primitive/code-variant-count t))]
+                    (for [i (range 0 (primitive/code-variant-fields t v))]
                       (when (reaches-one-thread? cx (primitive/code-variant-field-type t v i) more)
                         (return-from :found true)))))
                 (primitive/TypeShape::UnknownShape [] 0))
@@ -1988,7 +1988,7 @@
         drop-params (.droppable facts)
         own-tparams (.tparams facts)
         (mut position) 0]
-    (for [i 1 (len e)]
+    (for [i (range 1 (len e))]
       (let [arg (get e i)
             t (get types (- i 1))]
         ; A keyword used as a value has a checked type. Only an argument
@@ -1997,7 +1997,7 @@
           (set! positional false))
         (when (type-arguments? arg t)
           (set! skipped (+ skipped 1))
-          (for [j 0 (len arg)]
+          (for [j (range 0 (len arg))]
             (when (and (< j (len own-tparams)) (name-in? (get own-tparams j) drop-params)
                        (linear? (generics-of cx) (written-type (get arg j)) `()))
               (typed-error! (get arg j) "S0605" (written-type (get arg j))
@@ -2014,7 +2014,7 @@
           params (if folded
                      (let [(mut spread) (primitive/code-list-new)]
                        (push! (mut spread) (get params 0))
-                       (for [i 2 (- (len e) skipped)] (push! (mut spread) (get params 1)))
+                       (for [i (range 2 (- (len e) skipped))] (push! (mut spread) (get params 1)))
                        (primitive/code-list-done (load spread)))
                      params)
           known (and positional
@@ -2026,7 +2026,7 @@
               (raw-call! cx e name))
             (unsafe-error! cx e "S0403" (text3 "calling `" (call-name e) "` without a known signature")
                            "use a function with a known signature and pass its arguments positionally")))
-      (for [i 1 (len e)]
+      (for [i (range 1 (len e))]
         (let [arg (get e i)
               t (get types (- i 1))
               type-args (type-arguments? arg t)]
@@ -2143,7 +2143,7 @@
 (defn eval-dyn-call [(cx (mut Cx)) (e Code) (types (ref (ArrayList Code))) (want Want)] (-> Res)
   (let [loans (len (.loans cx))
         (mut borrowed) (.empty-loans cx)]
-    (for [i 1 (len e)]
+    (for [i (range 1 (len e))]
       (let [arg (get e i)]
         (unless (or (primitive/code-keyword? arg) (type-arguments? arg (get types (- i 1))))
           (guard-raw-flow! cx e arg)
@@ -2168,13 +2168,13 @@
 (defn argument-types [(e Code)] (-> (ArrayList Code))
   (let [(mut types) (ArrayList::new [Code] (meta/expansion-allocator))]
     (ArrayList::reserve! (mut types) (- (len e) 1))
-    (for [i 1 (len e)] (push! (mut types) (type-of (get e i))))
+    (for [i (range 1 (len e))] (push! (mut types) (type-of (get e i))))
     types))
 
 ;;; A method called on a trait object is reached through the raw pointers it holds.
 (defn any-trait-object? [(types (ref (ArrayList Code)))] (-> bool)
   (block :any
-    (for t (iter types)
+    (for [t (iter types)]
       (when (head-is? (pointee t) "dyn") (return-from :any true)))
     false))
 
@@ -2215,7 +2215,7 @@
 ;;; it gives only shared access whatever it was made from.
 (defn refuse-copied-exclusive! [(cx (ref Cx)) (e Code) (t Code) (loans Code)] (-> i64)
   (when (and (not (owner-type? cx t)) (not (shared-view? t)))
-    (for l (iter loans)
+    (for [l (iter loans)]
       (when (loan-excl? l)
         (typed-error! e "S0207" t
                       (text3 "copying the view `" (type-name t) "` could duplicate mutable access")
@@ -2232,7 +2232,7 @@
         view (view-type? cx t)
         loans (len (.loans cx))
         (mut all) (.empty-loans cx)]
-    (for [i 1 (len e)]
+    (for [i (range 1 (len e))]
       (unless (primitive/code-keyword? (get e i))
         (guard-raw-flow! cx e (get e i))
         (refuse-stored-dyn! (get e i))
@@ -2362,7 +2362,7 @@
     (if (and (head-is? t "fnptr") (= (len t) 4) (primitive/code-vector? (get t 2))
              (= (len (get t 2)) (len names)))
         (let [(mut params) (primitive/code-list-new)]
-          (for i (range 0 (len names))
+          (for [i (range 0 (len names))]
             (push! (mut params) `(~(get names i) ~(get (get t 2) i))))
           `(fn* [~@params] (-> ~(get t 3)) ~@(primitive/code-slice e 2 (len e))))
         `())))
@@ -2419,7 +2419,7 @@
 (defn mentions-code? [(t Code)] (-> bool)
   (if (primitive/code-list? t)
       (block :found
-        (for part (iter t)
+        (for [part (iter t)]
           (when (mentions-code? part) (return-from :found true)))
         false)
       (and (primitive/code-sym? t) (symbol-is? t "Code"))))
@@ -2427,7 +2427,7 @@
 ;;; The index of the `(-> RESULT)` of a function or method form, or -1.
 (defn arrow-index [(form Code)] (-> i64)
   (block :found
-    (for [i 0 (len form)]
+    (for [i (range 0 (len form))]
       (when (head-is? (get form i) "->") (return-from :found i)))
     -1))
 
@@ -2441,13 +2441,13 @@
             (primitive/TypeRef::NamesNoType [] t))
         (and (primitive/code-list? t) (> (len t) 0))
           (let [(mut parts) (primitive/code-list-new)]
-            (for part (iter t) (push! (mut parts) (written-type part)))
+            (for [part (iter t)] (push! (mut parts) (written-type part)))
             (primitive/code-list-done (load parts)))
         :else t))
 
 (defn type-parameter-names [(vector Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for p (iter vector)
+    (for [p (iter vector)]
       (cond (primitive/code-sym? p) (push! (mut out) p)
             (and (primitive/code-list? p) (> (len p) 0) (primitive/code-sym? (get p 0)))
               (push! (mut out) (get p 0))
@@ -2464,7 +2464,7 @@
 ;;; so no other argument may hold a loan on any of it then.
 
 (defn reserve-loans! [(cx (mut Cx)) (loans Code) (arg Code) (position i64)] (-> i64)
-  (for l (iter loans)
+  (for [l (iter loans)]
     (push! (mut (.loans cx))
            (Loan :holder -1 :place (loan-place l) :excl (loan-excl? l)
                  :origin arg :argument position :reported false)))
@@ -2475,11 +2475,11 @@
 ;;; may already have reported the same conflict at a more precise site.
 ;;; That suppresses only the repeat, never a check on a later argument.
 (defn check-arguments! [(cx (mut Cx)) (start i64) (arg Code) (position i64) (carried Code)] (-> i64)
-  (for [i start (len (.loans cx))]
+  (for [i (range start (len (.loans cx)))]
     (let [(mut earlier) (get (.loans cx) i)]
       (if (.reported earlier)
           (do (set! (.reported earlier) false) (set! (mut (.loans cx)) i earlier) 0)
-          (for l (iter carried)
+          (for [l (iter carried)]
             (when (and (or (.excl earlier) (loan-excl? l))
                        (overlap? (.place earlier) (loan-place l)))
               (argument-conflict! cx arg (loan-place l) (if (loan-excl? l) (BorrowMut) (ReadPlace))
@@ -2509,7 +2509,7 @@
 (defn word-of? [(text String) (name String)] (-> bool)
   (block :found
     (let [(mut start) 0]
-      (for i (range 0 (+ (len text) 1))
+      (for [i (range 0 (+ (len text) 1))]
         (when (or (= i (len text)) (= (get text i) #\space))
           (when (and (> i start) (= (slice/subslice text start i) name))
             (return-from :found true))
@@ -2521,7 +2521,7 @@
 ;;; `:safe/borrows` TEXT names it: `(t f …)`.
 (defn borrow-flags [(params Code) (text String)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for p (iter params)
+    (for [p (iter params)]
       (push! (mut out)
              (if (and (primitive/code-list? p) (> (len p) 0) (primitive/code-sym? (get p 0))
                       (word-of? text (meta/source (get p 0))))
@@ -2535,7 +2535,7 @@
 (defn method-form [(name Code)] (-> (Option Code))
   (block :found
     (let [text (meta/source name) (mut start) 0]
-      (for [i 0 (len text)]
+      (for [i (range 0 (len text))]
         (when (= (get text i) #\$) (set! start (+ i 1))))
       ; A call through a trait bound names no particular impl.
       (when (= start 0) (return-from :found (None [Code])))
@@ -2543,7 +2543,7 @@
         (match (meta/definition-source name)
           (primitive/ProgramAnswer::Answer [form]
             (when (head-is? form "impl")
-              (for part (iter form)
+              (for [part (iter form)]
                 (when (and (primitive/code-list? part) (> (len part) 1)
                            (primitive/code-sym? (get part 0))
                            (= (meta/source (get part 0)) method))
@@ -2635,7 +2635,7 @@
         own-tparams (match callee
                       (Some [found]
                         (block :first
-                          (for [i (primitive/code-int (get found 1)) (- (primitive/code-int (get found 2)) 1)]
+                          (for [i (range (primitive/code-int (get found 1)) (- (primitive/code-int (get found 2)) 1))]
                             (when (primitive/code-vector? (get (get found 0) i))
                               (return-from :first (type-parameter-names (get (get found 0) i)))))
                           `()))
@@ -2666,12 +2666,12 @@
 ;;; closure trait (one `safe.fn`'s `deffn` declared): `((F safe-trait-name) …)`.
 (defn closure-tparams [(form Code) (from i64) (to i64) (module Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for [i from to]
+    (for [i (range from to)]
       (let [part (get form i)]
         (when (primitive/code-vector? part)
-          (for p (iter part)
+          (for [p (iter part)]
             (when (and (primitive/code-list? p) (>= (len p) 2) (primitive/code-sym? (get p 0)))
-              (for [k 1 (len p)]
+              (for [k (range 1 (len p))]
                 (match (closure-trait (get p k) module)
                   (Some [q] (push! (mut out) `(~(get p 0) ~q)))
                   (None [] 0))))))))
@@ -2744,7 +2744,7 @@
 (defn closure-bound-of [(pairs Code) (t Code)] (-> Code)
   (block :found
     (when (primitive/code-sym? t)
-      (for pr (iter pairs)
+      (for [pr (iter pairs)]
         (when (primitive/code-eq (get pr 0) t) (return-from :found (get pr 1)))))
     `()))
 
@@ -2783,7 +2783,7 @@
         ; compile-time code: it runs in the compiler, not in the program
         0
         (do
-          (for [k 0 (len params)]
+          (for [k (range 0 (len params))]
             (let [p (get params k)]
               (if (and (primitive/code-list? p) (= (len p) 2) (primitive/code-sym? (get p 0)))
                   (let [t (written-type (get p 1))
@@ -2851,7 +2851,7 @@
                        (check-dyn-source! (mut cx) (get form (- (len form) 1))))
                 r (eval-seq (mut cx) form (+ arrow 1) want)
                 left (exit-scopes! (mut cx) form 0 0 (.loans r))]
-            (for l (iter left)
+            (for [l (iter left)]
               (when (or (head-is? (place-root (loan-place l)) "tmp")
                         (head-is? (place-root (loan-place l)) "dropped"))
                 (let [(mut d) (problem "S0012" "cannot return a borrow of a temporary"
@@ -2861,11 +2861,11 @@
                   (report! (value-form form) d))))
             ; with a :safe/borrows, only what the parameters it names were lent
             (when (match borrows (Some [_] true) (None [] false))
-              (for l (iter left)
+              (for [l (iter left)]
                 (let [root (place-root (loan-place l))]
                   (when (and (head-is? root "ext")
                              (not (block :in
-                                    (for s (iter named)
+                                    (for [s (iter named)]
                                       (when (= s (primitive/code-int (get root 1))) (return-from :in true)))
                                     false)))
                     (let [param (get (get params (- (primitive/code-int (get root 1)) 1)) 0)
@@ -2916,12 +2916,12 @@
 ;;; implements that (`check-sealed!`), for allocators, none of them linear.
 (defn droppable-tparams [(form Code) (from i64) (to i64) (module Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for [i from to]
+    (for [i (range from to)]
       (let [part (get form i)]
         (when (primitive/code-vector? part)
-          (for p (iter part)
+          (for [p (iter part)]
             (when (and (primitive/code-list? p) (>= (len p) 2) (primitive/code-sym? (get p 0)))
-              (for [k 1 (len p)]
+              (for [k (range 1 (len p))]
                 (when (or (bound-is? (get p k) module `safe.core.Droppable)
                           (bound-is? (get p k) module `safe.alloc.Alloc))
                   (push! (mut out) (get p 0)))))))))
@@ -2960,19 +2960,19 @@
             (block :found
               (when (and (primitive/code-list? t) (has-drop? t))
                 (let [dropped (dropped-arguments g t)]
-                  (for [i 1 (len t)]
+                  (for [i (range 1 (len t))]
                     (when (and (or (not (primitive/code-list? dropped)) (head-is? dropped "all")
                                    (name-in? (primitive/code-lift i) dropped))
                                (linear? g (get t i) more))
                       (return-from :found true)))))
               (match (type-shape t)
                 (primitive/TypeShape::StructShape []
-                  (for [i 0 (primitive/code-field-count t)]
+                  (for [i (range 0 (primitive/code-field-count t))]
                     (when (linear? g (primitive/code-field-type t i) more)
                       (return-from :found true))))
                 (primitive/TypeShape::SumShape []
-                  (for [v 0 (primitive/code-variant-count t)]
-                    (for [i 0 (primitive/code-variant-fields t v)]
+                  (for [v (range 0 (primitive/code-variant-count t))]
+                    (for [i (range 0 (primitive/code-variant-fields t v))]
                       (when (linear? g (primitive/code-variant-field-type t v i) more)
                         (return-from :found true)))))
                 (primitive/TypeShape::UnknownShape [] 0))
@@ -2983,7 +2983,7 @@
 (defn impl-target [(form Code)] (-> Code)
   (let [(mut seen) 0]
     (block :found
-      (for [i 1 (len form)]
+      (for [i (range 1 (len form))]
         (unless (primitive/code-vector? (get form i))
           (set! seen (+ seen 1))
           (when (= seen 2) (return-from :found (get form i)))))
@@ -2997,19 +2997,19 @@
   (let [(mut entries) (primitive/code-list-new)]
     (match (meta/module-impls module)
       (primitive/ProgramAnswer::Answer [forms]
-        (for form (iter forms)
+        (for [form (iter forms)]
           (when (and (head-is? form "impl") (> (len form) 2))
             (let [target (impl-target form)]
               (when (and (primitive/code-list? target) (> (len target) 0)
                          (block :drop
-                           (for part (iter form)
+                           (for [part (iter form)]
                              (when (decl-is? part `coil.core.Drop) (return-from :drop true)))
                            false))
                 (match (primitive/code-decl (get target 0))
                   (primitive/DeclAnswer::Declared [_ _ q _]
                     (let [drops (droppable-tparams form 1 (len form) module)
                           (mut out) (primitive/code-list-new)]
-                      (for [i 1 (len target)]
+                      (for [i (range 1 (len target))]
                         (when (name-in? (get target i) drops) (push! (mut out) (primitive/code-lift i))))
                       (push! (mut entries) `(~q ~(len target) (~@out)))))
                   (_ 0)))))))
@@ -3026,7 +3026,7 @@
         (let [rules (match (get (.drops g) (primitive/code-sym module))
                        (Some [entries] entries)
                        (None [] (module-drops module)))]
-          (for rule (iter rules)
+          (for [rule (iter rules)]
             (when (and (primitive/code-eq (get rule 0) q) (= (primitive/code-int (get rule 1)) (len t)))
               (return-from :found (get rule 2))))))
       (_ 0))
@@ -3037,7 +3037,7 @@
 (defn moved-in [(moved Code) (name String)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
     (block :done
-      (for m (iter moved)
+      (for [m (iter moved)]
         (let [s (primitive/code-str m)
               n (len name)]
           (cond (= s name) (return-from :done `(whole))
@@ -3053,7 +3053,7 @@
   (cond (= (len moved) 0) (linear? g t `())
         (and (declared-linear? t)
              (block :all
-               (for [i 0 (primitive/code-field-count t)]
+               (for [i (range 0 (primitive/code-field-count t))]
                  (unless (head-is? (moved-in moved (primitive/code-str (primitive/code-field-name t i))) "whole")
                    (return-from :all false)))
                true))
@@ -3063,7 +3063,7 @@
           (block :found
             (match (type-shape t)
               (primitive/TypeShape::StructShape []
-                (for [i 0 (primitive/code-field-count t)]
+                (for [i (range 0 (primitive/code-field-count t))]
                   (let [inside (moved-in moved (primitive/code-str (primitive/code-field-name t i)))]
                     (unless (head-is? inside "whole")
                       (when (linear-left? g (primitive/code-field-type t i) inside)
@@ -3082,13 +3082,13 @@
 
 (defn earlier-drop? [(drops Code) (i i64)] (-> bool)
   (block :found
-    (for [k 0 i]
+    (for [k (range 0 i)]
       (when (same-drop? (get drops i) (get drops k)) (return-from :found true)))
     false))
 
 (defn drop-count [(drops Code) (i i64)] (-> i64)
   (let [(mut n) 0]
-    (for [k i (len drops)]
+    (for [k (range i (len drops))]
       (when (same-drop? (get drops i) (get drops k)) (set! n (+ n 1))))
     n))
 
@@ -3098,7 +3098,7 @@
 (defn check-drops! [(g Generics) (form Code)] (-> i64)
   (match (meta/drops-in form)
     (primitive/DropsAnswer::DropsAre [drops]
-      (for [i 0 (len drops)]
+      (for [i (range 0 (len drops))]
         (let [d (get drops i)
               t (get d 0)]
           ; given by value to a trait method through a bound: the impl takes it,
@@ -3140,13 +3140,13 @@
   (block :found
     (when (> depth 0)
       (when (primitive/code-list? t)
-        (for [i 1 (len t)]
+        (for [i (range 1 (len t))]
           (match (ends-of (get t i) (- depth 1))
             (Some [x] (return-from :found (Some x)))
             (None [] 0))))
       (match (type-shape t)
         (primitive/TypeShape::StructShape []
-          (for [i 0 (primitive/code-field-count t)]
+          (for [i (range 0 (primitive/code-field-count t))]
             (match (ends-of (primitive/code-field-type t i) (- depth 1))
               (Some [x] (return-from :found (Some x)))
               (None [] 0))))
@@ -3170,7 +3170,7 @@
                  (= (primitive/code-file form) (primitive/code-file at))
                  (= (len (primitive/code-src form)) (len (primitive/code-src at))))
         (return-from :found (Some form)))
-      (for part (iter form)
+      (for [part (iter form)]
         (match (drop-site part at)
           (Some [site] (return-from :found (Some site)))
           (None [] 0))))
@@ -3181,14 +3181,14 @@
         arrow (arrow-index site)]
     (cond (and (head-is? site "let*") (> (len site) 1) (primitive/code-vector? (get site 1)))
             (let [bindings (get site 1)]
-              (for [i 0 (/ (len bindings) 2)]
+              (for [i (range 0 (/ (len bindings) 2))]
                 (let [binder (get bindings (* i 2))
                       name (if (head-is? binder "mut") (get binder 1) binder)
                       init (get bindings (+ (* i 2) 1))]
                   (when (and (primitive/code-sym? name) (primitive/code-eq (pointee (type-of init)) t))
                     (push! (mut matches) name)))))
           (and (> arrow 0) (primitive/code-vector? (get site (- arrow 1))))
-            (for p (iter (get site (- arrow 1)))
+            (for [p (iter (get site (- arrow 1)))]
               (when (and (primitive/code-list? p) (= (len p) 2) (primitive/code-sym? (get p 0))
                          (primitive/code-eq (written-type (get p 1)) t))
                 (push! (mut matches) (get p 0))))
@@ -3199,7 +3199,7 @@
   (cond (primitive/code-sym? tree) (if (primitive/code-eq tree sym) 1 0)
         (or (primitive/code-list? tree) (primitive/code-vector? tree))
           (let [(mut n) 0]
-            (for part (iter tree) (set! n (+ n (occurrences part sym))))
+            (for [part (iter tree)] (set! n (+ n (occurrences part sym))))
             n)
         :else 0))
 
@@ -3211,7 +3211,7 @@
   (if (= count (len bindings))
       bindings
       (let [(mut unused) (primitive/code-list-new)]
-        (for b (iter bindings)
+        (for [b (iter bindings)]
           (when (= (occurrences site b) 1) (push! (mut unused) b)))
         (let [found (primitive/code-list-done (load unused))]
           (if (= (len found) count) found `())))))
@@ -3222,7 +3222,7 @@
   (block :found
     (when (and (> (len moved) 0)
                (match (type-shape t) (primitive/TypeShape::StructShape [] true) (_ false)))
-      (for [i 0 (primitive/code-field-count t)]
+      (for [i (range 0 (primitive/code-field-count t))]
         (let [name (primitive/code-str (primitive/code-field-name t i))
               inside (moved-in moved name)]
           (when (and (not (head-is? inside "whole"))
@@ -3248,7 +3248,7 @@
     (cond overwrite (drop-report! g drop site true (get site 1) `())
           (= (len bindings) 1) (drop-report! g drop site false (get bindings 0) `())
           (> (len known) 0)
-            (do (for b (iter known) (drop-report! g drop site false b `()))
+            (do (for [b (iter known)] (drop-report! g drop site false b `()))
                 0)
           :else (drop-report! g drop site false `() bindings))))
 
@@ -3274,7 +3274,7 @@
     (detail! (mut d) "type" (meta/source t))
     (when named (detail! (mut d) "binding" (meta/source binder)))
     (when (> (len bindings) 1)
-      (for b (iter bindings)
+      (for [b (iter bindings)]
         (related! (mut d) "candidate" b (format a "`{}` is bound here with type `{}`" (meta/source b) type))))
     (cond (closure-type? t) 0
           generic
@@ -3321,7 +3321,7 @@
                                  drops)
         (and (primitive/code-list? param) (primitive/code-list? t) (= (len param) (len t)))
           (block :found
-            (for [i 1 (len param)]
+            (for [i (range 1 (len param))]
               (when (linear-for-droppable? g (get param i) (get t i) drops) (return-from :found true)))
             false)
         :else false))
@@ -3350,18 +3350,19 @@
       0
       (match (primitive/code-decl (get heads 0))
         (primitive/DeclAnswer::Declared [_ _ trait _]
-          (for part (iter form)
+          (for [part (iter form)]
             (when (and (primitive/code-list? part) (> (len part) 0) (primitive/code-sym? (get part 0)))
               (let [arrow (arrow-index part)]
                 (when (and (> arrow 0) (primitive/code-vector? (get part (- arrow 1))))
                   (let [params (get part (- arrow 1))
                         mi (block :index
-                             (for [i 0 (primitive/code-trait-method-count trait)]
+                             (for [i (range 0 (primitive/code-trait-method-count trait))]
                                (when (primitive/code-eq (primitive/code-trait-method-name trait i) (get part 0))
                                  (return-from :index i)))
                              -1)]
                     (when (>= mi 0)
-                      (for [j 0 (let [n (primitive/code-trait-arity trait mi)] (if (< n (len params)) n (len params)))]
+                      (for [j (range 0
+                                     (let [n (primitive/code-trait-arity trait mi)] (if (< n (len params)) n (len params))))]
                         (let [declared (primitive/code-trait-param-type trait mi j)
                               p (get params j)]
                           (when (and (not (or (ref-type? declared) (raw-type? declared)))
@@ -3396,7 +3397,7 @@
 (defn check-impl! [(declarations (mut Declarations)) (user Code) (form Code)] (-> i64)
   (let [(mut outer) `()
         (mut names) (primitive/code-list-new)]
-    (for [i 1 (len form)]
+    (for [i (range 1 (len form))]
       (let [part (get form i)]
         (if (primitive/code-vector? part)
             (set! outer (union outer (type-parameter-names part)))
@@ -3413,7 +3414,7 @@
                         `(~(get heads 1))
                         `())
           (mut has-body) false]
-      (for part (iter form)
+      (for [part (iter form)]
         (when (and (primitive/code-list? part) (> (len part) 0) (primitive/code-sym? (get part 0)))
           (let [arrow (arrow-index part)]
             (when (> arrow 0)
@@ -3445,7 +3446,7 @@
 (defn check-quiet-drop! [(module Code) (form Code)] (-> i64)
   (block :done
     (when (head-is? form "impl")
-      (for part (iter form)
+      (for [part (iter form)]
         (match (primitive/code-decl part)
           (primitive/DeclAnswer::Declared [_ _ name _]
             (when (or (symbol-is? name "safe.core.QuietDrop")
@@ -3500,11 +3501,11 @@
 (defn check-linear-owner! [(user Code) (form Code)] (-> i64)
   (if (and (head-is? form "impl") (> (len form) 2)
            (block :found
-             (for part (iter form)
+             (for [part (iter form)]
                (when (decl-is? part `safe.core.Linear) (return-from :found true)))
              false)
            (let [(mut tparams) `()]
-             (for part (iter form)
+             (for [part (iter form)]
                (when (primitive/code-vector? part) (set! tparams (union tparams (type-parameter-names part)))))
              (let [cx (bare-cx user tparams)]
                (copy-type? cx (written-type (get form (- (len form) 1))) 0))))
@@ -3521,7 +3522,7 @@
   (if (and (head-is? form "impl")
            (not (symbol-is? module "safe.alloc"))
            (block :found
-             (for part (iter form)
+             (for [part (iter form)]
                (when (match (primitive/code-decl part)
                        (primitive/DeclAnswer::Declared [_ _ name _] (symbol-is? name "safe.alloc.Alloc"))
                        (_ false))
@@ -3541,7 +3542,7 @@
 ;;; The names of the program's own modules, of the records MODULES.
 (defn own-modules [(modules Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for m (iter modules)
+    (for [m (iter modules)]
       (when (own? m) (push! (mut out) (get m 0))))
     (primitive/code-list-done (load out))))
 
@@ -3557,11 +3558,11 @@
 ;;; are private, and functions shared only by the library's implementation.
 (defn check-interface [(modules Code) (checked Code) (vouchers Code) (hidden Code)] (-> Code)
   (let [(mut declarations) (declarations-for checked)]
-    (for m (iter modules)
+    (for [m (iter modules)]
       (when (name-in? (get m 0) checked)
         (let [vouches (name-in? (get m 0) vouchers)]
           (set! (.may-vouch declarations) vouches)
-          (for form (iter (primitive/code-rest m))
+          (for [form (iter (primitive/code-rest m))]
             (when (primitive/code-from-user? form)
               (check-top! (mut declarations) checked (get m 0) form)
               (unless vouches (check-access! checked vouchers hidden form))))))))
@@ -3626,7 +3627,7 @@
                             (primitive/Provenance::ExpandedBy [q] (name-in? (module-of-name q) vouchers))
                             (_ false))))
             (check-internal! vouchers hidden form))
-          (for part (iter form) (check-access! checked vouchers hidden part)))))
+          (for [part (iter form)] (check-access! checked vouchers hidden part)))))
   0)
 
 ;;; A library macro may specialize a generated call at a type provided by
@@ -3656,7 +3657,7 @@
 (defn written-here? [(checked Code) (vouchers Code) (form Code) (body bool)] (-> bool)
   (block :found
     ; The first element of the expansion is the macro's own `do`.
-    (for i (range (if body 1 0) (len form))
+    (for [i (range (if body 1 0) (len form))]
       (let [part (get form i)]
         (when (or body (and (primitive/code-list? part) (not (call-types? form i part))))
           (when (match (primitive/code-macro-of part)
@@ -3674,6 +3675,6 @@
 (defn module-of-name [(q Code)] (-> Code)
   (let [text (meta/source q)
         (mut dot) -1]
-    (for i (range 0 (len text))
+    (for [i (range 0 (len text))]
       (when (= (cast i64 (get text i)) 46) (set! dot i)))
     (if (< dot 0) `() (primitive/code-symbol (sub text 0 dot)))))

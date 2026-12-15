@@ -402,7 +402,7 @@ the caller is done with them.
 |---|---|
 | `safe.core` | `unsafe`; `borrow` and `borrow-mut`, a reference as a value; `replace!`, which swaps an owner out of a place; `move`; `each` and `each-mut`, a loop over a list, a slice or a string; `size` and `nth`, a `(slice T)` read with every index checked; the traits `View`, `QuietDrop`, `SharedView`, `CrossThread` and `OneThread`; the annotations `:safe/borrows` and `:safe/keeps` |
 | `safe.alloc` | Where collections get memory. `Heap`, the heap, of no size; `Lease`, any Coil allocator by lease: `Lease::heap`, and `Lease::assume` of a raw `AllocatorLease` inside `unsafe`; `Arena`, an owner that hands out memory by bumping a pointer and gives it all back at once: `Arena::new`, `with-room`, `reset!`, `live`, `reserved`, and `lend`, an `ArenaRef`. The traits `Alloc`, and `InArena`, a collection in an arena, which drops nothing it holds |
-| `safe.loop` | `(for (ref x) xs …)` and `(for (mut x) xs …)` over a safe collection, each element by reference; any other `for` is Coil's |
+| `safe.loop` | `(for [(ref x) xs] …)` and `(for [(mut x) xs] …)` over a safe collection, each element by reference; any other `for` is Coil's |
 | `safe.fn` | `(deffn NAME [T…] [PARAM-TYPE…] RESULT)` declares a closure trait; `(lambda NAME [(ref x) (mut y) (z (ref PLACE))…] [params…] body…)` makes a closure of its own type that borrows what it captures, `(lambda-own NAME [x (y VALUE)…] [params…] body…)` one that owns them; `(NAME::run (mut f) args…)` calls either and `(NAME::call-once f args…)` calls one and drops it. `(lambda-once NAME [x (y VALUE)…] [params…] body…)` is a closure called once, `(NAME-once::call-once f args…)`: it owns what it captured and is given it by the call, so its body may end a captured value, a linear one too; one that captured something linear is linear, and called, never dropped. Every closure that owns what it captured is a `NAME-once`, so `[(F NAME-once)] [(f F)]` takes any of them. A trait from another module is used with its `NAME-view` (and `NAME-once`) imported beside it. A function takes a closure as `[(F NAME)] [(f (mut F))]`, so the call is direct, and returns the lambda it ends with as `(-> (some NAME))`. Erased, for keeping or choosing among closures: `(NAME-view-of (mut f))` is a `NAME-view` that borrows `f`; `(NAME-own-of f)` puts an owning closure on the heap as a `NAME-own`; both implement `NAME`. `(spawn (NAME-call-once f))` runs an owning closure on a thread |
 | `safe.view` | `(defview NAME [T…] [(field TYPE)…])`, a view whose fields may be references or views: `NAME::new`, `NAME::field`, `NAME::field-mut`. `(defsubscript NAME [T…] [params…] (-> (ref R) or (mut R)) before… (yield PLACE) after…)`: `NAME::open` runs `before` and gives a view of `PLACE`, read with `NAME::get` and `NAME::get-mut`; `after` runs when the view is dropped |
 | `safe.box` | `(Box T)`, an owner of one heap value: `Box::new`, `get`, `get-mut`, `into`. `(BoxIn T A)` is one in memory from the allocator A, with the same methods: `BoxIn::new-in [T A] value a` for the heap or a lease, `(BoxIn::in-arena [T] arena value)` for an arena. `(Box T)` is a `(BoxIn T Heap)` and one pointer wide. That pointer is a `(nonnull T)`, so a sum of one empty variant and one holding a box has no tag: `(Option (Box T))` is one pointer, and a tree of boxes is as small as Rust's |
@@ -445,7 +445,7 @@ Each has an address and requires no storage.
 `each` works on a `Vec`, a `Slice`, a `SliceMut` and a `Str` (its bytes);
 `each-mut` on a `Vec` and a `SliceMut`. The collection is lent for the whole of
 each turn, so the body cannot add to it or take from it. With `safe.loop`,
-`(for (ref x) v …)` and `(for (mut x) v …)` are the same loops written as Coil's
+`(for [(ref x) v] …)` and `(for [(mut x) v] …)` are the same loops written as Coil's
 `for`.
 
 ### Closures
@@ -669,7 +669,7 @@ what its call returns, so that call returns nothing linear.
 (let [(mut shapes) (Vec::new [(Own (dyn Shape))])]
   (Vec::push! (mut shapes) (own Shape (Square :side 3)))
   (Vec::push! (mut shapes) (own Shape (Rect :w 2 :h 5)))
-  (for (mut s) shapes (println "{}" (area (Own::get-mut (mut s))))))
+  (for [(mut s) shapes] (println "{}" (area (Own::get-mut (mut s))))))
 ```
 
 An `Own` keeps no `(dyn Trait)` in it: `get-mut` makes one each time, lent
@@ -687,7 +687,7 @@ common operations over a million elements, 200 times, built with `--release`
 | Operation | Safe Coil | Plain Coil (raw slices and pointers) |
 |---|---|---|
 | `(get v i)` | 18 ms | 18 ms |
-| `(for (ref x) v …)` | 17 ms | 121 ms (Coil's own slice `for`) |
+| `(for [(ref x) v] …)` | 17 ms | 121 ms (Coil's own slice `for`) |
 | element through a `Box` | 77 ms | 79 ms |
 | element through a `Pool` handle | 186 ms | 19 ms (an array index) |
 | a closure called per element | 18 ms | 19 ms (a direct call) |
@@ -840,7 +840,7 @@ exclusively to one call can reach the other. A global's borrow count is atomic.
 
 ```coil
 (defn add-many [(total (Arc (Mutex i64))) (times i64)] (-> i64)
-  (for i (range 0 times)
+  (for [i (range 0 times)]
     (with-lock (Arc::get total) n
       (set! n (+ n 1))))
   0)

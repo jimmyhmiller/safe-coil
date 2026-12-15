@@ -84,7 +84,7 @@
     (unless (plan/valid-slot? pg slot) (return-from :found (fail! (mut r))))
     (let [id (get (.bindings r) slot)]
       (when (= slot id)
-        (for i (range 0 (len (.outputs r)))
+        (for [i (range 0 (len (.outputs r)))]
           (when (= slot (get (.outputs r) i)) (return-from :found id)))
         (Vec::push! (mut (.outputs r)) slot))
       id)))
@@ -155,7 +155,7 @@
         (set! (mut (.active r)) id true)
         (let [(mut at) (.a n)
               (mut result) 0]
-          (for j (range 0 (len (.params f)))
+          (for [j (range 0 (len (.params f)))]
             (let [formal (get (.params f) j)
                   arg (node pg at)
                   value (if (= at 0) (cell! (mut r) (Cell)) (compile-expr! (mut r) pg (.a arg) -1))
@@ -167,7 +167,7 @@
           (if pure
               (set! result (compile-expr! (mut r) pg (.a body) target))
               (compile-stmt! (mut r) pg (.body f)))
-          (for j (range 0 (len (.params f)))
+          (for [j (range 0 (len (.params f)))]
             (let [formal (get (.params f) j)]
               (set! (mut (.bindings r)) formal formal)))
           (set! (mut (.active r)) id false)
@@ -290,11 +290,11 @@
   (when (and (mem/eq? (st/special m v-rs) "\n") (= (Str::len (st/special m v-fs)) 1))
     (set! (.valid r) true)
     (set! (.sep r) (Str::byte (st/special m v-fs) 0))
-    (for i (range 0 (len (.names pg)))
+    (for [i (range 0 (len (.names pg)))]
       (Vec::push! (mut (.bindings r)) i)
       (Vec::push! (mut (.cells r)) (Cell)))
-    (for i (range 0 (len (.funcs pg))) (Vec::push! (mut (.active r)) false))
-    (for i (range 0 (len (.rules pg)))
+    (for [i (range 0 (len (.funcs pg)))] (Vec::push! (mut (.active r)) false))
+    (for [i (range 0 (len (.rules pg)))]
       (let [rule (get (.rules pg) i)]
         (when (!= (.stop rule) 0) (fail! (mut r)))
         (unless (.valid r) (break))
@@ -318,7 +318,7 @@
     :cmp
       (let [na (- (.hi x) (.lo x))
             nb (- (.hi y) (.lo y))]
-        (for i (range 0 (math/min na nb))
+        (for [i (range 0 (math/min na nb))]
           (let [d (- (cast i64 (Str::byte a (+ (.lo x) i))) (cast i64 (Str::byte b (+ (.lo y) i))))]
             (unless (= d 0) (return-from :cmp d))))
         (- na nb))))
@@ -401,7 +401,7 @@
       :s (as-text pg m s c))))
 
 (defn chunk! [(r (mut Rows)) (pg (ref Program)) (m (mut Machine)) (s (ref Str)) (start i64)] (-> void)
-  (for i (range 0 (len (.names pg)))
+  (for [i (range 0 (len (.names pg)))]
     (let [value (st/var m i)]
       (set! (mut (.cells r))
             i
@@ -423,7 +423,7 @@
         (set! fnr (st/advance fnr 1))
         (set! (mut (.cells r)) v-nr (Cell :tag v/number :n (st/count-value nr)))
         (set! (mut (.cells r)) v-fnr (Cell :tag v/number :n (st/count-value fnr)))
-        (for j (range 0 (len (.fields r)))
+        (for [j (range 0 (len (.fields r)))]
           (let [item (get (.fields r) j)
                 span (sc/field! s at hi (.sep r) (mut cursor) (.index item))]
             (set! (mut (.cells r)) (.reg item) (field-cell s span))))
@@ -435,7 +435,7 @@
         (set! at (+ 1 hi))))
     ;; Freeze all surviving spans before overwriting any source variable.
     (let [(mut values) (Vec::new [Value])]
-      (for j (range 0 (len (.outputs r)))
+      (for [j (range 0 (len (.outputs r)))]
         (let [id (get (.outputs r) j)]
           (Vec::push! (mut values) (materialize pg m s (get (.cells r) id)))))
       (while (> (len values) 0)

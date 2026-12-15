@@ -133,7 +133,7 @@
           raw (primitive/fresh-identifier "raw")
           slots (primitive/fresh-identifier "slots")
           (mut count) 0]
-      (for i (range (first-argument first) (len first))
+      (for [i (range (first-argument first) (len first))]
         (let [arg (get first i)
               name (primitive/fresh-identifier "argument")
               ; a type parameter's name of its own: type parameters are told
@@ -169,7 +169,7 @@
                       (push! (mut witness-params) `(~parameter (ref ~type)))
                       (push! (mut witness-args) name)))
           (set! count (+ count 1))))
-      (for i (range (first-argument second) (len second))
+      (for [i (range (first-argument second) (len second))]
         (let [arg (get second i)
               name (primitive/fresh-identifier "argument")]
           (cond (headed? arg "mut")

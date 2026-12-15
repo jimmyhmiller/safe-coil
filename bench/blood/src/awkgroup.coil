@@ -47,7 +47,7 @@
         (mix (^ x (cast u64 n))))
       :else
       (let [(mut h) (cast u64 n)]
-        (for j (range at (.end span))
+        (for [j (range at (.end span))]
           (set! h (^ (mix h) (cast u64 (Str::byte s j)))))
         h))))
 
@@ -55,8 +55,8 @@
   (let [n (if (= (len (.buckets g)) 0) 256 (* 2 (len (.buckets g))))
         mask (- n 1)
         (mut buckets) (Vec::new [i64])]
-    (for i (range 0 n) (Vec::push! (mut buckets) 0))
-    (for i (range 0 (len (.entries g)))
+    (for [i (range 0 n)] (Vec::push! (mut buckets) 0))
+    (for [i (range 0 (len (.entries g)))]
       (let [(mut slot) (& (cast i64 (.h (Vec::at (.entries g) i))) mask)]
         (while (!= (get buckets slot) 0) (set! slot (& (+ slot 1) mask)))
         (set! (mut buckets) slot (+ i 1))))
@@ -102,7 +102,7 @@
   (if (<= (+ at 8) (Str::len s))
       (& (mem/word s at) (- (<< (: 1 u64) (cast u64 (* 8 n))) 1))
       (let [(mut x) (: 0 u64)]
-        (for i (range 0 n) (set! x (| x (<< (cast u64 (Str::byte s (+ at i))) (cast u64 (* 8 i))))))
+        (for [i (range 0 n)] (set! x (| x (<< (cast u64 (Str::byte s (+ at i))) (cast u64 (* 8 i))))))
         x)))
 
 (defn packed :inline (Always) [(s (ref Str)) (key Span) (a f64) (b f64)] (-> Short)
@@ -123,7 +123,7 @@
 
 (defn append-packed! [(out (mut Str)) (key Short)] (-> void)
   (let [n (- (cast i64 (>> (.hi key) 56)) 1)]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [word (if (< i 8) (.lo key) (.hi key))]
         (Str::push! (mut out) (cast u8 (& (>> word (cast u64 (* (& i 7) 8))) 255)))))))
 
@@ -135,8 +135,8 @@
         n (if (= size 0) 512 (* size 2))
         mask (- n 1)
         (mut table) (Vec::new [Short])]
-    (for i (range 0 n) (Vec::push! (mut table) (Short)))
-    (for j (range 0 size)
+    (for [i (range 0 n)] (Vec::push! (mut table) (Short)))
+    (for [j (range 0 size)]
       (let [entry (get (.short g) j)]
         (when (!= (.hi entry) 0)
           (let [(mut i) (bucket entry mask)]
@@ -163,7 +163,7 @@
           (set! i (& (+ i 1) mask))))))
 
 (defn publish! [(g (mut Groups)) (plan (ref Plan)) (m (mut Machine))] (-> void)
-  (for i (range 0 (len (.short g)))
+  (for [i (range 0 (len (.short g)))]
     (let [item (get (.short g) i)]
       (unless (= (.hi item) 0)
         (let [(mut key) (Str::new)]
@@ -171,7 +171,7 @@
           (when (>= (.slot (.second plan)) 0)
             (st/put-item! (mut m) (.slot (.second plan)) (Str::copy key) (v/num (.second item))))
           (st/put-item! (mut m) (.slot (.first plan)) key (v/num (.count item)))))))
-  (for i (range 0 (len (.entries g)))
+  (for [i (range 0 (len (.entries g)))]
     (let [(mut e) (Vec::at-mut (mut (.entries g)) i)]
       (when (>= (.slot (.second plan)) 0)
         (st/put-item! (mut m) (.slot (.second plan)) (Str::copy (.s e)) (v/num (.second e))))
@@ -230,7 +230,7 @@
 
 (defn emit-group! [(view (ref GroupDisplay)) (m (mut Machine)) (packed Short) (key (ref Str)) (n f64)]
   (-> void)
-  (for i (range 0 (len (.columns view)))
+  (for [i (range 0 (len (.columns view)))]
     (when (> i 0) (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ofs))))
     (if (.key (get (.columns view) i))
         (if (!= (.hi packed) 0)
@@ -249,11 +249,11 @@
                 (Str::push-int! (mut (.out m)) (+ (.used g) (len (.entries g))))
                 (Str::append! (mut (.out m)) (.s (Vec::at (.vars m) p/v-ors))))
               (let [empty (Str::new)]
-                (for i (range 0 (len (.short g)))
+                (for [i (range 0 (len (.short g)))]
                   (let [item (get (.short g) i)]
                     (unless (= (.hi item) 0)
                       (emit-group! view (mut m) item empty (.count item)))))
-                (for i (range 0 (len (.entries g)))
+                (for [i (range 0 (len (.entries g)))]
                   (let [entry (Vec::at (.entries g) i)]
                     (emit-group! view (mut m) (Short) (.s entry) (.first entry))))))
           true)

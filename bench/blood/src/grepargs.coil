@@ -390,7 +390,7 @@ Exit codes are 0 for a hit, 1 for no hits and 2 for an error.
             start (if (and (not filesize) (> n 0) (= (c/byte s 0) #\+)) 1 0)
             (mut value) (: 0 i128)]
         (when (>= start stop) (return-from :value -1))
-        (for i (range start stop)
+        (for [i (range start stop)]
           (let [ch (c/byte s i)]
             (unless (c/digit? ch) (return-from :value -1))
             (set! value (+ (* value 10) (cast i128 (- ch 48))))
@@ -403,7 +403,7 @@ Exit codes are 0 for a hit, 1 for no hits and 2 for an error.
 
 (defn encoding [(s (ref Str))] (-> i64)
   (let [(mut key) (Str::with-capacity (Str::len s))]
-    (for i (range 0 (Str::len s))
+    (for [i (range 0 (Str::len s))]
       (Str::push! (mut key) (cast u8 (c/lower-ascii (c/byte s i)))))
     (cond
       (mem/eq? key "auto") AUTO
@@ -683,7 +683,7 @@ Exit codes are 0 for a hit, 1 for no hits and 2 for an error.
 (defn starts? [(s (ref Str)) (prefix (slice u8))] (-> bool)
   (block :equal
     (when (< (Str::len s) (size prefix)) (return-from :equal false))
-    (for i (range 0 (size prefix))
+    (for [i (range 0 (size prefix))]
       (when (!= (Str::byte s i) (nth prefix i)) (return-from :equal false)))
     true))
 
@@ -691,7 +691,7 @@ Exit codes are 0 for a hit, 1 for no hits and 2 for an error.
   (block
     :color
       (let [(mut has-term) false]
-        (for i (range 0 (Vec::len env))
+        (for [i (range 0 (Vec::len env))]
           (let [s (Vec::at env i)]
             (when (or (starts? s "NO_COLOR=") (mem/eq? s "CLICOLOR=0") (mem/eq? s "TERM=dumb"))
               (return-from :color false))
@@ -700,13 +700,13 @@ Exit codes are 0 for a hit, 1 for no hits and 2 for an error.
 
 (defn config [(args (ref (Vec Str))) (env (ref (Vec Str)))] (-> Str)
   (block :path
-    (for i (range 0 (Vec::len args))
+    (for [i (range 0 (Vec::len args))]
       (let [a (Vec::at args i)]
         (when (mem/eq? a "--") (break))
         (when (mem/eq? a "--no-config") (return-from :path (Str::new)))))
     (let [(mut priority) 0
           (mut path) (Str::new)]
-      (for i (range 0 (Vec::len env))
+      (for [i (range 0 (Vec::len env))]
         (let [s (Vec::at env i)
               rank
                 (cond

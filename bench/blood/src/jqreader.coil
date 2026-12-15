@@ -80,7 +80,7 @@
 
 (defn path! [(s (ref Source)) (d (mut Doc))] (-> Value)
   (let [base (j/begin d)]
-    (for i (range (len (.stack s)))
+    (for [i (range (len (.stack s)))]
       (let [level (Vec::at (.stack s) i)
             key
               (if (.object level)
@@ -274,7 +274,7 @@
     (set! (.slurped s) true)
     (when (.lines opt)
       (let [(mut text) (Str::new)]
-        (for i (range (len (.files s)))
+        (for [i (range (len (.files s)))]
           (set! (.file s) i)
           (match (io/read-all (Vec::at (.files s) i))
             (None [] (set! (.failed s) true) (return-from :out (Err (io-problem s))))

@@ -16,9 +16,9 @@
 ;;; interface is not checked against a scope or names it cannot trust.
 (defn verify [(modules Code) (scope Code) (opaque Code)] (-> Code)
   (let [(mut wrong) false]
-    (for name (iter scope)
+    (for [name (iter scope)]
       (unless (block :found
-                (for m (iter modules)
+                (for [m (iter modules)]
                   (when (p/code-eq (get m 0) name) (return-from :found true)))
                 false)
         (set! wrong true)
@@ -27,7 +27,7 @@
                     "include this module in `Surface` or correct its name in `Scope`")))
     ; These are the two declaration kinds for which the strict policy
     ; restricts direct access. A typo must not expose a private constructor.
-    (for name (iter opaque)
+    (for [name (iter opaque)]
       (unless (match (p/code-decl name)
                 (p/DeclAnswer::Declared [_ kind id _]
                                         (and (p/code-eq name id)

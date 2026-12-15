@@ -99,7 +99,7 @@
 
 (defn suffix! [(parser (mut Parser)) (stages (ref (Vec i64))) (from i64)] (-> i64)
   (let [(mut id) 0]
-    (for i (range from (len stages))
+    (for [i (range from (len stages))]
       (let [next (get stages i)]
         (if (= id 0) (set! id next) (set! id (q/make! (mut parser) q/Pipe id next -1)))))
     id))
@@ -242,7 +242,7 @@
   (block :out
     (let [(mut clauses) (Vec::new [i64])]
       (flatten! code id q/And -1 (mut clauses))
-      (for i (range (len clauses))
+      (for [i (range (len clauses))]
         (let [clause (get clauses i)
               node (q/node code clause)
               op (.op node)
@@ -291,7 +291,7 @@
               order (if sorted (j/key-order d v) (Vec::new [i64]))]
           (when (and (= (.cell in) -2) object (not sorted)) (set! (.ordered s) true))
           (Str::push! (mut (.tail s)) (if object 123 91))
-          (for i (range (j/n v))
+          (for [i (range (j/n v))]
             (let [k (if sorted (get order i) i)
                   at (+ (.at v) (if object (+ (* k 2) 1) k))
                   child (Focus :v (j/child d v k) :cell at)]
@@ -323,23 +323,23 @@
         (let [(mut entries) (Vec::new [i64])]
           (flatten! code (.a node) q/Comma q/Empty (mut entries))
           (Str::push! (mut (.tail s)) 91)
-          (for i (range (len entries))
+          (for [i (range (len entries))]
             (before! (mut s) i (.compact opt) level)
             (unless (template! code d (mut l) (mut s) (get entries i) in opt (+ level 1))
               (return-from :out false)))
           (close! (mut s) (len entries) (.compact opt) level false))
         (= (.op node) q/Object)
         (let [(mut names) (Vec::new [Value])]
-          (for i (range (.b node))
+          (for [i (range (.b node))]
             (let [key (q/node code (q/link code (+ (.a node) (* 2 i))))]
               (unless (and (= (.op key) q/Constant) (= (j/kind (.v key)) j/StringValue))
                 (return-from :out false))
-              (for k (range i)
+              (for [k (range i)]
                 (when (j/equal-text? d (.v key) (get names k)) (return-from :out false)))
               (Vec::push! (mut names) (.v key))))
           (let [order (if (.sorted opt) (j/order d names) (Vec::new [i64]))]
             (Str::push! (mut (.tail s)) 123)
-            (for i (range (.b node))
+            (for [i (range (.b node))]
               (let [at (if (.sorted opt) (get order i) i)
                     key (get names at)
                     expr (q/link code (+ (.a node) (* 2 at) 1))]
@@ -364,7 +364,7 @@
     (let [(mut stages) (Vec::new [i64])
           (mut focus) (Focus :v v :cell -2)]
       (pipeline! code (.body plan) (mut stages))
-      (for i (range (len stages))
+      (for [i (range (len stages))]
         (let [id (get stages i)
               node (q/node code id)
               op (.op node)]
@@ -446,7 +446,7 @@
 
 (defn pass? [(d (mut Doc)) (slots (ref (Vec Value))) (shape (ref Shape))] (-> bool)
   (block :out
-    (for i (range (len (.tests shape)))
+    (for [i (range (len (.tests shape)))]
       (let [test (get (.tests shape) i)
             left (scan/decode! (mut d) (deref slots (.left test)))]
         (if (= (.op test) q/Identity)
@@ -485,7 +485,7 @@
               (copy-token! (mut (.. m out bytes)) (mut (.d m)) v)))
       Construct
         (do
-          (for i (range (len (.parts s)))
+          (for [i (range (len (.parts s)))]
             (let [part (Vec::at (.parts s) i)]
               (mem/append! (mut (.. m out bytes)) (.prefix part) 0 (Str::len (.prefix part)))
               (copy-token! (mut (.. m out bytes)) (mut (.d m)) (get slots (.slot part)))))
@@ -573,7 +573,7 @@
                              (mut (.slots plan))
                              (exact? (.mode plan) s)))))
     (when (< end 0)
-      (for i (range (len (.shapes plan)))
+      (for [i (range (len (.shapes plan)))]
         (let [s (Vec::at (.shapes plan) i)
               canonical (exact? (.mode plan) s)
               ordered (scan/scan! (.steps s) (.. m d input) start (mut (.slots plan)) canonical)]
@@ -618,11 +618,11 @@
   (let [blocks (len (.batches plan))
         reverse (.reverse plan)]
     (Str::push! (mut (.bytes out)) 91)
-    (for block-id (range blocks)
+    (for [block-id (range blocks)]
       (when (.failed out) (break))
       (let [batch (Vec::at (.batches plan) (if reverse (- blocks 1 block-id) block-id))
             n (len (.ends batch))]
-        (for i (range n)
+        (for [i (range n)]
           (when (.failed out) (break))
           (let [k (if reverse (- n 1 i) i)
                 lo (if (= k 0) 0 (get (.ends batch) (- k 1)))

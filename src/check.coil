@@ -8,9 +8,10 @@
 (export safe-check)
 (import "safe.checking" :as checking)
 (import "coil.phase" :as phase)
+(import "coil.meta" :as meta)
 
-(defn safe-check [(modules Code)] (-> Code)
+(defn safe-check [(modules Code)] (-> void)
   (let [own (checking/own-modules modules)]
     (checking/check-modules modules own own)))
 
-(checker safe-check :modules (phase/Modules::OwnModules))
+(meta/register-checker safe-check :modules (phase/Modules::OwnModules))

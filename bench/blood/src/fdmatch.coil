@@ -24,14 +24,14 @@
 
 (defn smart? [(pattern (ref Str))] (-> bool)
   (block :answer
-    (for i (range 0 (Str::len pattern))
+    (for [i (range 0 (Str::len pattern))]
       (let [b (Str::byte pattern i)]
         (when (and (>= b 65) (<= b 90)) (return-from :answer false))))
     true))
 
 (defn ordinary? [(pattern (ref Str))] (-> bool)
   (block :answer
-    (for i (range 0 (Str::len pattern))
+    (for [i (range 0 (Str::len pattern))]
       (let [b (Str::byte pattern i)]
         (when (or (= b 46)
                   (= b 92)
@@ -50,7 +50,7 @@
 
 (defn compile! [(m (mut Matcher)) (o (ref Options))] (-> bool)
   (block :done
-    (for i (range 0 (Vec::len (.patterns o)))
+    (for [i (range 0 (Vec::len (.patterns o)))]
       (let [s (Vec::at (.patterns o) i)
             insensitive (or (= (.sensitive o) -1) (and (= (.sensitive o) 0) (smart? s)))
             kind (cond (.fixed o) 1 (.glob o) 2 (ordinary? s) 1 :else 3)
@@ -70,7 +70,7 @@
 
 (defn equal-fold? :inline (Always) [(s (ref Str)) (at i64) (needle (ref Str))] (-> bool)
   (block :answer
-    (for i (range 0 (Str::len needle))
+    (for [i (range 0 (Str::len needle))]
       (when (!= (lower-ascii (byte s (+ at i))) (lower-ascii (byte needle i)))
         (return-from :answer false)))
     true))
@@ -80,7 +80,7 @@
     (unless fold (return-from :answer (mem/find-substr s from end pat)))
     (let [n (Str::len pat)
           first (lower-ascii (byte pat 0))]
-      (for i (range from (+ 1 (- end n)))
+      (for [i (range from (+ 1 (- end n)))]
         (when (and (= first (lower-ascii (byte s i))) (equal-fold? s i pat))
           (return-from :answer i))))
     end))
@@ -89,7 +89,7 @@
 ; a directory record, a tracked path or a complete absolute path.
 (defn matches! [(m (mut Matcher)) (s (ref Str)) (from i64) (end i64)] (-> bool)
   (block :done
-    (for i (range 0 (Vec::len (.tests m)))
+    (for [i (range 0 (Vec::len (.tests m)))]
       (let [test (Vec::at (.tests m) i)
             pat (borrow (.pattern test))
             fold (.fold test)
@@ -115,7 +115,7 @@
 
 (defn extension? [(exts (ref (Vec Str))) (s (ref Str)) (base i64) (end i64)] (-> bool)
   (block :yes
-    (for i (range 0 (Vec::len exts))
+    (for [i (range 0 (Vec::len exts))]
       (let [ext (Vec::at exts i)
             from (- end (Str::len ext))]
         (when (and (> from (+ base 1))
@@ -126,7 +126,7 @@
 
 (defn excluded? [(patterns (ref (Vec Str))) (s (ref Str)) (root i64) (base i64) (dir bool)] (-> bool)
   (block :yes
-    (for i (range 0 (Vec::len patterns))
+    (for [i (range 0 (Vec::len patterns))]
       (let [p (Vec::at patterns i)
             n (Str::len p)]
         (when (> n 0)

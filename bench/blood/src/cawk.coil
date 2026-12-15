@@ -40,7 +40,7 @@
 
 (defn locale! [(opts (mut Options)) (env (ref (Vec Str)))] (-> void)
   (let [(mut priority) 0]
-    (for i (range 0 (len env))
+    (for [i (range 0 (len env))]
       (let [item (Vec::at env i)
             end (Str::len item)
             mark (mem/find-byte item 0 end 61)]
@@ -78,7 +78,7 @@
     (when (<= line 0) (return-from :done (report message)))
     (let [(mut start) 1
           n (len (.file-lines opts))]
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (let [end (get (.file-lines opts) i)]
           (when (or (< line end) (= (+ i 1) n))
             (return-from
@@ -111,7 +111,7 @@
                       (Str::from "\t")
                       (tx/unescape fs 0 (Str::len fs) false))]
             (st/replace-var! (mut m) p/v-fs (v/text value)))
-          (for i (range 0 (len (.assign opts)))
+          (for [i (range 0 (len (.assign opts)))]
             (let [assignment (Vec::at (.assign opts) i)]
               (st/assign-option! (mut m) pg assignment (st/assignment-index assignment))))
           (unless (st/failed? m) (ev/process! pg (mut m) (.optimize opts)))
@@ -156,7 +156,7 @@
         ;; Option order cannot grant access to a program file. Inspect every
         ;; -safe flag before opening any path or consuming program text.
         (when (.restricted opts)
-          (for j (range 0 (len (.files opts)))
+          (for [j (range 0 (len (.files opts)))]
             (let [name (Vec::at (.files opts) j)]
               (unless (mem/eq? name "-")
                 (return-from :exit (report (Str::from "safe mode: -f requires standard input")))))))
@@ -165,13 +165,13 @@
               (when (>= i (len args)) (return-from :exit (usage)))
               (set! (.source opts) (Str::copy (Vec::at args i)))
               (set! i (+ i 1)))
-            (for j (range 0 (len (.files opts)))
+            (for [j (range 0 (len (.files opts)))]
               (let [name (Vec::at (.files opts) j)]
                 (match (io/read-all name)
                   (None [] (return-from :exit (report (str-of "cannot open program file {}" name))))
                   (Some [text] (append-source! (mut opts) text))))))
         (Vec::push! (mut (.argv opts)) (sys/program-name))
-        (for j (range i (len args))
+        (for [j (range i (len args))]
           (Vec::push! (mut (.argv opts)) (Str::copy (Vec::at args j))))
         (run! (mut opts) env))))
 

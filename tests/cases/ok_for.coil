@@ -7,8 +7,8 @@
         (mut sum) 0]
     (Vec::push! (mut xs) 3)
     (Vec::push! (mut xs) 4)
-    (for (ref x) xs (set! sum (+ sum x)))
-    (for (mut x) xs (set! x (* x 10)))
-    (for i (range 0 2) (set! sum (+ sum i)))
+    (for [(ref x) xs] (set! sum (+ sum x)))
+    (for [(mut x) xs] (set! x (* x 10)))
+    (for [i (range 0 2)] (set! sum (+ sum i)))
     (println "{} {}" sum (Vec::at xs 1))
     0))

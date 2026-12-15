@@ -174,7 +174,7 @@
           (mut kept-values) (primitive/code-list-new)
           (mut taken) (primitive/code-list-new)
           (mut arguments) (primitive/code-list-new)]
-      (for i (range 0 count)
+      (for [i (range 0 count)]
         ; a type parameter's name of its own: type parameters are told apart
         ; by spelling, so fresh identifiers alike in it would clash
         (let [type (primitive/fresh-identifier (unsafe (format (meta/expansion-allocator) "A{}" i)))
@@ -190,7 +190,7 @@
             ; argument, and otherwise R, inferred
             returns (if quiet `void result-type)
             (mut tparams) (primitive/code-list-new)]
-        (for [i 0 count] (push! (mut tparams) (get `(~@types) i)))
+        (for [i (range 0 count)] (push! (mut tparams) (get `(~@types) i)))
         (unless quiet (push! (mut tparams) result-type))
         (let [generic (or (> count 0) (not quiet))
               ; `[T…]` before a definition's parameters or a function's address,

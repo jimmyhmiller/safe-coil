@@ -353,7 +353,7 @@
                   (let [old (load (field q items))
                         n (len old)
                         bigger (slots [T] (* 2 n))]
-                    (for i (range 0 n)
+                    (for [i (range 0 n)]
                       (store! (primitive/index (data bigger) i)
                               (take! [T] (primitive/index (data old) (% (+ (load (field q head)) i) n)))))
                     (release-in (Heap) old)

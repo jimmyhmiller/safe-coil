@@ -66,7 +66,7 @@
     :result
       (let [n (Str::len a)
             m (Str::len b)]
-        (for i (range 0 (if (< n m) n m))
+        (for [i (range 0 (if (< n m) n m))]
           (let [x (Str::byte a i)
                 y (Str::byte b i)]
             (when (!= x y)
@@ -97,7 +97,7 @@
   (let [(mut files) (.items other)
         n (Vec::len files)]
     (Vec::reserve! (mut (.items batch)) n)
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (Vec::push! (mut (.items batch))
                   (replace! (mut (Vec::at-mut (mut files) i)) (Item :path (Str::new))))))
   0)
@@ -123,7 +123,7 @@
             (let [n (jobs/workers (.jobs opts))
                   queue (Jobs::start first n)
                   (mut tasks) (Vec::new [(Task Batch)])]
-              (for i (range 1 n)
+              (for [i (range 1 n)]
                 (Vec::push! (mut tasks)
                             (spawn (worker (Jobs::clone queue) plan (.root batch) (.messages batch)))))
               (walk/run! (mut batch) queue plan)
@@ -171,7 +171,7 @@
     (if implicit
         (let [stdin (and (!= (.mode o) FILES) (not (.pattern-stdin o)) (sys/stdin-data?))]
           (add-path! (mut batch) (mut scratch) (if stdin (Str::from "-") (Str::from ".")) opts o))
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           ; Descending path sort still visits roots in command-line order.
           (set! (.root batch) (if (.reverse o) (- 0 i) i))
           (add-path! (mut batch) (mut scratch) (Vec::at (.paths o) i) opts o)
@@ -187,7 +187,7 @@
           filter (not (filters/empty? f))
           cwd (if filter (match (files/current-dir) (Some [s] s) (None [] (Str::new))) (Str::new))]
       (Vec::reserve! (mut (.items targets)) count)
-      (for i (range 0 count)
+      (for [i (range 0 count)]
         (let [j (if (= (.sort o) 0) i (Vec::at order i))
               item (replace! (mut (Vec::at-mut (mut files) j)) (Item :path (Str::new)))
               explicit (.explicit item)

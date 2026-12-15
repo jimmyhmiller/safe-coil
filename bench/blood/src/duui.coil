@@ -66,7 +66,7 @@
         (return-from :done 27))
       (let [(mut code) 0
             (mut modifier) false]
-        (for i (range 16)
+        (for [i (range 16)]
           (let [k (term/read tty 20)]
             (cond
               (= k term/Idle) (return-from :done Unknown)
@@ -204,11 +204,11 @@
     (Snapshot :view v :family family)))
 
 (defn reset! [(o (ref Options))] (-> void)
-  (for i (range (len (.activity o)))
+  (for [i (range (len (.activity o)))]
     (with-lock (Vec::at (.activity o) i) a (set! a (Activity)))))
 
 (defn cancel! [(o (ref Options))] (-> void)
-  (for i (range (len (.activity o)))
+  (for [i (range (len (.activity o)))]
     (with-lock (Vec::at (.activity o) i) a (set! (.cancel a) true))))
 
 (defn ready? [(o (ref Options))] (-> bool)
@@ -216,7 +216,7 @@
 
 (defn progress [(o (ref Options))] (-> Activity)
   (let [(mut totals) (Activity)]
-    (for i (range (len (.activity o)))
+    (for [i (range (len (.activity o)))]
       (with-lock (Vec::at (.activity o) i)
                  a
                  (set! (.files totals) (+ (.files totals) (.files a)))
@@ -353,7 +353,7 @@
 (defn includes? [(s (ref Str)) (lo i64) (hi i64) (key (ref Str))] (-> bool)
   (block :found
     (let [n (Str::len key)]
-      (for start (range lo (+ 1 (- hi n)))
+      (for [start (range lo (+ 1 (- hi n)))]
         (let [(mut i) 0]
           (while (< i n)
             (let [c (Str::byte s (+ start i))
@@ -376,8 +376,8 @@
         key (opt/lower (.filter b))]
     (when up (Vec::push! (mut (.rows b)) -1))
     (set! (.cursor b) (if (and up (!= keep -1)) 1 0))
-    (for pass (range (if (.folders b) 2 1))
-      (for i (range (len (.order b)))
+    (for [pass (range (if (.folders b) 2 1))]
+      (for [i (range (len (.order b)))]
         (let [id (get (.order b) i)
               dir (= (.kind (node t id)) Folder)]
           (when (and (.folders b) (!= dir (= pass 0))) (continue))
@@ -399,7 +399,7 @@
   (unless (= (.kind (node (.. scan view tree) dir)) Folder)
     (Vec::push! (mut (.order b)) dir))
   (let [ids (branch/children (.family scan) dir)]
-    (for i (range (len ids))
+    (for [i (range (len ids))]
       (let [id (get ids i)]
         (when (>= (.kind (node (.. scan view tree) id)) 0) (Vec::push! (mut (.order b)) id)))))
   (sort! (mut b) (mut (.view scan)) keep))
@@ -436,9 +436,9 @@
 (defn locate [(t (ref Tree)) (path (ref Str))] (-> i64)
   (block :found
     (when (= (Str::len path) 0) (return-from :found (.root t)))
-    (for w (range (len (.parts t)))
+    (for [w (range (len (.parts t)))]
       (let [p (Vec::at (.parts t) w)]
-        (for i (range (len (.dirs p)))
+        (for [i (range (len (.dirs p)))]
           (let [id (get (.dirs p) i)
                 n (node t id)]
             (when (= (mem/compare-range (.text p) (.lo n) (.hi n) path 0 (Str::len path)) 0)
@@ -453,7 +453,7 @@
       (set! (.notice b) (Str::from "Directory changed, showing scan root")))
     (load! (mut b) (mut scan) dir -2)
     (when (> (Str::len (.selection b)) 0)
-      (for i (range (len (.rows b)))
+      (for [i (range (len (.rows b)))]
         (let [id (get (.rows b) i)]
           (when (and (>= id 0) (= (.selection b) (tree/name (.. scan view tree) id)))
             (set! (.cursor b) i)
@@ -485,7 +485,7 @@
                        (>= fraction 500) "\x1b;[31m"
                        (>= fraction 200) "\x1b;[33m"
                        :else "\x1b;[36m"))
-    (for i (range 12)
+    (for [i (range 12)]
       (let [value (- eighths (* 8 i))]
         (Str::push-text! (mut out)
                          (cond
@@ -607,7 +607,7 @@
         total (bytes (node t (.dir b)) (.logical b))]
     (scroll! (mut b) visible)
     (header! (mut out) t b w)
-    (for i (range visible)
+    (for [i (range visible)]
       (line! (mut out) (+ 4 i))
       (let [index (+ (.offset b) i)]
         (cond
@@ -776,7 +776,7 @@
               (unless (paint! (mut out) scan (mut b) size) (return-from :done 1))
               (set! dirty false))
         ; Drain short bursts before repainting and filtering the directory.
-        (for i (range 64)
+        (for [i (range 64)]
           (let [key (read-key! tty (mut keyboard) (if (= i 0) 75 0))]
             (when (= key term/Idle) (break))
             (when (and (or (< (.width size) 32) (< (.height size) 8))

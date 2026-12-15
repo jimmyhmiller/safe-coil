@@ -393,9 +393,9 @@
 
 (defn account! [(t (mut Tree)) (scan (mut Scan))] (-> void)
   (let [(mut charges) (Map::new [Key Charge])]
-    (for w (range 0 (Vec::len (.parts t)))
+    (for [w (range 0 (Vec::len (.parts t)))]
       (let [count (Vec::len (.tickets (Vec::at (.parts t) w)))]
-        (for i (range 0 count)
+        (for [i (range 0 count)]
           (let [record (Vec::at (.tickets (Vec::at (.parts t) w)) i)
                 id (.id record)
                 k (.key record)
@@ -434,7 +434,7 @@
 (defn finish! [(t (mut Tree)) (scan (mut Scan))] (-> void)
   (let [(mut deepest) 0
         (mut dirs) (Vec::new [(Vec i64)])]
-    (for w (range 0 (Vec::len (.parts t)))
+    (for [w (range 0 (Vec::len (.parts t)))]
       (let [p (Vec::at (.parts t) w)]
         (set! (.files t) (+ (.files t) (.files p)))
         (set! (.links t) (+ (.links t) (.links p)))
@@ -443,11 +443,11 @@
         (when (>= (.root p) 0) (set! (.root t) (.root p)))
         (when (> (.deepest p) deepest) (set! deepest (.deepest p)))))
     (account! (mut t) (mut scan))
-    (for depth (range 0 (+ deepest 1))
+    (for [depth (range 0 (+ deepest 1))]
       (Vec::push! (mut dirs) (Vec::new [i64])))
-    (for w (range 0 (Vec::len (.parts t)))
+    (for [w (range 0 (Vec::len (.parts t)))]
       (let [p (Vec::at (.parts t) w)]
-        (for j (range 0 (Vec::len (.dirs p)))
+        (for [j (range 0 (Vec::len (.dirs p)))]
           (let [id (Vec::at (.dirs p) j)
                 d (.depth (node t id))]
             (Vec::push! (mut (Vec::at-mut (mut dirs) d)) id)))))
@@ -455,7 +455,7 @@
       (match (Vec::pop! (mut dirs))
         (None [] (break))
         (Some [rows]
-              (for i (range 0 (Vec::len rows))
+              (for [i (range 0 (Vec::len rows))]
                 (let [id (Vec::at rows i)
                       n (node t id)
                       disk (.disk n)

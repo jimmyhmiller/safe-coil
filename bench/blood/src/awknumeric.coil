@@ -50,13 +50,13 @@
 
 (defn writes? [(k (ref Loop)) (slot i64)] (-> bool)
   (block :found
-    (for i (range 0 (len (.writes k)))
+    (for [i (range 0 (len (.writes k)))]
       (when (= slot (get (.writes k) i)) (return-from :found true)))
     false))
 
 (defn read! [(k (mut Loop)) (slot i64) (copy bool)] (-> void)
   (block :done
-    (for i (range 0 (len (.reads k)))
+    (for [i (range 0 (len (.reads k)))]
       (when (= slot (.slot (get (.reads k) i)))
         (when copy (set! (.copy (Vec::at-mut (mut (.reads k)) i)) true))
         (return-from :done 0)))
@@ -265,7 +265,7 @@
             (return-from :plan (None [Loop])))
           (let [(mut k)
                   (Loop :counter counter :test (if direct (.op test) (reverse-comparison (.op test))))]
-            (for i (range 0 (len (.names pg))) (Vec::push! (mut (.registers k)) 0.0))
+            (for [i (range 0 (len (.names pg)))] (Vec::push! (mut (.registers k)) 0.0))
             (let [start (atom! (mut k) pg from true)
                   limit (atom! (mut k) pg to false)]
               (set! (.start k) start)
@@ -282,7 +282,7 @@
             (Some k))))))
 
 (defn prepare! [(plans (mut Loops)) (pg (ref Program))] (-> void)
-  (for i (range 0 (len (.code pg)))
+  (for [i (range 0 (len (.code pg)))]
     (let [n (node pg i)
           (mut index) -1]
       (when (= (.op n) k-for)
@@ -294,7 +294,7 @@
       (Vec::push! (mut (.index plans)) index))))
 
 (defn run-body! :inline (Always) [(code (ref (Vec Op))) (r (mut (Vec f64))) (err (mut Str))] (-> void)
-  (for pc (range 0 (len code))
+  (for [pc (range 0 (len code))]
     (let [inst (Vec::at code pc)
           a (get r (.a inst))
           b (get r (.b inst))
@@ -345,7 +345,7 @@
           allowed (/ (- 9007199254740992 (cast i64 (math/abs initial))) count bound)]
       (when (> (cast i64 (math/abs factor)) allowed) (return-from :ok false))
       (let [(mut sum) (cast i64 initial)]
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (set! sum (+ sum (* (+ lo (* j by)) mul))))
         (set! (mut (.registers k)) (.counter k) (cast f64 (+ lo (* count by))))
         (set! (mut (.registers k)) (.sum k) (cast f64 sum))
@@ -393,9 +393,9 @@
       (when (< i 0) (return-from :done false))
       (let [(mut k) (Vec::at-mut (mut (.loops plans)) i)]
         (when (= (.tag (Vec::at vars (.counter k))) v/array-ref) (return-from :done false))
-        (for j (range 0 (len (.writes k)))
+        (for [j (range 0 (len (.writes k)))]
           (when (= (.tag (Vec::at vars (get (.writes k) j))) v/array-ref) (return-from :done false)))
-        (for j (range 0 (len (.reads k)))
+        (for [j (range 0 (len (.reads k)))]
           (let [input (get (.reads k) j)
                 slot (.slot input)
                 value (Vec::at vars slot)]
@@ -407,7 +407,7 @@
         (let [ran (if (>= (.sum k) 0) (reduce! (mut k)) (interpret! (mut k) (mut err)))]
           (set! (mut vars) (.counter k) (v/num (get (.registers k) (.counter k))))
           (when ran
-            (for j (range 0 (len (.writes k)))
+            (for [j (range 0 (len (.writes k)))]
               (let [slot (get (.writes k) j)]
                 (set! (mut vars) slot (v/num (get (.registers k) slot)))))))
         true))))

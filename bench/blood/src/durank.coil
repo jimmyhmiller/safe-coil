@@ -94,10 +94,10 @@
         fold (and split (not (.json o)) (< (.depth o) 0))
         max (.top o)]
     (when (> max 0)
-      (for w (range 0 (Vec::len (.parts t)))
+      (for [w (range 0 (Vec::len (.parts t)))]
         (let [nodes (borrow (.nodes (Vec::at (.parts t) w)))]
           (set! (.total r) (+ (.total r) (.omitted (Vec::at (.parts t) w))))
-          (for i (range 0 (Vec::len nodes))
+          (for [i (range 0 (Vec::len nodes))]
             (let [n (Vec::at nodes i)
                   dir (= (.kind n) Folder)]
               (when (or (< (.kind n) 0)
@@ -147,9 +147,9 @@
   (let [t (borrow (.tree v))
         (mut m) (Map::new [Str Count])
         (mut result) (Extensions :rows (Vec::new [Extension]) :order (Vec::new [i64]))]
-    (for w (range 0 (Vec::len (.parts t)))
+    (for [w (range 0 (Vec::len (.parts t)))]
       (let [p (Vec::at (.parts t) w)]
-        (for i (range 0 (Vec::len (.nodes p)))
+        (for [i (range 0 (Vec::len (.nodes p)))]
           (let [n (Vec::at (.nodes p) i)]
             (when (or (<= (.kind n) 0) (= (.kind n) Folder)) (continue))
             (let [at (mem/find-last (.text p) (.base n) (.hi n) 46)

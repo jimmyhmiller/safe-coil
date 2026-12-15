@@ -11,7 +11,7 @@
   (with-local (seen) s (Vec::push! (mut s) (Box::new n)))
   0)
 (defn work [(times i64)] (-> i64)
-  (for i (range 0 times) (note! i))
+  (for [i (range 0 times)] (note! i))
   (with-local-ref (counter) c
     (with-local-ref (seen) s
       (+ (primitive/load c) (Vec::len s)))))

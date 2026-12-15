@@ -75,7 +75,7 @@
 
 (defn append-pattern! [(out (mut Str)) (s (ref Str)) (fixed bool)] (-> void)
   (if fixed
-      (for i (range 0 (Str::len s))
+      (for [i (range 0 (Str::len s))]
         (let [ch (Str::byte s i)]
           (when (meta? ch) (Str::push! (mut out) #\\))
           (Str::push! (mut out) ch)))
@@ -91,7 +91,7 @@
   (block :result
     (let [set (Vec::at (.. p classes sets) index)]
       (when (.neg set) (return-from :result false))
-      (for i (range (.first set) (.limit set))
+      (for [i (range (.first set) (.limit set))]
         (let [member (Vec::at (.. p classes members) i)]
           (when (or (and (= (.kind member) c/K-LITERAL)
                          (or (terminator? o (.lo member)) (terminator? o (.hi member))))
@@ -101,9 +101,9 @@
 
 (defn plain? [(patterns (ref (Vec Str)))] (-> bool)
   (block :result
-    (for i (range 0 (Vec::len patterns))
+    (for [i (range 0 (Vec::len patterns))]
       (let [s (Vec::at patterns i)]
-        (for j (range 0 (Str::len s))
+        (for [j (range 0 (Str::len s))]
           (when (meta? (Str::byte s j)) (return-from :result false)))))
     true))
 
@@ -117,7 +117,7 @@
   (block
     :result
       (let [(mut cross) (.pcre o)]
-        (for i (range 0 (Vec::len (.patterns o)))
+        (for [i (range 0 (Vec::len (.patterns o)))]
           (let [s (Vec::at (.patterns o) i)
                 n (Str::len s)]
             (when (or (< (mem/find-byte s 0 n (.term o)) n)
@@ -191,7 +191,7 @@
                    (not (.line o))
                    (or (.fixed o) (plain? (.patterns o))))
           (return-from :result (dictionary-query o)))
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           (let [pat (Vec::at (.patterns o) i)]
             (when (and (= (.case-mode o) 2) (has-upper? pat (.fixed o) (.pcre o))) (set! fold false))
             (when (> i 0) (Str::push! (mut source) #\|))
@@ -210,7 +210,7 @@
                 (None [Query]))
           (Some [re]
                 (when (disallow-term? o)
-                  (for i (range 0 (Vec::len (.. re program code)))
+                  (for [i (range 0 (Vec::len (.. re program code)))]
                     (let [inst (Vec::at (.. re program code) i)]
                       (when (or (and (= (.op inst) CHAR) (terminator? o (.arg inst)))
                                 (and (= (.op inst) CLASS) (prohibited? (.program re) (.arg inst) o)))
@@ -219,7 +219,7 @@
                 (let [plan (fast/analyze (.program re))
                       (mut cross) (!= (& (.. re program flags) c/PERL) 0)]
                   (when (and (.multi o) (not cross))
-                    (for i (range 0 (Vec::len (.. re program code)))
+                    (for [i (range 0 (Vec::len (.. re program code)))]
                       (let [inst (Vec::at (.. re program code) i)]
                         (when (or (rx/consumes? (.program re) inst (cast i64 (.term o)))
                                   (and (.crlf o) (rx/consumes? (.program re) inst 13)))
@@ -232,7 +232,7 @@
                             :empty (= n 0)
                             :cross (and cross (!= (.term o) 0)))]
                     (unless (rx/dictionary? (.re q))
-                      (for i (range 0 (Vec::len (rx/literals (.re q))))
+                      (for [i (range 0 (Vec::len (rx/literals (.re q))))]
                         (Vec::push! (mut (.next q)) -1)
                         (Vec::push! (mut (.probes q))
                                     (literal/prepare (Vec::at (rx/literals (.re q)) i)))))
@@ -249,7 +249,7 @@
                   :cross (.cross q))))))
 
 (defn reset! [(q (mut Query))] (-> void)
-  (for i (range 0 (Vec::len (.next q))) (set! (mut (.next q)) i -1)))
+  (for [i (range 0 (Vec::len (.next q)))] (set! (mut (.next q)) i -1)))
 
 (defn exact? [(q (ref Query))] (-> bool)
   (or (rx/literal? (.re q)) (rx/dictionary? (.re q)) (> (Vec::len (.next q)) 0)))
@@ -268,7 +268,7 @@
     (literal/find s from to (rx/required (.re q)) (.. q re program required-probe))
     :else
     (let [(mut best) to]
-      (for i (range 0 (Vec::len (.next q)))
+      (for [i (range 0 (Vec::len (.next q)))]
         (let [(mut pos) (get (.next q) i)]
           (when (< pos from)
             (set! pos
@@ -384,7 +384,7 @@
         wide (or (= mark UTF16BE) (= mark UTF16LE))
         (mut out) (Str::with-capacity n)]
     (if (and (= enc CP1252) (not wide))
-        (for i (range (encoding-offset s enc) n)
+        (for [i (range (encoding-offset s enc) n)]
           (c/append-rune! (mut out) (cp1252 (c/byte s i))))
         ; A UTF-16 BOM takes precedence over an explicit encoding label.
         (let [le (if wide (= mark UTF16LE) (!= enc UTF16BE))

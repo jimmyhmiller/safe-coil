@@ -61,7 +61,7 @@
   (block
     :set
       (let [id (Vec::len (.sets table))]
-        (for i (range 0 id)
+        (for [i (range 0 id)]
           (when (Str::eq? (.name (Vec::at (.sets table) i)) name) (return-from :set i)))
         (let [(mut at) (locate s name)
               (mut next) 0

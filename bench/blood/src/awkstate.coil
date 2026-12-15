@@ -40,12 +40,12 @@
     (when (>= n 2147483648) (set! n (- n 4294967296)))
     ; Darwin preserves the initial zero word. Each Park–Miller step
     ; replaces a zero input to avoid a permanently zero recurrence.
-    (for i (range 1 31)
+    (for [i (range 1 31)]
       (when (= n 0) (set! n 123459876))
       (set! n (% (* 16807 n) 2147483647))
       (when (< n 0) (set! n (+ n 2147483647)))
       (Vec::push! (mut (.state g)) n))
-    (for i (range 0 310) (random! (mut g)))
+    (for [i (range 0 310)] (random! (mut g)))
     old))
 
 (defn time-seed [] (-> i64)
@@ -177,12 +177,12 @@
 
 (defn init! [(m (mut Machine)) (pg (ref p/Program)) (argv (ref (Vec Str))) (env (ref (Vec Str)))]
   (-> void)
-  (for i (range 0 (len (.names pg)))
+  (for [i (range 0 (len (.names pg)))]
     (when (and (< i p/user-slot) (!= i p/v-argv) (!= i p/v-environ) (get (.array pg) i))
       (fail! (mut m) "cannot use a built-in scalar as an array"))
     (let [x (if (get (.array pg) i) (allocate-array! (mut m)) (v/empty))]
       (Vec::push! (mut (.vars m)) x)))
-  (for i (range 0 (len (.rules pg))) (Vec::push! (mut (.ranges m)) false))
+  (for [i (range 0 (len (.rules pg)))] (Vec::push! (mut (.ranges m)) false))
   (set-text! (mut m) p/v-fs " ")
   (set-text! (mut m) p/v-ofs " ")
   (set-text! (mut m) p/v-rs "\n")
@@ -197,13 +197,13 @@
   (set-int! (mut m) p/v-rstart 0)
   (set-int! (mut m) p/v-rlength 0)
   (set-int! (mut m) p/v-argc (len argv))
-  (for i (range 0 (len argv))
+  (for [i (range 0 (len argv))]
     (let [x (Vec::at argv i)]
       (put-item! (mut m) p/v-argv (number-key i) (v/input (Str::copy x)))
       (when (and (.restricted m) (> i 0)) (Vec::push! (mut (.permitted m)) (Str::copy x)))))
   ;; Only source references to ENVIRON can observe the associative map.
   (when (.environment pg)
-    (for i (range 0 (len env))
+    (for [i (range 0 (len env))]
       (let [s (Vec::at env i)
             n (Str::len s)
             mark (mem/find-byte s 0 n 61)]
@@ -231,7 +231,7 @@
 (defn rebuild! [(m (mut Machine))] (-> void)
   (when (.dirty m)
     (let [(mut s) (Str::new)]
-      (for i (range 0 (len (.fields m)))
+      (for [i (range 0 (len (.fields m)))]
         (when (> i 0) (Str::append! (mut s) (special m p/v-ofs)))
         (v/append-value! (mut s) (Vec::at (.fields m) i) (special m p/v-convfmt) (.utf m)))
       (set! (.record m) (v/text s))

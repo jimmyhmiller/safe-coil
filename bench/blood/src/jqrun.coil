@@ -258,7 +258,7 @@
         (when (= (.op node) q/Variable)
           (set! (.value (Vec::at-mut (mut (.frames m)) (+ base (.a node)))) v)
           (return-from :out true))
-        (for i (range (.b node))
+        (for [i (range (.b node))]
           (let [at (+ (.a node) (if object (* i 2) i))
                 key
                   (if object
@@ -286,7 +286,7 @@
     (if (and (= (.c variants) 1) (= (.op (q/node code id)) q/Variable))
         (bind! (mut m) env (.slot variants) v -1 -1)
         (do
-          (for k (range (.c variants))
+          (for [k (range (.c variants))]
             (set! parent (bind! (mut m) parent (+ (.slot variants) k) (j/nil) -1 -1)))
           (if (unpack! code (mut m) id v env base) parent -1)))))
 
@@ -294,7 +294,7 @@
   (let [node (q/node code (.id s))
         variants (q/node code (.slot node))
         base (len (.frames m))]
-    (for i (range (.b variants))
+    (for [i (range (.b variants))]
       (let [frame (bindings! code (mut m) variants i v (.env s))
             final (= (+ i 1) (.b variants))
             (mut downstream) false]
@@ -527,7 +527,7 @@
 
 (defn iterate! [(code (ref Program)) (m (mut Machine)) (v Value) (dest i64)] (-> void)
   (if (j/container? v)
-      (for i (range (j/n v))
+      (for [i (range (j/n v))]
         (when (stopped? m) (break))
         (let [item (j/child (.d m) v i)]
           (send! code (mut m) dest item)))
@@ -536,7 +536,7 @@
 (defn descend! [(code (ref Program)) (m (mut Machine)) (v Value) (dest i64)] (-> void)
   (send! code (mut m) dest v)
   (when (j/container? v)
-    (for i (range (j/n v))
+    (for [i (range (j/n v))]
       (when (stopped? m) (break))
       (let [child (j/child (.d m) v i)]
         (descend! code (mut m) child dest)))))
@@ -557,7 +557,7 @@
 (defn map! [(code (ref Program)) (m (mut Machine)) (id i64) (v Value) (env i64)] (-> Value)
   (let [base (len (.values m))]
     (if (j/container? v)
-        (for i (range (j/n v))
+        (for [i (range (j/n v))]
           (when (stopped? m) (break))
           (let [x (j/child (.d m) v i)]
             (run! code (mut m) id x env Collect)))
@@ -580,7 +580,7 @@
     :else
     (let [base (len (.values m))
           obj (= (j/kind v) j/Object)]
-      (for i (range (j/n v))
+      (for [i (range (j/n v))]
         (when (stopped? m) (break))
         (let [x (j/child (.d m) v i)]
           (if (and walk (not obj))
@@ -605,7 +605,7 @@
             op (.op (q/node code (.a node)))
             single (or (= op q/Field) (= op q/Identity) (= op q/Constant))]
         (Vec::reserve! (mut keys) (j/n v))
-        (for i (range (j/n v))
+        (for [i (range (j/n v))]
           (when (stopped? m) (break))
           (let [item (j/item (.d m) v i)
                 key
@@ -628,7 +628,7 @@
   (let [row (len (.pairs m))
         n (.b (q/node code id))]
     (Vec::reserve! (mut (.pairs m)) n)
-    (for i (range n)
+    (for [i (range n)]
       (Vec::push! (mut (.pairs m)) (Pair :name (j/missing) :value (j/missing))))
     (fields! code (mut m) id row 0 v env dest)
     (j/trim! (mut (.pairs m)) row)))
@@ -693,7 +693,7 @@
         (set! i (+ i 1))))
     (when (and (= i (.b node)) (not (stopped? m)))
       (let [(mut pairs) (j/object-room! (mut (.d m)) (.b node))]
-        (for k (range row (+ row (.b node)))
+        (for [k (range row (+ row (.b node)))]
           (let [pair (get (.pairs m) k)]
             (j/put! (mut (.d m)) (mut pairs) (.name pair) (.value pair))))
         (let [result (j/finish! (mut (.d m)) j/Object (.lo pairs))]
@@ -925,7 +925,7 @@
             (send! code (mut m) dest x)
             (when (stopped? m) (break))
             (let [next (collect! code (mut m) (.a node) x env)]
-              (for i (range (j/n next))
+              (for [i (range (j/n next))]
                 (let [item (j/item (.d m) next (- (j/n next) 1 i))]
                   (when (if (< (.b node) 0)
                             (!= (j/kind item) j/Null)
@@ -947,14 +947,14 @@
       (when (or (< size 0) (> size 1000000))
         (error! (mut m) "combinations needs a count")
         (return-from :out 0))
-      (for i (range size)
+      (for [i (range size)]
         (let [values (if repeat v (j/item (.d m) v i))]
           (unless (= (j/kind values) j/Array) (cannot-iterate! (mut m) values) (return-from :out 0))
           (when (= (j/n values) 0) (return-from :out 0))
           (Vec::push! (mut indices) 0)))
       (while (not (stopped? m))
         (let [base (j/begin (.d m))]
-          (for i (range size)
+          (for [i (range size)]
             (let [values (if repeat v (j/item (.d m) v i))
                   item (j/item (.d m) values (get indices i))]
               (j/push! (mut (.d m)) item)))
@@ -1012,7 +1012,7 @@
             arg (q/link code (+ (.b node) i))
             v (.old (get tree parent))
             values (if (.variable param) (collect! code (mut m) arg v caller) (j/nil))]
-        (for k (range (if (.variable param) (j/n values) 1))
+        (for [k (range (if (.variable param) (j/n values) 1))]
           (when (stopped? m) (break))
           (let [item (if (.variable param) (j/item (.d m) values k) (j/nil))
                 frame (bind! (mut m) env (.id param) item (if (.variable param) -1 arg) caller)]
@@ -1040,10 +1040,10 @@
         v (.old (get tree parent))
         values (collect! code (mut m) (.a node) v env)
         base (len (.frames m))]
-    (for k (range (j/n values))
+    (for [k (range (j/n values))]
       (when (stopped? m) (break))
       (let [x (j/item (.d m) values k)]
-        (for i (range (.b variants))
+        (for [i (range (.b variants))]
           (let [frame (bindings! code (mut m) variants i x env)]
             (when (>= frame 0)
               (paths! code (mut m) (.b node) frame (mut tree) parent (mut targets) depth))
@@ -1114,7 +1114,7 @@
         (= op q/Field) (path-key! (mut m) (mut tree) parent (.v node) (mut targets))
         (= op q/GetPath)
         (let [paths (collect! code (mut m) (.a node) v env)]
-          (for i (range (j/n paths))
+          (for [i (range (j/n paths))]
             (when (stopped? m) (break))
             (let [keys (j/item (.d m) paths i)]
               (match (path/follow! (.d m) (mut tree) parent keys)
@@ -1124,7 +1124,7 @@
         (path-key! (mut m) (mut tree) parent (j/integer (if (= op q/First) 0 -1)) (mut targets))
         (and (= op q/Nth) (< (.b node) 0))
         (let [keys (collect! code (mut m) (.a node) v env)]
-          (for i (range (j/n keys))
+          (for [i (range (j/n keys))]
             (let [key (j/item (.d m) keys i)]
               (path-key! (mut m) (mut tree) parent key (mut targets)))))
         (= op q/Bind) (path-bind! code (mut m) node env (mut tree) parent (mut targets) next)
@@ -1140,7 +1140,7 @@
           (error! (mut m) "filter is outside its lexical scope"))
         (= op q/Conditional)
         (let [tests (collect! code (mut m) (.a node) v env)]
-          (for i (range (j/n tests))
+          (for [i (range (j/n tests))]
             (let [pass (j/truthy? (j/item (.d m) tests i))]
               (paths! code
                       (mut m)
@@ -1154,7 +1154,7 @@
         (let [(mut options) (Vec::new [i64])
               before (len targets)]
           (paths! code (mut m) (.a node) env (mut tree) parent (mut options) next)
-          (for i (range (len options))
+          (for [i (range (len options))]
             (let [index (get options i)]
               (when (j/truthy? (.old (get tree index))) (Vec::push! (mut targets) index))))
           (when (= before (len targets))
@@ -1171,7 +1171,7 @@
           (set! (.next-step m) (.b node))
           (paths! code (mut m) (.a node) env (mut tree) parent (mut middle) next)
           (set! (.next-step m) after)
-          (for i (range (len middle))
+          (for [i (range (len middle))]
             (when (stopped? m) (break))
             (paths! code (mut m) (.b node) env (mut tree) (get middle i) (mut targets) next)))
         (or (= op q/Index) (= op q/Slice))
@@ -1182,20 +1182,20 @@
           (set! (.next-step m) after)
           (let [low (if (< (.b node) 0) (j/nil) (collect! code (mut m) (.b node) v env))
                 high (if (< (.c node) 0) (j/nil) (collect! code (mut m) (.c node) v env))]
-            (for i (range (len middle))
+            (for [i (range (len middle))]
               (when (stopped? m) (break))
-              (for k (range (if (< (.b node) 0) 1 (j/n low)))
+              (for [k (range (if (< (.b node) 0) 1 (j/n low)))]
                 (let [key (if (< (.b node) 0) (j/nil) (j/item (.d m) low k))]
                   (if (= op q/Index)
                       (path-key! (mut m) (mut tree) (get middle i) key (mut targets))
-                      (for h (range (if (< (.c node) 0) 1 (j/n high)))
+                      (for [h (range (if (< (.c node) 0) 1 (j/n high)))]
                         (let [end (if (< (.c node) 0) (j/nil) (j/item (.d m) high h))]
                           (path-slice! (mut m) (mut tree) (get middle i) key end (mut targets))))))))))
         (or (= op q/Iterate) (= op q/Descend))
         (do
           (when (= op q/Descend) (Vec::push! (mut targets) parent))
           (if (j/container? v)
-              (for i (range (j/n v))
+              (for [i (range (j/n v))]
                 (when (stopped? m) (break))
                 (let [key (if (= (j/kind v) j/Object) (j/key (.d m) v i) (j/integer i))
                       old (j/child (.d m) v i)
@@ -1206,7 +1206,7 @@
               (when (= op q/Iterate) (cannot-iterate! (mut m) v))))
         (= op q/Select)
         (let [tests (collect! code (mut m) (.a node) v env)]
-          (for i (range (j/n tests))
+          (for [i (range (j/n tests))]
             (when (j/truthy? (j/item (.d m) tests i)) (Vec::push! (mut targets) parent))))
         (= op q/Try)
         (do
@@ -1241,10 +1241,10 @@
 (defn splice! [(m (mut Machine)) (items (mut (Vec Value))) (from i64) (to i64) (v Value)] (-> void)
   (if (or (= (j/kind v) j/Array) (= (j/kind v) j/Missing))
       (let [(mut result) (Vec::new [Value])]
-        (for i (range (if (< from (len items)) from (len items)))
+        (for [i (range (if (< from (len items)) from (len items)))]
           (Vec::push! (mut result) (get items i)))
-        (for i (range (j/n v)) (Vec::push! (mut result) (j/item (.d m) v i)))
-        (for i (range to (len items)) (Vec::push! (mut result) (get items i)))
+        (for [i (range (j/n v))] (Vec::push! (mut result) (j/item (.d m) v i)))
+        (for [i (range to (len items))] (Vec::push! (mut result) (get items i)))
         (set! items result))
       (error! (mut m) "A slice of an array can only be assigned another array")))
 
@@ -1275,7 +1275,7 @@
             (error! (mut m) "cannot update a non-container")
             (return-from :out (j/missing)))
           (Vec::reserve! (mut items) size)
-          (for i (range size) (Vec::push! (mut items) (j/item (.d m) old i)))
+          (for [i (range size)] (Vec::push! (mut items) (j/item (.d m) old i)))
           (while (and (>= at 0) (not (stopped? m)))
             (let [entry (get tree at)
                   index at
@@ -1331,7 +1331,7 @@
                   (set! touched true)
                   (cond
                     (and (>= (.until entry) 0) (= (j/kind value) j/Missing))
-                    (for i (range slot (.until entry))
+                    (for [i (range slot (.until entry))]
                       (when (>= i (len items)) (break))
                       (set! (mut items) i (j/missing)))
                     (>= (.until entry) 0) (splice! (mut m) (mut items) slot (.until entry) value)
@@ -1344,7 +1344,7 @@
                       (Vec::push! (mut items) value)))))))
           (unless touched (return-from :out old))
           (let [base (j/begin (.d m))]
-            (for i (range (/ (len items) stride))
+            (for [i (range (/ (len items) stride))]
               (let [k (* i stride)
                     value (get items (+ k (- stride 1)))]
                 (unless (= (j/kind value) j/Missing)
@@ -1362,7 +1362,7 @@
   (let [(mut tree) (path/tree :v v :editing true)
         (mut targets) (Vec::new [i64])]
     (paths! code (mut m) (.a node) env (mut tree) 0 (mut targets) 0)
-    (for i (range (len targets))
+    (for [i (range (len targets))]
       (unless (path/select! (mut tree) (get targets i)) (error! (mut m) "Path too deep")))
     (unless (stopped? m)
       (when (= (.op node) q/Del) (path/coalesce! (mut tree) 0))
@@ -1396,7 +1396,7 @@
       (let [(mut tree) (path/tree :v v :editing true)
             (mut deletion) node]
         (set! (.op deletion) q/Del)
-        (for i (range (j/n keys))
+        (for [i (range (j/n keys))]
           (when (stopped? m) (break))
           (let [path (j/item (.d m) keys i)]
             (match (path/follow! (.d m) (mut tree) 0 path)
@@ -1418,7 +1418,7 @@
         (mut targets) (Vec::new [i64])
         (mut result) (j/nil)]
     (paths! code (mut m) (.a node) env (mut tree) 0 (mut targets) 0)
-    (for i (range (len targets))
+    (for [i (range (len targets))]
       (when (stopped? m) (break))
       (let [child (get targets i)
             keys (path/keys! (mut (.d m)) tree child)]
@@ -1459,7 +1459,7 @@
                   (run! code (mut m) filter v env at)
                   (close! (mut m) at)))))
         (when (j/container? v)
-          (for i (range (j/n v))
+          (for [i (range (j/n v))]
             (when (stopped? m) (break))
             (let [key (if (= (j/kind v) j/Object) (j/key (.d m) v i) (j/integer i))
                   child (j/child (.d m) v i)]
@@ -1480,7 +1480,7 @@
                    (columns (mut (Vec Str)))] (-> void)
   (let [base (len (.values m))]
     (run! code (mut m) id captures env Collect)
-    (for i (range base (len (.values m)))
+    (for [i (range base (len (.values m)))]
       (when (stopped? m) (break))
       (let [item (get (.values m) i)
             k (- i base)]
@@ -1526,7 +1526,7 @@
         (when (= op q/Splits) (send! code (mut m) dest suffix))
         (when sub
           (when (= (len columns) 0) (send! code (mut m) dest v))
-          (for i (range (len columns))
+          (for [i (range (len columns))]
             (when (stopped? m) (break))
             (let [out (Vec::at-mut (mut columns) i)]
               (j/append! (.d m) (mut out) suffix)
@@ -1706,7 +1706,7 @@
           op (.op node)
           pipe (= op q/Pipe)
           (mut current) input]
-      (for i (range start (.c node))
+      (for [i (range start (.c node))]
         (when (stopped? m) (return-from :done 0))
         (let [child (q/link code (+ (.slot node) i))
               step (q/node code child)]

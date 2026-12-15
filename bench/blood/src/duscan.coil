@@ -51,7 +51,7 @@
 
 (defn excluded? [(o (ref Options)) (path (ref Str)) (base i64) (folder bool)] (-> bool)
   (block :answer
-    (for i (range 0 (Vec::len (.exclude o)))
+    (for [i (range 0 (Vec::len (.exclude o)))]
       (let [pat (Vec::at (.exclude o) i)
             n (Str::len pat)
             dir (and (> n 0) (= (Str::byte pat (- n 1)) 47))
@@ -78,7 +78,7 @@
 (defn repeated? [(work (mut Scratch)) (dir (ref Job)) (key Key) (aliases bool)] (-> bool)
   (block :answer
     (when aliases
-      (for i (range 0 (Vec::len (.parents dir)))
+      (for [i (range 0 (Vec::len (.parents dir)))]
         (when (= key (Vec::at (.parents dir) i)) (return-from :answer true)))
       (return-from :answer false))
     (when (Map::has? (.seen work) key) (return-from :answer true))
@@ -107,7 +107,7 @@
                 :parent parent
                 :depth (+ (.depth dir) 1))]
         (when (and (.follow o) (.links o))
-          (for i (range 0 (Vec::len (.parents dir)))
+          (for [i (range 0 (Vec::len (.parents dir)))]
             (Vec::push! (mut (.parents next)) (Vec::at (.parents dir) i)))
           (Vec::push! (mut (.parents next)) key))
         (Vec::push! (mut (.stack (.children work))) next)))
@@ -214,7 +214,7 @@
         (mut tasks) (Vec::new [(Task Part)])]
     (when (and (.follow o) (.links o)) (Vec::push! (mut (.parents first)) key))
     (let [queue (Jobs::start first count)]
-      (for i (range 1 count)
+      (for [i (range 1 count)]
         (Vec::push! (mut tasks) (spawn (worker (Arc::clone config) (Jobs::clone queue) (- count i)))))
       (if distinct
           (let [(mut scratch) (Scratch :seen (replace! (mut (.roots state)) (Map::new [Key bool])))]

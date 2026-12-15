@@ -178,7 +178,7 @@
     (re/split! (mut (.patterns m)) (mut fields) text pattern regex false (mut (.err m)))
     (st/clear-array! (mut m) id)
     (let [count (len fields)]
-      (for i (range 0 count)
+      (for [i (range 0 count)]
         (let [x (replace! (mut (Vec::at-mut (mut fields) i)) (v/empty))]
           (st/put-item! (mut m) id (st/number-key (+ 1 i)) x)))
       (v/int-val count))))
@@ -263,7 +263,7 @@
           (mut bindings) (Vec::new [Value])
           array-base (len (.arrays m))]
       ;; Evaluate all actual parameters in the caller's environment.
-      (for i (range 0 argc)
+      (for [i (range 0 argc)]
         (let [actual (.a (node pg args))
               a (node pg actual)
               formal (get params i)
@@ -292,14 +292,14 @@
       (when (st/stopped? m)
         (while (> (len (.arrays m)) array-base) (Vec::pop! (mut (.arrays m))))
         (return-from :result (v/empty)))
-      (for i (range 0 argc)
+      (for [i (range 0 argc)]
         (let [value (replace! (mut (Vec::at-mut (mut bindings) i)) (v/empty))
               prior (replace! (mut (Vec::at-mut (mut (.vars m)) (get params i))) value)]
           (set! (mut bindings) i prior)))
       (set! (.calls m) (+ (.calls m) 1))
       (execute! pg (mut m) (.body fn))
       (set! (.calls m) (- (.calls m) 1))
-      (for i (range 0 argc)
+      (for [i (range 0 argc)]
         (let [prior (replace! (mut (Vec::at-mut (mut bindings) i)) (v/empty))]
           (st/replace-var! (mut m) (get params i) prior)))
       (while (> (len (.arrays m)) array-base) (Vec::pop! (mut (.arrays m))))
@@ -412,7 +412,7 @@
           (do
             (st/rebuild! (mut m))
             (v/append-value! (mut out) (.record m) (st/special m v-ofmt) (.utf m)))
-          (for i (range 0 (len args))
+          (for [i (range 0 (len args))]
             (when (> i 0) (Str::append! (mut out) (st/special m v-ofs)))
             (v/append-value! (mut out) (Vec::at args i) (st/special m v-ofmt) (.utf m))))
       (Str::append! (mut out) (st/special m v-ors)))
@@ -485,7 +485,7 @@
 (defn each-key! [(pg (ref Program)) (m (mut Machine)) (n Node)] (-> void)
   (let [names (keys (st/table m (.b n)))
         slot (.a (node pg (.a n)))]
-    (for i (range 0 (len names))
+    (for [i (range 0 (len names))]
       (let [name (Vec::at names i)]
         (when (Map::has? (st/table m (.b n)) name)
           (st/set-variable! (mut m) slot (v/input (Str::copy name)))
@@ -535,7 +535,7 @@
         (set! (.error-node m) index)))))
 
 (defn run-rules! [(pg (ref Program)) (m (mut Machine))] (-> void)
-  (for i (range 0 (len (.rules pg)))
+  (for [i (range 0 (len (.rules pg)))]
     (let [rule (get (.rules pg) i)
           active (or (= (.start rule) 0) (get (.ranges m) i) (test! pg (mut m) (.start rule)))]
       (when active
@@ -548,7 +548,7 @@
   (when (= (.flow m) k-next) (set! (.flow m) 0)))
 
 (defn actions! [(pg (ref Program)) (m (mut Machine)) (actions (ref (Vec i64)))] (-> void)
-  (for i (range 0 (len actions))
+  (for [i (range 0 (len actions))]
     (execute! pg (mut m) (get actions i))
     (when (or (= (.flow m) k-next) (= (.flow m) k-nextfile))
       (st/fail! (mut m) "next or nextfile outside input processing"))

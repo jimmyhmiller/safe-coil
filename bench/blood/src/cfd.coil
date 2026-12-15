@@ -228,7 +228,7 @@
               (if (> readers 20) 20 readers)))
         queue (Jobs::start first n)
         (mut tasks) (Vec::new [(Task Report)])]
-    (for i (range 1 n)
+    (for [i (range 1 n)]
       (Vec::push! (mut tasks) (spawn (worker (Arc::clone shared) (Jobs::clone queue)))))
     (let [(mut total) (scan! (Arc::clone shared) queue (mut pending))]
       (loop (match (Vec::pop! (mut tasks))
@@ -340,7 +340,7 @@
           (return-from :status (fail (Str::from "use one placeholder argument in --exec-batch") 2)))
         (unless (fm/compile! (mut check) o)
           (return-from :status (fail (Str::from "invalid regular expression") 2)))
-        (for i (range 0 (Vec::len (.roots o)))
+        (for [i (range 0 (Vec::len (.roots o)))]
           (let [r (search! config (Vec::at (.roots o) i) remaining (mut pending))]
             (when (.searched r) (set! searched true))
             (when (.failed r) (set! failed true))

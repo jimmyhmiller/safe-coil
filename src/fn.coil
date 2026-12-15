@@ -136,7 +136,7 @@
                (or (primitive/code-eq (get result 0) `ref) (primitive/code-eq (get result 0) `mut)))
       (diag/abort! result "S0702" "a closure cannot return a reference"
                    "declare an owned result type and return a value that can outlive the closure"))
-    (for i (range 0 (len params))
+    (for [i (range 0 (len params))]
       (let [x (primitive/fresh-identifier "x")
             t (get params i)]
         (push! (mut xparams) `(~x ~t))
@@ -250,7 +250,7 @@
                       (name+ head "-view"))
           (mut values) (primitive/code-list-new)
           (mut names) (primitive/code-list-new)]
-      (for c (iter captures)
+      (for [c (iter captures)]
         (if own
             ;; NAME, moved in; or (NAME VALUE)
             (cond (primitive/code-sym? c)
@@ -303,15 +303,15 @@
     (when (and (primitive/code-list? form) (> (len form) 0) (primitive/code-sym? (get form 0))
                (or (head-named? form "defn") (head-named? form "defn*") (head-named? form "impl")))
       (let [arrow (block :found
-                    (for [i 0 (len form)]
+                    (for [i (range 0 (len form))]
                       (when (and (primitive/code-list? (get form i)) (head-named? (get form i) "->"))
                         (return-from :found i)))
                     (len form))]
         ;; every vector before the parameter vector names type parameters
-        (for [i 1 (- arrow 1)]
+        (for [i (range 1 (- arrow 1))]
           (let [part (get form i)]
             (when (primitive/code-vector? part)
-              (for p (iter part)
+              (for [p (iter part)]
                 (when (or (primitive/code-sym? p)
                           (and (primitive/code-list? p) (> (len p) 0) (primitive/code-sym? (get p 0))))
                   (push! (mut out) p))))))))
@@ -321,7 +321,7 @@
   (cond (primitive/code-sym? tree) (primitive/code-eq tree sym)
         (or (primitive/code-list? tree) (primitive/code-vector? tree))
           (block :found
-            (for k (iter tree) (when (mentions? k sym) (return-from :found true)))
+            (for [k (iter tree)] (when (mentions? k sym) (return-from :found true)))
             false)
         :else false))
 
@@ -334,7 +334,7 @@
   (let [(mut found) `()]
     (loop
       (let [(mut out) (primitive/code-list-new)]
-        (for p (iter scope)
+        (for [p (iter scope)]
           (let [t (parameter-name p)]
             (when (or (mentions? used t) (mentions? found t))
               (push! (mut out) p))))
@@ -426,7 +426,7 @@
           (diag/detail! (mut d) "expected" (int-text (len ptypes)))
           (diag/detail! (mut d) "found" (int-text (len params)))
           (return-from :made (refused f f witness d))))
-      (for v (iter values)
+      (for [v (iter values)]
         ;; a borrowed capture is a `(Cap T)` or a `(CapMut T)`, an owned one the
         ;; value `(owned x)` moves in
         (match (capture-type v)
@@ -440,7 +440,7 @@
                                           (primitive/code-symbol trait-head "--lambda" (int-text (.count made))))
             decls (capture-parameters scope `(~ctypes ~ptypes ~result ~witness ~@body))
             tps (let [(mut out) (primitive/code-list-new)]
-                  (for p (iter decls) (push! (mut out) (parameter-name p)))
+                  (for [p (iter decls)] (push! (mut out) (parameter-name p)))
                   `(~@out))
             self (if (> (len tps) 0) `(~name ~@tps) name)
             sid (primitive/fresh-identifier "self")
@@ -457,7 +457,7 @@
         ;; library (`Cap::get`, `View`) keeps the template's, which reaches it.
         (let [k-mut (in-module module "mut") k-ptr (in-module module "ptr") k-field (in-module module "field") k-let (in-module module "let*") k-arrow (in-module module "->")
               k-impl (in-module module "impl") k-defstruct (in-module module "defstruct") k-void (in-module module "void") k-drop-trait (in-module module "Drop")]
-        (for k (range 0 n)
+        (for [k (range 0 n)]
           (let [fld (primitive/code-symbol "c" (int-text k))
                 t (get ctypes k)
                 v (get values k)
@@ -477,7 +477,7 @@
                              (cond once member
                                    excl `(CapMut::get-mut (~k-mut (~k-field ~sid ~fld)))
                                    :else `(Cap::get (~k-field ~sid ~fld)))))))))
-        (for k (range 0 (len params))
+        (for [k (range 0 (len params))]
           (let [p (get params k) t (get ptypes k)]
             (push! (mut run-params) `(~p ~t))
             (push! (mut run-args) (if (head-named? t "mut") `(~k-mut ~p) p))))
@@ -521,7 +521,7 @@
           ;; each form is the lambda's: written where the lambda is, so it is the
           ;; program's code to a checker, and a diagnostic about it points there
           (let [(mut placed) (primitive/code-list-new)]
-            (for d (iter `(~@defs)) (push! (mut placed) (primitive/code-list-like f d)))
+            (for [d (iter `(~@defs))] (push! (mut placed) (primitive/code-list-like f d)))
             (set! (.defs made) `(~@(.defs made) ~@placed)))
           (set! (.count made) (+ (.count made) 1))
           (set! (.traits made) `(~@(.traits made) (~name ~witness)))
@@ -547,7 +547,7 @@
           (if (or (has-marker? f) (asks-some? f))
               (let [inner `(~@scope ~@(introduced-tparams f))
                     (mut kids) (primitive/code-list-new)]
-                (for k (iter f) (push! (mut kids) (rewrite k inner module (mut made))))
+                (for [k (iter f)] (push! (mut kids) (rewrite k inner module (mut made))))
                 (let [out (primitive/code-list-like f `(~@kids))]
                   (match (definition-result out)
                     (Some [r] (if (recorded-result? r) (give-some out (get r 1) module made) out))
@@ -572,7 +572,7 @@
   (or (pending-result? f)
       (and (primitive/code-list? f)
            (block :found
-             (for k (iter f)
+             (for [k (iter f)]
                (when (pending-result? k) (return-from :found true)))
              false))))
 
@@ -591,7 +591,7 @@
 ;;; The index of the `(-> R)` of the definition F, or -1.
 (defn arrow-at [(f Code)] (-> i64)
   (block :found
-    (for [i 2 (len f)]
+    (for [i (range 2 (len f))]
       (when (head-named? (get f i) "->") (return-from :found i)))
     -1))
 
@@ -620,7 +620,7 @@
         view (primitive/datum->syntax trait (primitive/code-symbol trait "-view"))
         result `(Asked ~(if (> (len args) 0) `(~view ~@args) view))
         (mut parts) (primitive/code-list-new)]
-    (for [i 0 (len f)]
+    (for [i (range 0 (len f))]
       (push! (mut parts)
              (if (= i at) (primitive/code-list-like arrow `(~(get arrow 0) ~result)) (get f i))))
     (primitive/code-list-like f `(~@parts))))
@@ -665,7 +665,7 @@
         tail (tail-of (get f (- (len f) 1)))
         made-as (block :found
                   (when (and (primitive/code-list? tail) (> (len tail) 0) (primitive/code-sym? (get tail 0)))
-                    (for pr (iter (.traits made))
+                    (for [pr (iter (.traits made))]
                       (when (primitive/code-eq (get pr 0) (get tail 0)) (return-from :found pr))))
                   `())]
     (if (= (len made-as) 0)
@@ -674,7 +674,7 @@
         (let [arrow (get f at)
               (mut parts) (primitive/code-list-new)]
           (wrong-result! arrow tail asked `missing)
-          (for [i 0 (- (len f) 1)]
+          (for [i (range 0 (- (len f) 1))]
             (push! (mut parts)
                    (if (= i at) (primitive/code-list-like arrow `(~(get arrow 0) ~asked)) (get f i))))
           (push! (mut parts) (primitive/code-list-like f `(loop 0)))
@@ -689,7 +689,7 @@
               (mut parts) (primitive/code-list-new)]
           (unless same
             (wrong-result! arrow tail asked made-as))
-          (for [i 0 (len f)]
+          (for [i (range 0 (len f))]
             (push! (mut parts)
                    (if (= i at) (primitive/code-list-like arrow `(~(get arrow 0) ~result)) (get f i))))
           (primitive/code-list-like f `(~@parts))))))
@@ -699,7 +699,7 @@
         (template? f) false
         (or (primitive/code-list? f) (primitive/code-vector? f))
           (block :found
-            (for k (iter f) (when (has-marker? k) (return-from :found true)))
+            (for [k (iter f)] (when (has-marker? k) (return-from :found true)))
             false)
         :else false))
 
@@ -709,7 +709,7 @@
 (defn closures [(modules Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)
         (mut changed) false]
-    (for m (iter modules)
+    (for [m (iter modules)]
       (if (or (has-marker? m) (asks-some? m))
           (let [(mut made) (Made :defs `() :count (lambdas-in m) :traits `())
                 r (rewrite m `() m (mut made))]
@@ -721,10 +721,10 @@
 ;;; How many lambda types the module already has: forms `(defstruct X--lambdaN …)`.
 (defn lambdas-in [(m Code)] (-> i64)
   (let [(mut n) 0]
-    (for f (iter m)
+    (for [f (iter m)]
       (when (and (head-named? f "defstruct") (> (len f) 1) (primitive/code-sym? (get f 1))
                  (contains? (meta/source (get f 1)) "--lambda"))
         (set! n (+ n 1))))
     n))
 
-(transform closures :modules (phase/Modules::OwnModules))
+(meta/register-transform closures :modules (phase/Modules::OwnModules))

@@ -223,7 +223,7 @@
         (mut normal) true]
     (when (and (>= (- hi abs-start) 9) (t/matches? s abs-start "0.000000"))
       (set! normal false))
-    (for i (range abs-start hi)
+    (for [i (range abs-start hi)]
       (let [c (Str::byte s i)]
         (when (or (= c 69) (= c 101)) (set! normal false) (break))))
     (value (if normal Literal Decimal) offset (- hi lo))))
@@ -250,7 +250,7 @@
 
 (defn lookup [(d (ref Doc)) (obj Value) (name Value)] (-> i64)
   (block :out
-    (for i (range (n obj))
+    (for [i (range (n obj))]
       (when (equal-text? d (key d obj i) name) (return-from :out i)))
     -1))
 
@@ -259,7 +259,7 @@
 
 (defn named [(d (ref Doc)) (obj Value) (name (slice u8))] (-> Value)
   (block :out
-    (for i (range (n obj))
+    (for [i (range (n obj))]
       (when (equals? d (key d obj i) name) (return-from :out (child d obj i))))
     (missing)))
 
@@ -270,7 +270,7 @@
 (defn subarray [(d (ref Doc)) (v Value) (lo i64) (hi i64)] (-> Value)
   (let [(mut h) 0]
     (when (> (height v) 1)
-      (for i (range lo hi) (set! h (max-height h (item d v i)))))
+      (for [i (range lo hi)] (set! h (max-height h (item d v i)))))
     (container Array (+ (.at v) lo) (- hi lo) (+ h 1))))
 
 (defn joined [(a Value) (b Value) (base i64)] (-> Value)
@@ -285,7 +285,7 @@
         length (- hi lo)
         (mut h) 0]
     (Vec::reserve! (mut cells) length)
-    (for i (range lo hi)
+    (for [i (range lo hi)]
       (let [v (get items i)]
         (set! h (max-height h v))
         (Vec::push! (mut cells) v)))
@@ -325,7 +325,7 @@
     (while (< size capacity) (set! size (* size 2)))
     (Vec::clear! (mut (.slots b)))
     (Vec::reserve! (mut (.slots b)) size)
-    (for i (range size) (Vec::push! (mut (.slots b)) -1))
+    (for [i (range size)] (Vec::push! (mut (.slots b)) -1))
     (let [(mut i) (.lo b)]
       (while (< i (len (.scratch d)))
         (let [at (slot d (.slots b) (get (.scratch d) i))]
@@ -522,7 +522,7 @@
                     (lo i64)
                     (hi i64)] (-> void)
   (if (<= (- hi lo) 16)
-      (for i (range (+ lo 1) hi)
+      (for [i (range (+ lo 1) hi)]
         (let [idx (get order i)
               v (get keys idx)
               (mut at) i]
@@ -536,30 +536,30 @@
         (when (> (key-ordering d (get keys (get order (- mid 1))) (get keys (get order mid))) 0)
           (let [(mut left) lo
                 (mut right) mid]
-            (for i (range lo hi)
+            (for [i (range lo hi)]
               (if (or (= right hi)
                       (and (< left mid)
                            (<= (key-ordering d (get keys (get order left)) (get keys (get order right)))
                                0)))
                   (do (set! (mut aux) i (get order left)) (set! left (+ left 1)))
                   (do (set! (mut aux) i (get order right)) (set! right (+ right 1)))))
-            (for i (range lo hi) (set! (mut order) i (get aux i))))))))
+            (for [i (range lo hi)] (set! (mut order) i (get aux i))))))))
 
 (defn order [(d (ref Doc)) (keys (ref (Vec Value)))] (-> (Vec i64))
   (let [(mut indices) (Vec::new [i64])
         (mut aux) (Vec::new [i64])]
     (Vec::reserve! (mut indices) (len keys))
-    (for i (range (len keys)) (Vec::push! (mut indices) i))
+    (for [i (range (len keys))] (Vec::push! (mut indices) i))
     (when (> (len keys) 16)
       (Vec::reserve! (mut aux) (len keys))
-      (for i (range (len keys)) (Vec::push! (mut aux) 0)))
+      (for [i (range (len keys))] (Vec::push! (mut aux) 0)))
     (merge-order! d keys (mut indices) (mut aux) 0 (len keys))
     indices))
 
 (defn key-order [(d (ref Doc)) (v Value)] (-> (Vec i64))
   (let [(mut keys) (Vec::new [Value])]
     (Vec::reserve! (mut keys) (n v))
-    (for i (range (n v)) (Vec::push! (mut keys) (key d v i)))
+    (for [i (range (n v))] (Vec::push! (mut keys) (key d v i)))
     (order d keys)))
 
 (defn compare-objects [(d (ref Doc)) (a Value) (b Value)] (-> i64)
@@ -568,18 +568,18 @@
       (let [left (key-order d a)
             right (key-order d b)
             size (if (< (n a) (n b)) (n a) (n b))]
-        (for i (range size)
+        (for [i (range size)]
           (let [diff (compare-text d (key d a (get left i)) (key d b (get right i)))]
             (unless (= diff 0) (return-from :out diff))))
         (unless (= (n a) (n b)) (return-from :out (- (n a) (n b))))
-        (for i (range size)
+        (for [i (range size)]
           (let [diff (compare d (child d a (get left i)) (child d b (get right i)))]
             (unless (= diff 0) (return-from :out diff))))
         0)))
 
 (defn compare-arrays [(d (ref Doc)) (a Value) (b Value)] (-> i64)
   (block :out
-    (for i (range (if (< (n a) (n b)) (n a) (n b)))
+    (for [i (range (if (< (n a) (n b)) (n a) (n b)))]
       (let [diff (compare d (item d a i) (item d b i))]
         (unless (= diff 0) (return-from :out diff))))
     (- (n a) (n b))))
@@ -593,7 +593,7 @@
     (let [s (text d v)
           neg (= (Str::byte s (start v)) 45)
           (mut x) 0]
-      (for i (range (+ (start v) (if neg 1 0)) (end v))
+      (for [i (range (+ (start v) (if neg 1 0)) (end v))]
         (let [c (Str::byte s i)]
           (unless (t/digit? c) (return-from :out v))
           (set! x (+ (* x 10) (- (cast i64 c) 48)))))
@@ -638,7 +638,7 @@
 
 (defn indent! [(out (mut Str)) (level i64)] (-> void)
   (Str::push! (mut out) 10)
-  (for i (range level) (Str::push-text! (mut out) "  ")))
+  (for [i (range level)] (Str::push-text! (mut out) "  ")))
 
 (defn render! [(d (ref Doc)) (v Value) (out (mut Str)) (compact bool) (sorted bool) (level i64)]
   (-> void)
@@ -656,7 +656,7 @@
         (let [obj (= (kind v) Object)
               indices (if (and sorted obj) (key-order d v) (Vec::new [i64]))]
           (Str::push! (mut out) (if obj 123 91))
-          (for i (range (n v))
+          (for [i (range (n v))]
             (let [k (if (and sorted obj) (get indices i) i)]
               (unless (= i 0) (Str::push! (mut out) 44))
               (unless compact (indent! (mut out) (+ level 1)))

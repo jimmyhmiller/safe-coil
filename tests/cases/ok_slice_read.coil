@@ -11,7 +11,7 @@
     (simd/mask->bits (simd/ascii-alpha? copy))))
 (defn vowels [(text (slice u8))] (-> i64)
   (let [(mut n) 0]
-    (for (ref c) text
+    (for [(ref c) text]
       (when (or (= c #\a) (= c #\e) (= c #\i) (= c #\o) (= c #\u)) (set! n (+ n 1))))
     (println "{} has {}" text n)
     n))

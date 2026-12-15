@@ -50,7 +50,7 @@
                       0)
                   (= fast 1))]
         (when (= hit (.inverted plan)) (return-from :test false))))
-    (for i (range 0 (len (.conditions plan)))
+    (for [i (range 0 (len (.conditions plan)))]
       (let [test (Vec::at (.conditions plan) i)
             span (sc/field! s lo hi (.sep plan) (mut cursor) (.field test))]
         (unless (passes? s span test) (return-from :test false))))
@@ -91,7 +91,7 @@
                 (hi i64)
                 (cursor (mut Cursor))
                 (utf bool)] (-> void)
-  (for i (range 0 (len (.pieces plan)))
+  (for [i (range 0 (len (.pieces plan)))]
     (let [part (Vec::at (.pieces plan) i)
           span (sc/field! s lo hi (.sep plan) (mut cursor) (.field part))]
       (mem/append! (mut out) (.literal part) 0 (Str::len (.literal part)))
@@ -404,7 +404,7 @@
 (defn dense? [(s (ref Str)) (start i64) (b u8)] (-> bool)
   (let [limit (math/min (Str::len s) (+ start 1024))
         (mut n) 0]
-    (for i (range start limit)
+    (for [i (range start limit)]
       (when (= (Str::byte s i) b) (set! n (+ n 1))))
     (> (* 40 n) (- limit start))))
 
@@ -485,7 +485,7 @@
       (let [n (len (.pieces plan))]
         (unless (and (> n 1) (= (Str::len (.literal (Vec::at (.pieces plan) 0))) 0))
           (return-from :ok false))
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           (let [part (Vec::at (.pieces plan) i)
                 f (.format part)
                 after
@@ -500,7 +500,7 @@
 (defn increasing? [(cols (ref (Vec Column)))] (-> bool)
   (block :ok
     (let [(mut prior) 0]
-      (for i (range 0 (len cols))
+      (for [i (range 0 (len cols))]
         (let [n (.field (get cols i))]
           (when (<= n prior) (return-from :ok false))
           (set! prior n))))
@@ -509,7 +509,7 @@
 (defn spaced! [(cols (ref (Vec Column))) (out (mut Str)) (s (ref Str)) (lo i64) (hi i64)] (-> void)
   (let [(mut marks) (sc/Marks :at lo)
         (mut prior) 0]
-    (for i (range 0 (len cols))
+    (for [i (range 0 (len cols))]
       (let [col (get cols i)
             skip (* 2 (- (.field col) prior 1))
             begin (sc/boundary! (mut marks) s hi skip)
@@ -535,7 +535,7 @@
             (mut cursor) (Cursor :at at)]
         (if ordered
             (spaced! cols (mut (.out m)) s at hi)
-            (for i (range 0 (len cols))
+            (for [i (range 0 (len cols))]
               (let [col (get cols i)
                     span (sc/field! s at hi sep (mut cursor) (.field col))]
                 (mem/append! (mut (.out m)) s (.start span) (.end span))

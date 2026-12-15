@@ -68,7 +68,7 @@
     f))
 
 (defn repeat-byte! [(s (mut Str)) (ch u8) (n i64)] (-> void)
-  (for i (range 0 n) (Str::push! (mut s) ch)))
+  (for [i (range 0 n)] (Str::push! (mut s) ch)))
 
 (defn add-text! [(s (mut Str)) (v (ref Str)) (f Spec) (utf bool)] (-> void)
   (let [limit (if (< (.prec f) 0) (Str::len v) (tx/char-index v 0 (.prec f) utf))
@@ -108,7 +108,7 @@
 
 (defn multiply! [(a (mut (Vec i64))) (by i64)] (-> void)
   (let [(mut carry) 0]
-    (for i (range 0 (len a))
+    (for [i (range 0 (len a))]
       (let [t (+ carry (* (get a i) by))]
         (set! (mut a) i (% t limb-base))
         (set! carry (/ t limb-base))))
@@ -136,10 +136,10 @@
           (while (>= power batch)
             (multiply! (mut a) factor)
             (set! power (- power batch)))
-          (for i (range 0 power) (set! rest (* rest (if (< e 0) 5 2))))
+          (for [i (range 0 power)] (set! rest (* rest (if (< e 0) 5 2))))
           (when (> rest 1) (multiply! (mut a) rest)))
         (Str::push-int! (mut digits) (get a (- (len a) 1)))
-        (for i (range 1 (len a))
+        (for [i (range 1 (len a))]
           (let [limb (get a (- (len a) (+ i 1)))
                 (mut d) 100000000]
             (while (and (> d 1) (< limb d)) (Str::push! (mut digits) 48) (set! d (/ d 10)))
@@ -152,7 +152,7 @@
     (when (< cut 0) (return-from :answer false))
     (let [d (Str::byte s cut)]
       (unless (= d 53) (return-from :answer (> d 53)))
-      (for i (range (+ cut 1) (Str::len s))
+      (for [i (range (+ cut 1) (Str::len s))]
         (unless (= (Str::byte s i) 48) (return-from :answer true)))
       (and (> cut 0) (= (& (Str::byte s (- cut 1)) 1) 1)))))
 
@@ -192,7 +192,7 @@
   (block :ok
     (when (> p 15) (return-from :ok false))
     (let [(mut scale) 1]
-      (for i (range 0 p) (set! scale (* scale 10)))
+      (for [i (range 0 p)] (set! scale (* scale 10)))
       (let [z (* x (cast f64 scale))]
         (when (>= z 4503599627370496.0) (return-from :ok false))
         (let [lo (math/floor z)
@@ -243,7 +243,7 @@
         (set! n (- n 1))
         (set! mant (/ mant 16))))
     (let [(mut by) 1]
-      (for j (range 0 n) (set! by (* by 16)))
+      (for [j (range 0 n)] (set! by (* by 16)))
       (when (= mant (* by 2))
         (set! mant by)
         (set! e (+ e 1)))

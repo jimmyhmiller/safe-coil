@@ -45,7 +45,7 @@
     :done
       (let [n (Vec::len argv)]
         (when (= n 0) (return-from :done (None [Pipe])))
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           (let [arg (Vec::at argv i)
                 end (Str::len arg)]
             (when (< (mem/find-byte arg 0 end 0) end)
@@ -53,7 +53,7 @@
         (unsafe (let [(mut child) (primitive/zeroed sp/Child)
                       program (cast String (StrIn::raw (.in (Vec::at argv 0))))
                       (mut args) (Vec::new [String])]
-                  (for i (range 1 n)
+                  (for [i (range 1 n)]
                     (Vec::push! (mut args) (cast String (StrIn::raw (.in (Vec::at argv i))))))
                   (match (sp/Child::spawn (alloc/malloc-allocator)
                                           (mut child)

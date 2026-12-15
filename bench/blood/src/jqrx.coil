@@ -21,7 +21,7 @@
 
 (defn has? [(s (ref Str)) (flag u8)] (-> bool)
   (block :out
-    (for i (range (Str::len s))
+    (for [i (range (Str::len s))]
       (when (= (Str::byte s i) flag) (return-from :out true)))
     false))
 
@@ -29,7 +29,7 @@
   (block :out
     (when (and (> (len (.compiled cache)) 0) (= (.pattern cache) pattern) (= (.flags cache) flags))
       (return-from :out (Ok true)))
-    (for i (range (Str::len flags))
+    (for [i (range (Str::len flags))]
       (let [c (Str::byte flags i)]
         (unless (or (= c 103)
                     (= c 105)
@@ -102,7 +102,7 @@
         (when (or (= op q/Test) (= op q/Splits)) (return-from :out (j/yes true)))
         (when (and (= op q/Scan) (= count 0))
           (return-from :out (j/chunk text (- (.start m) (j/start text)) (- (.end m) (j/start text)))))
-        (for i (range 1 (+ count 1))
+        (for [i (range 1 (+ count 1))]
           (let [group (rx/capture re i)
                 name (rx/group-name re i)
                 key (if (> (Str::len name) 0) (j/string! (mut d) name) (j/nil))

@@ -35,7 +35,7 @@
     (set! (.tried cache) (+ 1 (.tried cache)))
     (let [(mut l) (scan/layout base lo)]
       (when (scan/learn! (mut l) d v hi)
-        (for i (range (len (.steps l)))
+        (for [i (range (len (.steps l)))]
           (set! (.target (Vec::at-mut (mut (.steps l)) i)) (cast i32 i)))
         (while (< (len (.values cache)) (len (.steps l)))
           (Vec::push! (mut (.values cache)) (j/nil)))
@@ -56,7 +56,7 @@
         delta (- start (.base model))
         (mut canonical) (.canonical model)]
     (Vec::reserve! (mut (.cells d)) (len (.slots model)))
-    (for i (range (len (.slots model)))
+    (for [i (range (len (.slots model)))]
       (let [slot (get (.slots model) i)
             value
               (if (< slot 0)
@@ -87,7 +87,7 @@
       (let [lo (.pos p)]
         (when (= (.samples cache) 32) (reserve! (mut d) cache lo))
         (set! (.samples cache) (+ (.samples cache) 1))
-        (for i (range (len (.models cache)))
+        (for [i (range (len (.models cache)))]
           (let [model (Vec::at (.models cache) i)
                 hi (scan/scan! (.steps model) (.input d) lo (mut (.values cache)) false)]
             (when (> hi lo)

@@ -7,8 +7,9 @@
 (import "safe.checking" :as checking)
 (import "safe.library" :as library)
 (import "coil.phase" :as phase)
+(import "coil.meta" :as meta)
 
-(defn strict-check [(modules Code)] (-> Code)
+(defn strict-check [(modules Code)] (-> void)
   (library/check-interface modules (checking/own-modules modules) `()))
 
-(checker strict-check :modules (phase/Modules::OwnModules))
+(meta/register-checker strict-check :modules (phase/Modules::OwnModules))

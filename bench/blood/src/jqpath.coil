@@ -92,7 +92,7 @@
       (return-from :out (Err (Str::from "Path must be specified as an array"))))
     (when (> (j/n path) 10000) (return-from :out (Err (Str::from "Path too deep"))))
     (let [(mut result) v]
-      (for i (range (j/n path))
+      (for [i (range (j/n path))]
         (match (part d result (j/item d path i) false)
           (Err [reason] (return-from :out (Err reason)))
           (Ok [x] (set! result x))))
@@ -128,7 +128,7 @@
       (return-from :out (Err (Str::from "Path must be specified as an array"))))
     (when (> (j/n keys) MaxDepth) (return-from :out (Err (Str::from "Path too deep"))))
     (let [(mut at) parent]
-      (for i (range (j/n keys))
+      (for [i (range (j/n keys))]
         (match (append! d (mut tree) at (j/item d keys i))
           (Err [reason] (return-from :out (Err reason)))
           (Ok [id] (set! at id))))
@@ -142,7 +142,7 @@
       (let [node (get tree at)]
         (Vec::push! (mut reversed) (.key node))
         (set! at (.parent node))))
-    (for i (range (len reversed))
+    (for [i (range (len reversed))]
       (j/push! (mut d) (get reversed (- (len reversed) i 1))))
     (j/finish! (mut d) j/Array base)))
 
@@ -173,7 +173,7 @@
               n (j/n (.old root))
               (mut at) (.first root)]
           (Vec::reserve! (mut seen) n)
-          (for i (range n) (Vec::push! (mut seen) -1))
+          (for [i (range n)] (Vec::push! (mut seen) -1))
           (while (>= at 0)
             (let [index at
                   node (get tree index)

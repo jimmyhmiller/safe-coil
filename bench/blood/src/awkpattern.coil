@@ -37,7 +37,7 @@
         (None [] (v/problem! (mut err) "invalid regular expression") -1)
         (Some [re]
               (when (and (not literal) (>= (len (.dynamic cache)) 64))
-                (for j (range 0 (len (.dynamic cache)))
+                (for [j (range 0 (len (.dynamic cache)))]
                   (Map::remove! (mut (.ids cache)) (Vec::at (.dynamic cache) j))
                   (Vec::pop! (mut (.compiled cache))))
                 (Vec::clear! (mut (.dynamic cache))))
@@ -50,8 +50,8 @@
 ;;; Return the source node of the first invalid literal, or zero on success.
 (defn prepare! [(cache (mut Patterns)) (pg (ref p/Program)) (err (mut Str))] (-> i64)
   (block :failed
-    (for i (range 0 (len (.literals pg))) (Vec::push! (mut (.literals cache)) -1))
-    (for i (range 0 (len (.code pg)))
+    (for [i (range 0 (len (.literals pg)))] (Vec::push! (mut (.literals cache)) -1))
+    (for [i (range 0 (len (.code pg)))]
       (let [n (p/node pg i)]
         (when (= (.op n) p/regexp)
           (let [id (intern! (mut cache) (Vec::at (.literals pg) (.a n)) true (mut err))]

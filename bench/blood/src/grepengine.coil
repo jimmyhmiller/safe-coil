@@ -356,7 +356,7 @@
     (let [(mut at) (.start line)
           (mut index) 0
           column (+ 1 (- (.. (Vec::at (.items batch) 0) span start) (.start line)))]
-      (for row (range 0 rows)
+      (for [row (range 0 rows)]
         (let [physical
                 (line-at o
                          s
@@ -531,7 +531,7 @@
             ; An excluded multiline span may contain only part of a
             ; requested context window. Account for every physical line.
             (let [(mut pos) at]
-              (for row (range 0 rows)
+              (for [row (range 0 rows)]
                 (when (.stopped r) (break))
                 (let [part (line-at o s pos to (+ (.number line) row) (- pos from))]
                   (dispatch! (mut (.buffer w))

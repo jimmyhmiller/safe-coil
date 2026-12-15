@@ -43,7 +43,7 @@
   (unless (primitive/code-vector? items)
     (diag/abort! items "S0721" "expected a vector of typed bindings"
                  "write `[(name Type) …]`, using `[]` for an empty vector"))
-  (for p (iter items)
+  (for [p (iter items)]
     (unless (and (primitive/code-list? p) (= (len p) 2) (primitive/code-sym? (get p 0)))
       (diag/abort! p "S0722" "expected a name and a type in this binding"
                    "write `(name Type)`, for example `(value (ref i64))`"))))
@@ -64,7 +64,7 @@
         (mut exclusive) false
         (mut defs) (primitive/code-list-new)]
     (check-bindings! fields)
-    (for f (iter fields)
+    (for [f (iter fields)]
       (let [fname (get f 0)
             t (get f 1)
             kind (ref-kind t)
@@ -138,7 +138,7 @@
         (mut inits) (primitive/code-list-new)
         (mut close-args) (primitive/code-list-new)]
     (check-bindings! params)
-    (for i (range 0 (len body))
+    (for [i (range 0 (len body))]
       (let [form (get body i)]
         (when (and (primitive/code-list? form) (> (len form) 0) (primitive/code-eq (get form 0) `yield))
           (unless (= (len form) 2)
@@ -151,7 +151,7 @@
     (when (< at-yield 0)
       (diag/abort! name "S0720" "this subscript never yields a reference"
                    "write `(yield place)` where the caller should receive access"))
-    (for p (iter params)
+    (for [p (iter params)]
       (let [pname (get p 0)
             t (get p 1)
             k (ref-kind t)]

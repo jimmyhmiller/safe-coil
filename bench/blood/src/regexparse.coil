@@ -272,7 +272,7 @@
       (let [(mut encoded) (Str::new)
             (mut tail) -1]
         (c/append-rune! (mut encoded) ch)
-        (for i (range 0 (Str::len encoded))
+        (for [i (range 0 (Str::len encoded))]
           (let [id (char! (mut p) (c/byte encoded i))]
             (set! tail (link! (mut p) id tail))))
         (node! (mut p) (Node :kind CONCAT :sub tail)))))
@@ -392,7 +392,7 @@
     ; to ASCII. An explicit byte class, by contrast, still consumes bytes.
     (when (and (>= id 0) (.perl p) (!= (& flags BYTES) 0))
       (let [set (Vec::at (.. p program classes sets) id)]
-        (for i (range (.first set) (.limit set))
+        (for [i (range (.first set) (.limit set))]
           (let [item (Vec::at (.. p program classes members) i)
                 kind (.kind item)]
             (when (or (.scalar item)
@@ -469,7 +469,7 @@
       (set! (.depth p) (- (.depth p) 1))
       (when (.failed p) (return-from :class -1))
       (let [first (Vec::len (.. p program classes members))]
-        (for i (range 0 (Vec::len members))
+        (for [i (range 0 (Vec::len members))]
           (Vec::push! (mut (.. p program classes members)) (get members i)))
         (c/add-class! (mut (.. p program classes)) first neg (.flags p))))))
 
@@ -487,9 +487,9 @@
 (defn name-id [(p (ref Program)) (name (ref Str))] (-> i64)
   (block :found
     (when (> (Str::len name) 0)
-      (for i (range 1 (Vec::len (.names p)))
+      (for [i (range 1 (Vec::len (.names p)))]
         (when (Str::eq? name (Vec::at (.names p) i)) (return-from :found i)))
-      (for i (range 0 (Vec::len (.aliases p)))
+      (for [i (range 0 (Vec::len (.aliases p)))]
         (let [alias (Vec::at (.aliases p) i)]
           (when (Str::eq? name (.name alias)) (return-from :found (.id alias))))))
     -1))
@@ -625,7 +625,7 @@
 
 (defn group-name? [(name (ref Str))] (-> bool)
   (block :valid
-    (for i (range 0 (Str::len name))
+    (for [i (range 0 (Str::len name))]
       (let [ch (c/byte name i)]
         (unless (or (= ch #\_) (c/alpha? ch) (and (> i 0) (c/digit? ch)))
           (return-from :valid false))))
@@ -907,11 +907,11 @@
           (if (and (> mandatory 0) (= body loop-entry))
               (do (set! entry body) (set! mandatory (- mandatory 1)))
               (set! entry split)))
-        (for i (range (.min n) (.max n))
+        (for [i (range (.min n) (.max n))]
           (when (.failed p) (break))
           (let [body (generate! (mut p) (.sub n) entry)]
             (set! entry (emit! (mut p) (fork body after (.lazy n)))))))
-    (for i (range 0 mandatory)
+    (for [i (range 0 mandatory)]
       (when (.failed p) (break))
       (set! entry (generate! (mut p) (.sub n) entry)))
     entry))
@@ -1022,7 +1022,7 @@
     (let [(mut limit) (.entry p)
           (mut width) 0
           (mut end) false]
-      (for pc (range 1 (Vec::len (.code p)))
+      (for [pc (range 1 (Vec::len (.code p)))]
         (let [ins (Vec::at (.code p) pc)
               op (.op ins)
               next (.next ins)]
@@ -1030,7 +1030,7 @@
             (when (< (- pc 1) limit) (set! limit (- pc 1)))
             (when (< next limit) (set! limit next))
             (when (and (= op SPLIT) (< (.arg ins) limit)) (set! limit (.arg ins))))))
-      (for pc (range 1 (+ limit 1))
+      (for [pc (range 1 (+ limit 1))]
         (let [ins (Vec::at (.code p) pc)
               op (.op ins)]
           (cond
@@ -1048,7 +1048,7 @@
 (defn consider! [(best (mut Str)) (run (mut Str))] (-> void)
   (when (> (Str::len run) (Str::len best))
     (mem/clear! (mut best))
-    (for i (range 0 (Str::len run))
+    (for [i (range 0 (Str::len run))]
       (Str::push! (mut best) (Str::byte run (- (Str::len run) i 1)))))
   (mem/clear! (mut run)))
 
@@ -1091,13 +1091,13 @@
                 (Vec::push! (mut chars) part)
                 (set! part (.prev n))))
             (when (= (Vec::len chars) 0) (set! valid false))
-            (for i (range 0 (Vec::len chars))
+            (for [i (range 0 (Vec::len chars))]
               (let [n (get nodes (get chars (- (Vec::len chars) i 1)))]
                 (append-char! (mut text) (.arg n) (.flags n))))
             (Vec::push! (mut literals) text)
             (set! branch (.prev (Vec::at nodes branch)))))
         (if valid
-            (for i (range 0 (/ (Vec::len literals) 2))
+            (for [i (range 0 (/ (Vec::len literals) 2))]
               (Vec::swap! (mut literals) i (- (Vec::len literals) 1 i)))
             (Vec::clear! (mut literals)))))))
 
@@ -1132,12 +1132,12 @@
 ;;; to ASCII. Plain byte-oriented patterns retain one-byte dots.
 (defn scalar-dots? [(p (ref Program))] (-> bool)
   (block :required
-    (for i (range 0 (Vec::len (.code p)))
+    (for [i (range 0 (Vec::len (.code p)))]
       (let [inst (Vec::at (.code p) i)
             op (.op inst)]
         (when (or (= op GRAPHEME) (= op BOUNDARY) (!= (& (.flags inst) c/ASCII-CLASS) 0))
           (return-from :required true))))
-    (for i (range 0 (Vec::len (.. p classes members)))
+    (for [i (range 0 (Vec::len (.. p classes members)))]
       (let [kind (.kind (Vec::at (.. p classes members) i))]
         (unless (or (= kind K-LITERAL) (= kind K-DIGIT-CHAR) (= kind K-SPACE-CHAR))
           (return-from :required true))))
@@ -1147,7 +1147,7 @@
   (when (and (!= (& (.flags p) c/PERL) 0)
              (or (.mixed p) (!= (& (.flags p) BYTES) 0))
              (scalar-dots? p))
-    (for i (range 0 (Vec::len (.code p)))
+    (for [i (range 0 (Vec::len (.code p)))]
       (let [(mut inst) (Vec::at-mut (mut (.code p)) i)]
         (when (and (= (.op inst) DOT) (!= (& (.flags inst) BYTES) 0))
           (set! (.flags inst) (& (.flags inst) (- -1 BYTES)))

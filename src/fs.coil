@@ -349,7 +349,7 @@
                   end (Str::len data)]
               (when (= n 0) (break at))
               (when (< n 0) (break -1))
-              (for i (range 0 n)
+              (for [i (range 0 n)]
                 (when (> at (- end 4)) (return-from :done -1))
                 (let [size (u32-at data at)]
                   (when (or (< size 36) (> size (- end at))) (return-from :done -1))

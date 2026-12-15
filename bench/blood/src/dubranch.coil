@@ -28,9 +28,9 @@
 (defn index [(v (ref View)) (dirs-only bool)] (-> Family)
   (let [t (borrow (.tree v))
         (mut f) (Family)]
-    (for w (range 0 (Vec::len (.parts t)))
+    (for [w (range 0 (Vec::len (.parts t)))]
       (let [p (Vec::at (.parts t) w)]
-        (for i (range 0 (Vec::len (.nodes p)))
+        (for [i (range 0 (Vec::len (.nodes p)))]
           (let [n (Vec::at (.nodes p) i)
                 parent (.parent n)]
             (when (and (>= parent 0) (or (not dirs-only) (= (.kind n) Folder)))
@@ -42,9 +42,9 @@
 (defn build [(v (ref View)) (dirs-only bool)] (-> Family)
   (let [t (borrow (.tree v))
         (mut f) (index v dirs-only)]
-    (for w (range 0 (Vec::len (.parts t)))
+    (for [w (range 0 (Vec::len (.parts t)))]
       (let [p (Vec::at (.parts t) w)]
-        (for i (range 0 (Vec::len (.dirs p)))
+        (for [i (range 0 (Vec::len (.dirs p)))]
           (let [id (Vec::at (.dirs p) i)]
             (when (Map::has? (.index f) id)
               (order/sort! v (mut (Map::at-mut (mut (.index f)) id)) false))))))
@@ -60,7 +60,7 @@
   (let [n (node t id)]
     (when (visible? n o)
       (let [ids (children f id)]
-        (for i (range 0 (Vec::len ids))
+        (for [i (range 0 (Vec::len ids))]
           (postorder! (mut out) o t f (Vec::at ids i))))
       (line! (mut out) o (bytes n (.apparent o)) (path t id))))
   0)
@@ -97,7 +97,7 @@
         (set! left (- left 1))
         (when (= (.kind n) Folder)
           (let [ids (children f id)]
-            (for i (range 0 (Vec::len ids))
+            (for [i (range 0 (Vec::len ids))]
               (when (= left 0) (break))
               (set! left (branch! (mut out) o t f (Vec::at ids i) total left)))))
         left)))

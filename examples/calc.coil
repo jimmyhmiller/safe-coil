@@ -162,7 +162,7 @@
   (let [(mut p) (Parser :tokens (lex src) :pos 0)
         (mut env) (Vec::new [i64])
         (mut last) 0]
-    (for i (range 0 26) (Vec::push! (mut env) 0))
+    (for [i (range 0 26)] (Vec::push! (mut env) 0))
     (while (not (end? p))
       (let [statement (parse-statement (mut p))]
         (set! last (eval statement (mut env))))

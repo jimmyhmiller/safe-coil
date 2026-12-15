@@ -59,7 +59,7 @@
 
 (defn graph [(n i64)] (-> Graph)
   (let [(mut edges) (Vec::new [(Vec Edge)])]
-    (for i (range 0 n) (Vec::push! (mut edges) (Vec::new [Edge])))
+    (for [i (range 0 n)] (Vec::push! (mut edges) (Vec::new [Edge])))
     (Graph :edges edges)))
 
 (defn add-edge! [(g (mut Graph)) (from i64) (to i64) (weight i64)] (-> void)
@@ -83,14 +83,14 @@
 (defn dijkstra [(g (ref Graph)) (start i64)] (-> (Vec i64))
   (let [(mut dist) (Vec::new [i64])
         (mut heap) (Heap::new [Reach])]
-    (for i (range 0 (size g)) (Vec::push! (mut dist) -1))
+    (for [i (range 0 (size g))] (Vec::push! (mut dist) -1))
     (set! (mut dist) start 0)
     (Heap::push! (mut heap) (Reach :dist 0 :node start))
     (while (> (Heap::len heap) 0)
       (match (Heap::pop! (mut heap))
         (Some [r]
               (when (= (.dist r) (get dist (.node r)))
-                (for (ref e) (Vec::at (field g edges) (.node r))
+                (for [(ref e) (Vec::at (field g edges) (.node r))]
                   (let [d (+ (.dist r) (.weight e))
                         old (get dist (.to e))]
                     (when (or (< old 0) (< d old))
@@ -106,17 +106,17 @@
         (mut indegree) (Vec::new [i64])
         (mut ready) (Vec::new [i64])
         (mut order) (Vec::new [i64])]
-    (for i (range 0 n) (Vec::push! (mut indegree) 0))
-    (for (ref out) (field g edges)
-      (for (ref e) out
+    (for [i (range 0 n)] (Vec::push! (mut indegree) 0))
+    (for [(ref out) (field g edges)]
+      (for [(ref e) out]
         (set! (mut indegree) (.to e) (+ (get indegree (.to e)) 1))))
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (when (= (get indegree i) 0) (Vec::push! (mut ready) i)))
     (while (> (Vec::len ready) 0)
       (match (Vec::pop! (mut ready))
         (Some [node]
               (Vec::push! (mut order) node)
-              (for (ref e) (Vec::at (field g edges) node)
+              (for [(ref e) (Vec::at (field g edges) node)]
                 (let [left (- (get indegree (.to e)) 1)]
                   (set! (mut indegree) (.to e) left)
                   (when (= left 0) (Vec::push! (mut ready) (.to e))))))
@@ -130,7 +130,7 @@
 (defn sets [(n i64)] (-> Sets)
   (let [(mut parent) (Vec::new [i64])
         (mut rank) (Vec::new [i64])]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (Vec::push! (mut parent) i)
       (Vec::push! (mut rank) 0))
     (Sets :parent parent :rank rank)))
@@ -159,15 +159,15 @@
 (defn components [(g (ref Graph))] (-> i64)
   (let [(mut s) (sets (size g))
         (mut count) (size g)]
-    (for i (range 0 (size g))
-      (for (ref e) (Vec::at (field g edges) i)
+    (for [i (range 0 (size g))]
+      (for [(ref e) (Vec::at (field g edges) i)]
         (when (union! (mut s) i (.to e)) (set! count (- count 1)))))
     count))
 
 ;; ---- driver --------------------------------------------------------------------
 
 (defn show [(xs (ref (Vec i64)))] (-> void)
-  (for (ref x) xs (print "{} " x))
+  (for [(ref x) xs] (print "{} " x))
   (println ""))
 
 (defn main [] (-> i64)

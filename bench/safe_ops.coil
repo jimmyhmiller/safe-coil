@@ -16,13 +16,13 @@
 ;;; so each closure's call is direct.
 (defn fold [(F Step)] [(xs (ref (Vec i64))) (start i64) (f (mut F))] (-> i64)
   (let [(mut acc) start]
-    (for i (range 0 (len xs)) (set! acc (Step::run (mut f) acc (Vec::at xs i))))
+    (for [i (range 0 (len xs))] (set! acc (Step::run (mut f) acc (Vec::at xs i))))
     acc))
 
 ;;; The same, given the closure erased: a call through a function pointer.
 (defn fold-erased :inline (Never) [(xs (ref (Vec i64))) (start i64) (f (mut Step-view))] (-> i64)
   (let [(mut acc) start]
-    (for i (range 0 (len xs)) (set! acc (Step::run (mut f) acc (Vec::at xs i))))
+    (for [i (range 0 (len xs))] (set! acc (Step::run (mut f) acc (Vec::at xs i))))
     acc))
 
 ;;; A list of numbers on the heap, a box a node.
@@ -58,44 +58,44 @@
         (mut pool) (Pool::new [i64])
         (mut handles) (Vec::new [(Handle i64)])
         (mut seed) (now)]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (set! seed (% (+ (* seed 1103515245) 12345) 2147483648))
       (Vec::push! (mut v) (% seed 100))
       (Vec::push! (mut boxes) (Box::new (% seed 100)))
       (Vec::push! (mut handles) (Pool::insert! (mut pool) (% seed 100))))
     (let [start (now) (mut sum) 0]
-      (for r (range 0 reps) (for i (range 0 n) (set! sum (+ sum (get v i)))))
+      (for [r (range 0 reps)] (for [i (range 0 n)] (set! sum (+ sum (get v i)))))
       (report "get" start sum))
     (let [start (now) (mut sum) 0]
-      (for r (range 0 reps) (for (ref x) v (set! sum (+ sum (primitive/load x)))))
+      (for [r (range 0 reps)] (for [(ref x) v] (set! sum (+ sum (primitive/load x)))))
       (report "for" start sum))
     (let [start (now) (mut sum) 0
           (mut add) (lambda Step [] [acc x] (+ acc (primitive/load x)))]
-      (for r (range 0 reps) (for i (range 0 n) (set! sum (Step::run (mut add) sum (Vec::at v i)))))
+      (for [r (range 0 reps)] (for [i (range 0 n)] (set! sum (Step::run (mut add) sum (Vec::at v i)))))
       (report "closure" start sum))
     (let [start (now) (mut sum) 0
           (mut add) (lambda Step [] [acc x] (+ acc (primitive/load x)))]
-      (for r (range 0 reps) (set! sum (fold v sum (mut add))))
+      (for [r (range 0 reps)] (set! sum (fold v sum (mut add))))
       (report "fold" start sum))
     (let [start (now) (mut sum) 0
           (mut add) (lambda Step [] [acc x] (+ acc (primitive/load x)))
           (mut erased) (Step-view-of (mut add))]
-      (for r (range 0 reps) (set! sum (fold-erased v sum (mut erased))))
+      (for [r (range 0 reps)] (set! sum (fold-erased v sum (mut erased))))
       (report "fold erased" start sum))
     (let [start (now) (mut sum) 0]
-      (for r (range 0 reps) (for i (range 0 n) (set! sum (+ sum (primitive/load (Pool::at pool (get handles i)))))))
+      (for [r (range 0 reps)] (for [i (range 0 n)] (set! sum (+ sum (primitive/load (Pool::at pool (get handles i)))))))
       (report "pool" start sum))
     (let [start (now) (mut sum) 0]
-      (for r (range 0 reps) (for i (range 0 n) (set! sum (+ sum (primitive/load (Box::get (Vec::at boxes i)))))))
+      (for [r (range 0 reps)] (for [i (range 0 n)] (set! sum (+ sum (primitive/load (Box::get (Vec::at boxes i)))))))
       (report "box" start sum))
     ;; a list of ten thousand nodes made, summed and given back, a thousand times
     (let [start (now) (mut sum) 0]
-      (for r (range 0 1000)
+      (for [r (range 0 1000)]
         (let [l (heap-list 10000)] (set! sum (+ sum (heap-total l)))))
       (report "heap list" start sum))
     (let [start (now) (mut sum) 0
           (mut ar) (Arena::new)]
-      (for r (range 0 1000)
+      (for [r (range 0 1000)]
         (let [l (arena-list ar 10000)] (set! sum (+ sum (arena-total l))))
         (Arena::reset! (mut ar)))
       (report "arena list" start sum)))

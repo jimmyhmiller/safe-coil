@@ -27,7 +27,7 @@
         (mut bits) (: 0 u64)
         (mut mask) (: 0 u64)]
     (when (<= n 8)
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (set! bits (| bits (<< (cast u64 (Str::byte s i)) (cast u64 (* i 8)))))
         (set! mask (| (<< mask 8) 255))))
     (Search
@@ -48,7 +48,7 @@
         (let [(mut result) (literal (.prefix p))]
           (when (rx/literal? regex) (return-from :ready result))
           (let [(mut at) (.entry p)]
-            (for i (range 0 n)
+            (for [i (range 0 n)]
               (let [inst (get (.code p) at)]
                 (unless (and (= (.op inst) rp/CHAR) (< (.arg inst) 128))
                   (return-from :ready (Search)))
@@ -61,7 +61,7 @@
                       (return-from :ready (Search)))
                     (let [(mut lo) (: 0 u64)
                           (mut hi) (: 0 u64)]
-                      (for c (range 0 128)
+                      (for [c (range 0 128)]
                         (when (cond
                                 (= op rp/CLASS) (rc/accepts? (.classes p) (.arg inst) c (.flags inst))
                                 (= op rp/DOT) true
@@ -103,7 +103,7 @@
           (let [start (find search s at end)]
             (when (= start end) (break))
             (let [(mut ok) true]
-              (for i (range 0 tail)
+              (for [i (range 0 tail)]
                 (let [c (Str::byte s (+ start n i))
                       bits (get (.tail search) i)]
                   (when (>= c 128) (return-from :matched -1))

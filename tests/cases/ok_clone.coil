@@ -10,7 +10,7 @@
 (defn size [(t (ref Tree))] (-> i64)
   (match t
     (Leaf [_] 1)
-    (Node [kids] (let [(mut n) 1] (for (ref k) kids (set! n (+ n (size k)))) n))
+    (Node [kids] (let [(mut n) 1] (for [(ref k) kids] (set! n (+ n (size k)))) n))
     (Boxed [inner] (+ 1 (size (Box::get inner))))))
 (defn main [] (-> i64)
   (let [(mut kids) (Vec::new [Tree])]

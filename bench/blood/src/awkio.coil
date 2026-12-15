@@ -108,7 +108,7 @@
   (block :ok
     (when (or (not (.restricted m)) (= (Str::len path) 0) (mem/eq? path "-"))
       (return-from :ok true))
-    (for i (range 0 (len (.permitted m)))
+    (for [i (range 0 (len (.permitted m)))]
       (when (Str::eq? (Vec::at (.permitted m) i) path) (return-from :ok true)))
     false))
 

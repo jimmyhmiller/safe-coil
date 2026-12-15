@@ -50,7 +50,7 @@
   (let [me (Pool::at (field w creatures) h)
         (mut best) (None [(Handle Creature)])
         (mut best-d) 1000000]
-    (for (ref other) (Pool::handles (field w creatures))
+    (for [(ref other) (Pool::handles (field w creatures))]
       (let [c (Pool::at (field w creatures) other)]
         (when (and (not (fox? c)) (< (distance me c) best-d))
           (set! best-d (distance me c))
@@ -112,13 +112,13 @@
           (note! (mut w) line))))))
 
 (defn tick! [(w (mut World))] (-> void)
-  (for (ref h) (Pool::handles (field w creatures))
+  (for [(ref h) (Pool::handles (field w creatures))]
     (when (Pool::live? (field w creatures) h)
       (if (fox? (Pool::at (field w creatures) h))
           (fox-turn! (mut w) h)
           (rabbit-turn! (mut w) h))))
   ;; the starved die
-  (for (ref h) (Pool::handles (field w creatures))
+  (for [(ref h) (Pool::handles (field w creatures))]
     (when (<= (.energy (Pool::at (field w creatures) h)) 0)
       (let [dead (Pool::remove! (mut (field w creatures)) h)
             line (str-of "{} starves" (.name dead))]
@@ -126,20 +126,20 @@
 
 (defn count-kind [(w (ref World)) (foxes bool)] (-> i64)
   (let [(mut n) 0]
-    (for (ref h) (Pool::handles (field w creatures))
+    (for [(ref h) (Pool::handles (field w creatures))]
       (when (= (fox? (Pool::at (field w creatures) h)) foxes) (set! n (+ n 1))))
     n))
 
 (defn main [] (-> i64)
   (let [(mut w) (World :creatures (Pool::new [Creature]) :seed 7 :born 0 :log (Vec::new [Str]))]
-    (for i (range 0 6) (spawn! (mut w) (Rabbit) (* i 2) (- 5 i)))
+    (for [i (range 0 6)] (spawn! (mut w) (Rabbit) (* i 2) (- 5 i)))
     (spawn! (mut w) (Fox) 0 0)
     (spawn! (mut w) (Fox) 9 9)
-    (for turn (range 0 12)
+    (for [turn (range 0 12)]
       (tick! (mut w))
       (println "turn {}: {} rabbits, {} foxes" turn (count-kind w false) (count-kind w true)))
-    (for (ref line) (field w log) (println "  {}" line))
-    (for (ref h) (Pool::handles (field w creatures))
+    (for [(ref line) (field w log)] (println "  {}" line))
+    (for [(ref h) (Pool::handles (field w creatures))]
       (let [c (Pool::at (field w creatures) h)]
         (when (fox? c)
           (println "{} ate {} rabbits" (.name c) (Vec::len (field c eaten)))))))

@@ -67,21 +67,21 @@
     (case (j/kind a)
       j/StringValue
         (do
-          (for i (range (+ 1 (- (j/n a) (j/n b))))
+          (for [i (range (+ 1 (- (j/n a) (j/n b))))]
             (when (same-at? d a i b) (return-from :out true)))
           false)
       j/Object
         (do
-          (for i (range (j/n b))
+          (for [i (range (j/n b))]
             (let [at (j/lookup d a (j/key d b i))]
               (when (or (< at 0) (not (contains? d (j/child d a at) (j/child d b i))))
                 (return-from :out false))))
           true)
       j/Array
         (do
-          (for i (range (j/n b))
+          (for [i (range (j/n b))]
             (let [(mut found) false]
-              (for k (range (j/n a))
+              (for [k (range (j/n a))]
                 (when (contains? d (j/item d a k) (j/item d b i))
                   (set! found true)
                   (break)))
@@ -129,7 +129,7 @@
       (return-from :out (Err (Str::from "join separator must be a string"))))
     (unless (j/container? v) (return-from :out (Err (str-of "{} cannot be joined" (j/article v)))))
     (let [(mut out) (Str::new)]
-      (for i (range (j/n v))
+      (for [i (range (j/n v))]
         (when (> i 0) (j/append! d (mut out) sep))
         (let [x (j/child d v i)]
           (cond
@@ -144,7 +144,7 @@
     (unless (= (j/kind needle) j/Array)
       (return-from :out (= (j/compare d (j/item d v i) needle) 0)))
     (when (or (= (j/n needle) 0) (> (+ i (j/n needle)) (j/n v))) (return-from :out false))
-    (for k (range (j/n needle))
+    (for [k (range (j/n needle))]
       (unless (= (j/compare d (j/item d v (+ i k)) (j/item d needle k)) 0)
         (return-from :out false)))
     true))
@@ -216,9 +216,9 @@
         (j/joined a b (.at a))
         (let [base (len (.cells d))]
           (Vec::reserve! (mut (.cells d)) (+ (j/n a) (j/n b)))
-          (for i (range (j/n a))
+          (for [i (range (j/n a))]
             (let [v (j/item d a i)] (Vec::push! (mut (.cells d)) v)))
-          (for i (range (j/n b))
+          (for [i (range (j/n b))]
             (let [v (j/item d b i)] (Vec::push! (mut (.cells d)) v)))
           (j/joined a b base)))
     (and (= (< (.at a) 0) (< (.at b) 0)) (= (j/end a) (j/start b)))
@@ -231,11 +231,11 @@
 
 (defn merge! [(d (mut Doc)) (a Value) (b Value) (deep bool)] (-> Value)
   (let [(mut pairs) (j/object d)]
-    (for i (range (j/n a))
+    (for [i (range (j/n a))]
       (let [k (j/key d a i)
             v (j/child d a i)]
         (j/put! (mut d) (mut pairs) k v)))
-    (for i (range (j/n b))
+    (for [i (range (j/n b))]
       (let [k (j/key d b i)
             v (j/child d b i)
             old (if (and deep (= (j/kind v) j/Object)) (j/field-of d a k) (j/nil))
@@ -245,10 +245,10 @@
 
 (defn remove-values! [(d (mut Doc)) (a Value) (b Value)] (-> Value)
   (let [base (j/begin d)]
-    (for i (range (j/n a))
+    (for [i (range (j/n a))]
       (let [v (j/item d a i)
             (mut found) false]
-        (for k (range (j/n b))
+        (for [k (range (j/n b))]
           (when (= (j/compare d v (j/item d b k)) 0) (set! found true) (break)))
         (unless found (j/push! (mut d) v))))
     (j/finish! (mut d) j/Array base)))
@@ -262,7 +262,7 @@
       (> n (/ 2147483647 (j/n a))) (Err (Str::from "Repeat string result too long"))
       :else
       (let [(mut result) (Str::with-capacity (* n (j/n a)))]
-        (for i (range n) (j/append! d (mut result) a))
+        (for [i (range n)] (j/append! d (mut result) a))
         (Ok (j/string! (mut d) result))))))
 
 (defn arithmetic! [(d (mut Doc)) (op i64) (a Value) (b Value)] (-> (Result Value Str))
@@ -388,7 +388,7 @@
     (unless (j/container? v)
       (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
     (let [(mut object) (j/object-room! (mut d) (j/n v))]
-      (for i (range (j/n v))
+      (for [i (range (j/n v))]
         (let [entry (j/child d v i)]
           (unless (= (j/kind entry) j/Object)
             (j/trim! (mut (.scratch d)) (.lo object))
@@ -415,7 +415,7 @@
           order (if sorted (j/key-order d v) (Vec::new [i64]))
           key-name (if (= op q/Entries) (j/literal! (mut d) "key") (j/nil))
           val-name (if (= op q/Entries) (j/literal! (mut d) "value") (j/nil))]
-      (for i (range (j/n v))
+      (for [i (range (j/n v))]
         (let [k (if sorted (get order i) i)
               name (if array (j/integer i) (j/key d v k))]
           (if (= op q/Entries)
@@ -435,14 +435,14 @@
       (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
     (let [(mut columns) 0
           base (j/begin d)]
-      (for i (range (j/n v))
+      (for [i (range (j/n v))]
         (let [row (j/item d v i)]
           (unless (= (j/kind row) j/Array)
             (return-from :out (Err (str-of "Cannot iterate over {}" (j/article row)))))
           (when (> (j/n row) columns) (set! columns (j/n row)))))
-      (for col (range columns)
+      (for [col (range columns)]
         (let [start (j/begin d)]
-          (for i (range (j/n v))
+          (for [i (range (j/n v))]
             (let [cell (j/at d (j/item d v i) col)] (j/push! (mut d) cell)))
           (let [items (j/finish! (mut d) j/Array start)] (j/push! (mut d) items))))
       (Ok (j/finish! (mut d) j/Array base)))))
@@ -453,7 +453,7 @@
       (when (= (j/n v) 0) (return-from :out (j/nil)))
       (let [maximum (or (= op q/Max) (= op q/MaxBy))
             (mut best) 0]
-        (for i (range 1 (len keys))
+        (for [i (range 1 (len keys))]
           (let [diff (j/key-ordering d (get keys i) (get keys best))]
             (when (if maximum (>= diff 0) (< diff 0)) (set! best i))))
         (return-from :out (j/item d v best))))
@@ -472,7 +472,7 @@
                   (set! i (+ i 1)))
                 (if (= op q/GroupBy)
                     (let [lo (j/begin d)]
-                      (for k (range start i)
+                      (for [k (range start i)]
                         (let [item (j/item d v (get indices k))] (j/push! (mut d) item)))
                       (let [group (j/finish! (mut d) j/Array lo)] (j/push! (mut d) group)))
                     (j/push! (mut d) x))))))
@@ -484,7 +484,7 @@
       (unless (j/container? v)
         (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
       (let [(mut acc) (j/nil)]
-        (for i (range (j/n v))
+        (for [i (range (j/n v))]
           (let [item (j/child d v i)]
             (match (binary! (mut d) q/Plus acc item)
               (Ok [sum] (set! acc sum))
@@ -496,18 +496,18 @@
       (unless (= (j/kind v) j/Array)
         (return-from :out (Err (str-of "Cannot index {} with a number" (j/article v)))))
       (let [base (j/begin d)]
-        (for i (range (j/n v))
+        (for [i (range (j/n v))]
           (let [x (j/item d v (- (j/n v) i 1))] (j/push! (mut d) x)))
         (return-from :out (Ok (j/finish! (mut d) j/Array base)))))
     (unless (= (j/kind v) j/Array)
       (return-from :out (Err (str-of "Cannot iterate over {}" (j/article v)))))
     (let [(mut keys) (Vec::new [Value])]
       (Vec::reserve! (mut keys) (j/n v))
-      (for i (range (j/n v)) (Vec::push! (mut keys) (j/sort-key d (j/item d v i))))
+      (for [i (range (j/n v))] (Vec::push! (mut keys) (j/sort-key d (j/item d v i))))
       (Ok (sorted! (mut d) v keys op)))))
 
 (defn flatten-inner! [(d (mut Doc)) (v Value) (depth i64)] (-> void)
-  (for i (range (j/n v))
+  (for [i (range (j/n v))]
     (let [item (j/child d v i)]
       (if (and (> depth 0) (= (j/kind item) j/Array))
           (flatten-inner! (mut d) item (- depth 1))
@@ -561,7 +561,7 @@
       (unless (= (j/kind v) j/Array)
         (return-from :out (Err (str-of "{} cannot be imploded" (j/article v)))))
       (let [(mut out) (Str::new)]
-        (for i (range (j/n v))
+        (for [i (range (j/n v))]
           (let [x (j/item d v i)]
             (unless (j/numeric? x)
               (return-from :out (Err (str-of "implode needs numbers, not {}" (j/article x)))))
@@ -592,7 +592,7 @@
         :else
         (let [lower (= op q/Downcase)
               (mut out) (Str::with-capacity (j/n v))]
-          (for i (range start end)
+          (for [i (range start end)]
             (let [b (Str::byte (j/text d v) i)]
               (Str::push! (mut out)
                           (cond

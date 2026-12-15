@@ -3,7 +3,7 @@
 (import "safe.vec" :use [Vec SliceMut Halves])
 (defn main [] (-> i64)
   (let [(mut v) (Vec::new [i64])]
-    (for i (range 0 4) (Vec::push! (mut v) i))
+    (for [i (range 0 4)] (Vec::push! (mut v) i))
     (let [(mut all) (Vec::slice-mut (mut v) 0 4)
           (mut h) (SliceMut::split (mut all) 2)]
       (set! (SliceMut::at-mut (mut all) 0) 9)

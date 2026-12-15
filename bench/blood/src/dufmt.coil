@@ -16,7 +16,7 @@
   (put! (mut out) (str-of "{}" n)))
 
 (defn indent! [(out (mut Str)) (amount i64)] (-> void)
-  (for i (range 0 amount) (Str::push! (mut out) 32))
+  (for [i (range 0 amount)] (Str::push! (mut out) 32))
   0)
 
 (defn padded! [(out (mut Str)) (s (ref Str)) (width i64)] (-> void)
@@ -105,6 +105,6 @@
   (when bar
     (Str::push! (mut out) 91)
     (let [fraction (ratio n total 96)]
-      (for i (range 0 12) (cell! (mut out) (- fraction (* i 8)))))
+      (for [i (range 0 12)] (cell! (mut out) (- fraction (* i 8)))))
     (Str::push-text! (mut out) "]  "))
   0)

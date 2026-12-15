@@ -47,7 +47,7 @@
 ;;; each label on one line. JSON retains the original text.
 (defn one-line! [(out (mut StringBuilder)) (s String)] (-> void)
   (unsafe
-    (for [i 0 (len s)]
+    (for [i (range 0 (len s))]
       (let [b (get s i)]
         (push! (mut out) (if (< b (: 32 u8)) (: 32 u8) b))))))
 
@@ -64,7 +64,7 @@
     (let [(mut out) (StringBuilder::from (meta/expansion-allocator) "")]
       (one-line! (mut out) (.message d))
       (format! (mut out) " [{}]" (.code d))
-      (for label (iter (.related d))
+      (for [label (iter (.related d))]
         (let [node (.node label)]
           (push-str! (mut out) "\n  = note: ")
           (one-line! (mut out) (.message label))
@@ -81,7 +81,7 @@
 (defn quoted! [(out (mut StringBuilder)) (s String)] (-> void)
   (unsafe
     (push-str! (mut out) "\"")
-    (for [i 0 (len s)]
+    (for [i (range 0 (len s))]
       (let [b (get s i)
             n (cast i64 b)]
         (cond (or (= n 34) (= n 92))
@@ -104,7 +104,7 @@
         (push-str! (mut out) "{\"file\":")
         (quoted! (mut out) (p/code-file node))
         (format! (mut out) ",\"line\":{},\"column\":{}" line column)
-        (for [i 0 (len source)]
+        (for [i (range 0 (len source))]
           (if (= (get source i) #\newline)
               (do (set! line (+ line 1)) (set! column 1))
               (set! column (+ column 1))))
@@ -121,7 +121,7 @@
     (push-str! (mut out) ",\"label\":")
     (quoted! (mut out) (.primary d))
     (push-str! (mut out) ",\"related\":[")
-    (for [i 0 (len (.related d))]
+    (for [i (range 0 (len (.related d)))]
       (let [label (get (.related d) i)]
         (when (> i 0) (push-str! (mut out) ","))
         (push-str! (mut out) "{\"role\":")
@@ -134,7 +134,7 @@
     (push-str! (mut out) "],\"help\":")
     (quoted! (mut out) (.help d))
     (push-str! (mut out) ",\"details\":{")
-    (for [i 0 (len (.details d))]
+    (for [i (range 0 (len (.details d)))]
       (let [item (get (.details d) i)]
         (when (> i 0) (push-str! (mut out) ","))
         (quoted! (mut out) (.key item))
@@ -158,7 +158,7 @@
     (push! (mut out) `(code ~(.code d)))
     (when (> (len (.primary d)) 0)
       (push! (mut out) `(primary ~(flat (.primary d)))))
-    (for label (iter (.related d))
+    (for [label (iter (.related d))]
       (push! (mut out) `(label ~(.node label) ~(flat (.message label)))))
     (when (> (len (.help d)) 0)
       (push! (mut out) `(help ~(flat (.help d)))))

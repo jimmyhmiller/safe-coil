@@ -11,7 +11,7 @@
 ;;; just one rounded operation. Both 10^22 and the integers through 2^53 fit.
 (defn small [(n i64) (exponent i64)] (-> f64)
   (let [(mut p) 1.0]
-    (for i (range 0 (if (< exponent 0) (- exponent) exponent))
+    (for [i (range 0 (if (< exponent 0) (- exponent) exponent))]
       (set! p (* p 10.0)))
     (if (< exponent 0) (/ (cast f64 n) p) (* (cast f64 n) p))))
 
@@ -21,7 +21,7 @@
 
 (defn multiply! [(digits (mut (Vec i64))) (factor i64) (addend i64)] (-> void)
   (let [(mut carry) addend]
-    (for i (range 0 (len digits))
+    (for [i (range 0 (len digits))]
       (let [x (+ (* (get digits i) factor) carry)]
         (set! (mut digits) i (% x base))
         (set! carry (/ x base))))
@@ -31,9 +31,9 @@
   (let [batch (if (= radix 10) 9 30)
         step (if (= radix 10) 1000000000 base)
         (mut n) 1]
-    (for i (range 0 (/ places batch))
+    (for [i (range 0 (/ places batch))]
       (multiply! (mut digits) step 0))
-    (for i (range 0 (% places batch))
+    (for [i (range 0 (% places batch))]
       (set! n (* n radix)))
     (unless (= n 1) (multiply! (mut digits) n 0))))
 
@@ -58,7 +58,7 @@
 
 (defn subtract! [(a (mut (Vec i64))) (b (ref (Vec i64)))] (-> void)
   (let [(mut carry) 0]
-    (for i (range 0 (len a))
+    (for [i (range 0 (len a))]
       (let [d (- (get a i) (if (< i (len b)) (get b i) 0) carry)]
         (set! (mut a) i (if (< d 0) (+ d base) d))
         (set! carry (if (< d 0) 1 0))))
@@ -75,8 +75,8 @@
       (set! x (/ x 4294967296.0))
       (set! e (+ e 32)))
     (if (> e 0)
-        (for i (range 0 e) (set! x (* x 2.0)))
-        (for i (range 0 (- e)) (set! x (* x 0.5))))
+        (for [i (range 0 e)] (set! x (* x 2.0)))
+        (for [i (range 0 (- e))] (set! x (* x 0.5))))
     x))
 
 ;;; Normalize the ratio, take as many bits as a normal or subnormal value
@@ -93,7 +93,7 @@
         (when (> e 1023) (return-from :out (/ 1.0 0.0)))
         (let [places (if (< e -1022) (+ e 1074) 52)
               (mut q) 0]
-          (for i (range 0 (+ places 1))
+          (for [i (range 0 (+ places 1))]
             (set! q (* q 2))
             (when (>= (compare a b) 0)
               (set! q (+ q 1))
@@ -120,7 +120,7 @@
           (mut factor) 1
           (mut sticky) false]
       (Vec::push! (mut b) 1)
-      (for i (range start stop)
+      (for [i (range start stop)]
         (let [c (Str::byte s i)]
           (when (and (>= c 48) (<= c 57) (or (> kept 0) (!= c 48)))
             (if (= kept 800)

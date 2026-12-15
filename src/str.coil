@@ -44,13 +44,13 @@
   ;;; Add a copy of TEXT at the end.
   (push-text! [(s (mut (StrIn A))) (text (slice u8))] (-> void)
     (StrIn::reserve! (mut s) (unsafe (len text)))
-    (for i (range 0 (unsafe (len text)))
+    (for [i (range 0 (unsafe (len text)))]
       (StrIn::push! (mut s) (unsafe (get text i)))))
 
   ;;; Add a copy of MORE at the end.
   (append! [(s (mut (StrIn A))) (more (ref (StrIn A)))] (-> void)
     (StrIn::reserve! (mut s) (StrIn::len more))
-    (for i (range 0 (StrIn::len more))
+    (for [i (range 0 (StrIn::len more))]
       (StrIn::push! (mut s) (StrIn::byte more i))))
 
   ;;; The bytes from FROM up to TO, lent shared. A range that is not inside the
@@ -61,7 +61,7 @@
   ;;; Add a copy of the bytes PART covers at the end.
   (push-slice! [(s (mut (StrIn A))) (part (ref (Slice u8)))] (-> void)
     (StrIn::reserve! (mut s) (Slice::len part))
-    (for i (range 0 (Slice::len part))
+    (for [i (range 0 (Slice::len part))]
       (StrIn::push! (mut s) (primitive/load (Slice::at part i)))))
 
   ;;; Add N in decimal at the end.
@@ -78,7 +78,7 @@
   (eq? [(a (ref (StrIn A))) (b (ref (StrIn A)))] (-> bool)
     (and (= (StrIn::len a) (StrIn::len b))
          (block :same
-           (for i (range 0 (StrIn::len a))
+           (for [i (range 0 (StrIn::len a))]
              (when (!= (StrIn::byte a i) (StrIn::byte b i)) (return-from :same false)))
            true)))
 
@@ -112,7 +112,7 @@
 (impl [(A Alloc)] Hash (StrIn A)
   (hash [(s (ref (StrIn A)))] (-> i64)
     (let [(mut h) (: 0xcbf29ce484222325 u64)]
-      (for i (range 0 (StrIn::len s))
+      (for [i (range 0 (StrIn::len s))]
         (set! h (primitive/imul (primitive/ixor h (primitive/cast u64 (StrIn::byte s i))) 1099511628211)))
       (primitive/cast i64 h))))
 
@@ -198,7 +198,7 @@
     (let [s (lend-mut [(StrIn A)] (primitive/cast (ptr (StrIn A)) ctx))
           bytes (primitive/cast (ptr u8) buf)]
       (StrIn::reserve! (mut s) n)
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (StrIn::push! (mut s) (load (primitive/index bytes i))))
       (Ok n))))
 
@@ -235,7 +235,7 @@
             start (if (or neg (and (> n 0) (= (Str::byte s 0) #\+))) 1 0)
             (mut v) 0]
         (when (= n start) (return-from :value fallback))
-        (for i (range start n)
+        (for [i (range start n)]
           (let [d (- (cast i64 (Str::byte s i)) 48)]
             (when (or (< d 0)
                       (> d 9)

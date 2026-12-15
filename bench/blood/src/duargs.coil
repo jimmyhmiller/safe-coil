@@ -128,7 +128,7 @@
   (block
     :done
       (let [(mut terminal) (and (io/is-tty? 0) (io/is-tty? 1))]
-        (for i (range 0 (Vec::len fields))
+        (for [i (range 0 (Vec::len fields))]
           (let [a (Vec::at fields i)
                 key (borrow (.opt a))
                 v (borrow (.value a))]
@@ -220,7 +220,7 @@
                    (= (Str::len (.target o)) 0)
                    (= (Vec::len (.roots o)) 1)))
         (when (.tty o)
-          (for i (range 0 (workers o))
+          (for [i (range 0 (workers o))]
             (Vec::push! (mut (.activity o)) (Mutex::new (Activity)))))
         (when (< (.top o) 0)
           (set! (.top o)

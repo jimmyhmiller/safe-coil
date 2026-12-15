@@ -444,7 +444,7 @@
     (cond
       (< n 0)
       (unless (= (Str::byte (Str::from name) 0) 95)
-        (for i (range lo (+ hi 1))
+        (for [i (range lo (+ hi 1))]
           (Vec::push! (mut (.names r)) (str-of "{}/{}" name i))))
       (and (< (.op r) 0) (>= n lo) (<= n hi) (mem/eq? (.query r) name)) (set! (.op r) op)
       :else 0)))
@@ -886,7 +886,7 @@
 (defn list-builtins! [(p (mut Parser))] (-> i64)
   (let [table (registry (Str::new) -1)
         base (j/begin (.doc p))]
-    (for i (range (len (.names table)))
+    (for [i (range (len (.names table)))]
       (let [name (j/string! (mut (.doc p)) (Vec::at (.names table) i))]
         (j/push! (mut (.doc p)) name)))
     (let [result (j/finish! (mut (.doc p)) j/Array base)]
@@ -897,7 +897,7 @@
   (when (= (j/kind (.environment p)) j/Missing)
     (let [entries (sys/environment)
           (mut obj) (j/object-room! (mut (.doc p)) (len entries))]
-      (for i (range (len entries))
+      (for [i (range (len entries))]
         (let [entry (Vec::at entries i)
               end (Str::len entry)
               eq (mem/find-byte entry 0 end 61)]
@@ -917,7 +917,7 @@
         file-key (j/literal! (mut (.doc p)) "file")
         line-key (j/literal! (mut (.doc p)) "line")
         base (j/begin (.doc p))]
-    (for i (range position)
+    (for [i (range position)]
       (when (= (Str::byte (.source p) i) 10) (set! line (+ line 1))))
     (j/push! (mut (.doc p)) file-key)
     (j/push! (mut (.doc p)) file)
@@ -942,7 +942,7 @@
 
 (defn links! [(p (mut Parser)) (items (ref (Vec i64)))] (-> i64)
   (let [lo (len (.links (.code p)))]
-    (for i (range (len items)) (Vec::push! (mut (.links (.code p))) (get items i)))
+    (for [i (range (len items))] (Vec::push! (mut (.links (.code p))) (get items i)))
     lo))
 
 ;;; Relational operators compose existing generators. Lower them once
@@ -1161,7 +1161,7 @@
 ;;; the initial accumulator independent of the new variables.
 (defn capture! [(p (mut Parser)) (names (mut (Vec Value))) (name Value)] (-> i64)
   (block :out
-    (for i (range (len names))
+    (for [i (range (len names))]
       (when (j/equal-text? (.doc p) (get names i) name)
         (return-from :out (make! (mut p) Variable i -1 -1))))
     (let [i (len names)]
@@ -1213,7 +1213,7 @@
 
 (defn introduce! [(p (mut Parser)) (id i64) (names (ref (Vec Value)))] (-> void)
   (set! (.slot (Vec::at-mut (mut (.nodes (.code p))) id)) (.next-slot p))
-  (for i (range (len names)) (bind! (mut p) (get names i) Variable)))
+  (for [i (range (len names))] (bind! (mut p) (get names i) Variable)))
 
 (defn label! [(p (mut Parser)) (comma bool)] (-> i64)
   (expect! (mut p) 36 "expected label name")
@@ -1465,9 +1465,9 @@
     (when (>= count 16)
       (let [start (len (.links code))]
         (Vec::reserve! (mut (.links code)) count)
-        (for k (range count) (Vec::push! (mut (.links code)) 0))
+        (for [k (range count)] (Vec::push! (mut (.links code)) 0))
         (set! i id)
-        (for k (range 1 count)
+        (for [k (range 1 count)]
           (let [part (node code i)]
             (set! (mut (.links code)) (- (+ start count) k) (.b part))
             (set! i (.a part))))
@@ -1479,12 +1479,12 @@
   (when (>= (len (.nodes code)) 16)
     (let [(mut inner) (Vec::new [bool])]
       (Vec::reserve! (mut inner) (len (.nodes code)))
-      (for i (range (len (.nodes code)))
+      (for [i (range (len (.nodes code)))]
         (Vec::push! (mut inner) false)
         (let [n (node code i)]
           (when (and (series? (.op n)) (= (.op (node code (.a n))) (.op n)))
             (set! (mut inner) (.a n) true))))
-      (for i (range (len inner))
+      (for [i (range (len inner))]
         (when (and (not (get inner i)) (series? (.op (node code i))))
           (series! (mut code) i))))))
 
@@ -1573,7 +1573,7 @@
                   (bind-constant! (mut p) prefix value)
                   (bind-constant! (mut p) long value))
                 (let [library (Vec::at (.libraries p) index)]
-                  (for i (range (len (.exports library)))
+                  (for [i (range (len (.exports library)))]
                     (let [item (get (.exports library) i)
                           key (lib/qualified! (mut (.doc p)) prefix (.name item))]
                       (Vec::push! (mut (.names p))
@@ -1604,7 +1604,7 @@
         path (j/string! (mut (.doc p)) (.. (Vec::at (.libraries p) index) file path))
         (mut deps) (Vec::new [Value])
         (mut defs) (Vec::new [Value])]
-    (for i (range (.globals p)) (Vec::push! (mut (.names p)) (get outer i)))
+    (for [i (range (.globals p))] (Vec::push! (mut (.names p)) (get outer i)))
     (set! (.filename p) path)
     (set! (.pos p) (t/bom (.source p)))
     (next! (mut p))
@@ -1639,7 +1639,7 @@
            (set! (.problem p) reason)
            (return-from :out (reject! (mut p) "invalid module path")))
       (Ok [files]
-          (for i (range (len files))
+          (for [i (range (len files))]
             (let [file (Vec::at files i)
                   cached (lib/cached (.libraries p) file)]
               (when (>= cached 0)
@@ -1678,7 +1678,7 @@
     (let [(mut p) (parser (Str::new))
           name (j/extract d value)]
       (plain! (mut p) Identity)
-      (for i (range (len (.roots code)))
+      (for [i (range (len (.roots code)))]
         (Vec::push! (mut (.. p code roots)) (Str::copy (Vec::at (.roots code) i))))
       (let [index (load! (mut p) -1 name (j/missing) false 1)]
         (when (failed? p) (return-from :out (Err (Str::copy (.problem p)))))

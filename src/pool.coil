@@ -49,7 +49,7 @@
         (when (< at 0)
           (when (= (.used pool) (len (.slots pool)))
             (let [bigger (room [T] (* 2 (len (.slots pool))))]
-              (for i (range 0 (.used pool))
+              (for [i (range 0 (.used pool))]
                 (store! (slot-at bigger i) (take! [(Slot T)] (slot-at (.slots pool) i))))
               (alloc/free (alloc/malloc-allocator) (.slots pool))
               (set! (.slots pool) bigger)))
@@ -86,7 +86,7 @@
   (handles [(pool (ref (Pool T)))] (-> (Vec (Handle T)))
     (unsafe
       (let [(mut out) (Vec::new [(Handle T)])]
-        (for i (range 0 (.used pool))
+        (for [i (range 0 (.used pool))]
           (let [slot (slot-at (.slots pool) i)]
             (when (load (field slot full))
               (Vec::push! (mut out) (Handle :slot i :generation (load (field slot generation)))))))
@@ -103,7 +103,7 @@
 (impl [(T Droppable)] Drop (Pool T)
   (drop [(self (mut (Pool T)))] (-> void)
     (unsafe
-      (for i (range 0 (.used self))
+      (for [i (range 0 (.used self))]
         (let [slot (slot-at (.slots self) i)]
           (when (load (field slot full))
             (let [value (take! [T] (field slot value))] 0))))

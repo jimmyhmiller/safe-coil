@@ -26,7 +26,7 @@
 
 (defn transfer! [(T Droppable)] [(dest (mut (Vec T))) (src (mut (Vec T))) (n i64)] (-> void)
   (Vec::reserve! (mut dest) n)
-  (for i (range 0 n)
+  (for [i (range 0 n)]
     (match (Vec::pop! (mut src))
       (Some [v] (Vec::push! (mut dest) v))
       (None [] (panic "directory queue underflow"))))
@@ -96,7 +96,7 @@
       ; Reverse only the children just discovered, above pending uncles.
       (when (and (= (.count jobs) 1) (>= (.before local) 0))
         (let [base (.before local)]
-          (for i (range 0 (/ (- n base) 2))
+          (for [i (range 0 (/ (- n base) 2))]
             (Vec::swap! (mut (.stack local)) (+ base i) (- (- n 1) i)))))
       (if (cond
             (= n 0) (Jobs::refill! jobs (mut local))

@@ -15,7 +15,7 @@
     (set! n (+ n (case n 5 1 6 2 0)))
     (assert (> n 0))
     (while (< n 10) (set! n (+ n 1)))
-    (for i (range 0 3) (when (= i 1) (continue)) (set! n (+ n i)))
+    (for [i (range 0 3)] (when (= i 1) (continue)) (set! n (+ n i)))
     (cond (> n 100) (unreachable) :else 0)
     (match (chain 8) (Ok [v] (set! n (+ n v))) (Err [e] (set! n e)))
     (block :out (when (> n 3) (return-from :out n)) 0)))
