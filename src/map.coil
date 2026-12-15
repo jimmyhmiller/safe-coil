@@ -1,6 +1,7 @@
 ;;; A table from keys to values that owns both.
 (module safe.map)
 (export Map each-entry)
+(import "safe.diagnostic" :as diag)
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "safe.core" :use [unsafe outside? lend lend-mut stop Droppable])
@@ -210,7 +211,7 @@
     (unsafe
       (let [(mut m) m]
         (unless (= (.count m) 0)
-          (panic "safe: a table of linear values was ended still holding some"))
+          (panic "safe: cannot drop a map that still holds linear values. Remove and consume each entry first"))
         (alloc/free (alloc/malloc-allocator) (.entries m))
         (forget m)
         0))))
@@ -220,12 +221,15 @@
 ;;; value. TABLE names a place; it is lent for the whole of each turn, so BODY
 ;;; cannot add to it or take from it.
 (defn each-entry [(binding Code) & (body Code)] (-> Code)
-  (unless (and (primitive/code-vector? binding) (= (len binding) 3))
-    (primitive/error "each-entry: expected (each-entry [key value table] body…)"))
-  (let [table (get binding 2)]
-    `(let [(mut cursor) (Map::first ~table)]
-       (while (>= cursor 0)
-         (let [~(get binding 0) (Map::key-at ~table cursor)
-               ~(get binding 1) (Map::value-at ~table cursor)]
-           ~@body)
-         (set! cursor (Map::next ~table cursor))))))
+  (block :expand
+    (unless (and (primitive/code-vector? binding) (= (len binding) 3))
+      (return-from :expand
+        (diag/refuse! binding "S0712" "`each-entry` expects a key, value, and table in its binding vector"
+                      "write `(each-entry [key value table] body …)`")))
+    (let [table (get binding 2)]
+      `(let [(mut cursor) (Map::first ~table)]
+         (while (>= cursor 0)
+           (let [~(get binding 0) (Map::key-at ~table cursor)
+                 ~(get binding 1) (Map::value-at ~table cursor)]
+             ~@body)
+           (set! cursor (Map::next ~table cursor)))))))

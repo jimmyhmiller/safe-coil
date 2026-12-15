@@ -98,7 +98,7 @@
     (let [filled (field (.cell local) filled)]
       (cond (= (load filled) 2) false
             (= (load filled) 1)
-              (panic "safe: a thread-local's first value reads the thread-local itself")
+              (panic "safe: cannot read a thread-local value from its own initializer")
             :else (do (store! filled 1) true)))))
 
 (defn fill! [T] [(local (Local T)) (value T)] (-> void)
@@ -121,7 +121,7 @@
   (unsafe
     (let [borrowers (field (.cell local) borrowers)]
       (when (< (load borrowers) 0)
-        (panic "safe: a thread-local was read while it is lent exclusively"))
+        (panic "safe: cannot read this thread-local value while a `with-local` block holds it"))
       (store! borrowers (+ (load borrowers) 1))
       (Shared :cell (.cell local)))))
 
@@ -130,7 +130,7 @@
   (unsafe
     (let [borrowers (field (.cell local) borrowers)]
       (when (!= (load borrowers) 0)
-        (panic "safe: a thread-local was lent exclusively while it is lent"))
+        (panic "safe: cannot enter `with-local` while this thread-local value is already borrowed. End the earlier block first"))
       (store! borrowers -1)
       (Exclusive :cell (.cell local)))))
 

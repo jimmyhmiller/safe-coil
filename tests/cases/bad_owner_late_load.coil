@@ -1,5 +1,5 @@
 ;;; The result is a number, but the let gives its consumer a reference.
-;; expect-safe: a reference to `owner` would outlive it
+;; expect-safe: S0010 `owner`
 (module case.bad-owner-late-load)
 (import "safe.box" :use [Box])
 (defn main [] (-> i64)

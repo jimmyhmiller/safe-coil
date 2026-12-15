@@ -15,7 +15,10 @@ fails without giving a verdict, or a model-approved hand case fails to reach
 the checker. COIL names the compiler to use when it is not
 the `coil` on PATH.
 """
-import concurrent.futures, os, subprocess, sys
+import concurrent.futures, os, re, subprocess, sys
+
+# A Safe Coil error's first line (tests/diagnostics.py says the two forms).
+SAFE_ERROR = re.compile(r"^error(\[S[0-9]{4}\]: .*|: .* \[S[0-9]{4}\])$")
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 out = os.environ.get("SAFE_DIFF_OUT", os.path.join(root, "build", "diff"))
@@ -31,14 +34,15 @@ def coil(name):
     text = r.stdout + r.stderr
     if r.returncode == 0:
         return name, "accept", ""
-    errors = [l for l in text.splitlines() if l.startswith("error:")]
+    errors = [l for l in text.splitlines() if l.startswith(("error:", "error["))]
     # Only a normal diagnostic is a refusal. A panic can happen even after
     # the compiler has reported a type error.
     if r.returncode != 1 or not errors:
         reason = text.strip().partition("\n")[0]
         return name, "failure", f"exit {r.returncode} {reason[:200]}"
-    if any(l.startswith("error: safe:") for l in errors):
-        return name, "reject", next(l for l in errors if l.startswith("error: safe:"))
+    safe = [l for l in errors if SAFE_ERROR.match(l)]
+    if safe:
+        return name, "reject", safe[0]
     return name, "compiler", errors[0]
 
 model, skipped = {}, {}

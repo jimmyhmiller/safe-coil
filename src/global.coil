@@ -44,7 +44,7 @@
           (mut seen) (atomic/read borrowers)]
       (while (block :retry
                (when (< seen 0)
-                 (panic "safe: a global was read while it is lent exclusively"))
+                 (panic "safe: cannot read this global while a `with-mut` block holds it"))
                (let [was (atomic/cas borrowers seen (+ seen 1))]
                  (if (= was seen)
                      false
@@ -56,7 +56,7 @@
 (defn claim [T] [(g (Global T))] (-> (Exclusive T))
   (unsafe
     (when (!= (atomic/cas (field (.cell g) borrowers) 0 -1) 0)
-      (panic "safe: a global was lent exclusively while it is lent"))
+      (panic "safe: cannot enter `with-mut` while this global is already borrowed. End the earlier `with-ref` or `with-mut` block first"))
     (Exclusive :cell (.cell g))))
 
 (impl [T] (Shared T)

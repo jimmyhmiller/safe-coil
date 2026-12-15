@@ -1,6 +1,6 @@
 (module case.bad-buffered-read)
 
-;; expect-safe: this is lent exclusively while it is lent
+;; expect-safe: S0001 `pending`
 (import "safe.str" :use [Str])
 (import "safe.io" :as io)
 

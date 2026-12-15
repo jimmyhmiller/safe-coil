@@ -12,5 +12,5 @@
 
 ;; Moving the first field leaves the second obligation in the wrapper.
 (defstruct Both [T] [(left T) (right T)])
-;; expect-safe: a linear `(case.bad-linear-partly-taken.Both T)` is dropped here
+;; expect-safe: S0601 `(Both T)`
 (defn first-only [T] [(w (Both T))] (-> T) (.left w))

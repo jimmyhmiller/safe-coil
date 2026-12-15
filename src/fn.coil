@@ -31,6 +31,7 @@
 ;;; lambda's type once the compiler knows the types of what it captures.
 (module safe.fn)
 (export deffn lambda lambda-own lambda-once place-of place-of-mut at at-mut Cap CapMut)
+(import "safe.diagnostic" :as diag)
 (import "coil.primitive" :as primitive)
 (import "coil.phase" :as phase)
 (import "coil.meta" :as meta)
@@ -103,6 +104,10 @@
 
 ;;; `(deffn NAME [T…] [PARAM-TYPE…] RESULT)`, or `(deffn NAME [PARAM-TYPE…] RESULT)`.
 (defn deffn [(name Code) (a Code) (b Code) & (rest Code)] (-> Code)
+  (unless (and (primitive/code-sym? name) (primitive/code-vector? a)
+               (or (= (len rest) 0) (and (= (len rest) 1) (primitive/code-vector? b))))
+    (diag/abort! (primitive/code-call-site) "S0701" "invalid `deffn` declaration"
+                 "write `(deffn Name [ParamType …] Result)` or add a type parameter vector after the name"))
   (let [; `(deffn NAME [] [PARAM…] RESULT)` names no type parameter either
         empty-tps (and (> (len rest) 0) (= (len a) 0))
         a (if empty-tps b a)
@@ -123,12 +128,14 @@
         own-free (name+ name "-own--free")
         once-name (name+ name "-once")
         f-type (primitive/fresh-identifier "F")]
-    (unless (primitive/code-vector? params)
-      (primitive/error "deffn: expected (deffn NAME [T…] [PARAM-TYPE…] RESULT)"))
+    (when (primitive/code-vector? result)
+      (diag/abort! result "S0726" "missing closure result type after the parameter vector"
+                   "add the result type, for example `i64` or `void`"))
     ;; as in Hylo, a closure gives back a value, never a reference into what it captured
     (when (and (primitive/code-list? result) (> (len result) 0)
                (or (primitive/code-eq (get result 0) `ref) (primitive/code-eq (get result 0) `mut)))
-      (primitive/error "deffn: a closure returns a value, not a reference"))
+      (diag/abort! result "S0702" "a closure cannot return a reference"
+                   "declare an owned result type and return a value that can outlive the closure"))
     (for i (range 0 (len params))
       (let [x (primitive/fresh-identifier "x")
             t (get params i)]
@@ -227,36 +234,48 @@
 ;;; for an owning closure `(owned x)`, the value moved in. `closure-site` is defined nowhere:
 ;;; the transform replaces every one.
 (defn closure-marker [(type Code) (captures Code) (params Code) (body Code) (own bool) (once bool)] (-> Code)
-  (unless (and (primitive/code-vector? captures) (primitive/code-vector? params))
-    (primitive/error "lambda: expected (lambda TYPE [CAPTURE…] [PARAM…] BODY…)"))
-  (let [head (type-head type)
-        witness (if (primitive/code-list? type)
-                    `(~(name+ head "-view") ~@(primitive/code-slice type 1 (len type)))
-                    (name+ head "-view"))
-        (mut values) (primitive/code-list-new)
-        (mut names) (primitive/code-list-new)]
-    (for c (iter captures)
-      (if own
-          ;; NAME, moved in; or (NAME VALUE)
-          (cond (primitive/code-sym? c)
-                  (do (push! (mut values) `(owned ~c)) (push! (mut names) c))
-                (and (primitive/code-list? c) (= (len c) 2) (primitive/code-sym? (get c 0)))
-                  (do (push! (mut values) `(owned ~(get c 1))) (push! (mut names) (get c 0)))
-                :else (primitive/error "lambda-own: a capture is NAME or (NAME VALUE), moved into the closure"))
-          ;; (ref NAME), (mut NAME), or (NAME (ref PLACE)), (NAME (mut PLACE))
-          (let [named (and (primitive/code-list? c) (= (len c) 2) (primitive/code-sym? (get c 0))
-                           (primitive/code-list? (get c 1)))
-                borrow (if named (get c 1) c)]
-            (unless (and (primitive/code-list? borrow) (= (len borrow) 2)
-                         (or (primitive/code-eq (get borrow 0) `ref) (primitive/code-eq (get borrow 0) `mut))
-                         (or named (primitive/code-sym? (get borrow 1))))
-              (primitive/error "lambda: a capture is (ref NAME), (mut NAME), (NAME (ref PLACE)) or (NAME (mut PLACE))"))
-            (let [place (get borrow 1)]
-              (push! (mut values) (if (primitive/code-eq (get borrow 0) `mut)
-                                      `(cap-mut (mut ~place))
-                                      `(cap ~place)))
-              (push! (mut names) (if named (get c 0) place))))))
-    `(closure-site [~witness] ~(cond once `once own `true :else `false) ~@values (fn [~@names ~@params] ~@body))))
+  (block :expand
+    (unless (or (primitive/code-sym? type)
+                (and (primitive/code-list? type) (> (len type) 0) (primitive/code-sym? (get type 0))))
+      (return-from :expand
+        (diag/refuse! type "S0727" "expected a closure type"
+                      "use the name declared by `deffn`, with type arguments if needed")))
+    (unless (and (primitive/code-vector? captures) (primitive/code-vector? params))
+      (return-from :expand
+        (diag/refuse! (if (primitive/code-vector? captures) params captures) "S0703" "expected capture and parameter vectors in this closure"
+                      "write `(lambda Type [captures …] [parameters …] body …)`, using `[]` for an empty vector")))
+    (let [head (type-head type)
+          witness (if (primitive/code-list? type)
+                      `(~(name+ head "-view") ~@(primitive/code-slice type 1 (len type)))
+                      (name+ head "-view"))
+          (mut values) (primitive/code-list-new)
+          (mut names) (primitive/code-list-new)]
+      (for c (iter captures)
+        (if own
+            ;; NAME, moved in; or (NAME VALUE)
+            (cond (primitive/code-sym? c)
+                    (do (push! (mut values) `(owned ~c)) (push! (mut names) c))
+                  (and (primitive/code-list? c) (= (len c) 2) (primitive/code-sym? (get c 0)))
+                    (do (push! (mut values) `(owned ~(get c 1))) (push! (mut names) (get c 0)))
+                  :else (return-from :expand
+                          (diag/refuse! c "S0704" "invalid capture in an owning closure"
+                                        "capture a variable by name, or write `(name value)` to move a value into the closure")))
+            ;; (ref NAME), (mut NAME), or (NAME (ref PLACE)), (NAME (mut PLACE))
+            (let [named (and (primitive/code-list? c) (= (len c) 2) (primitive/code-sym? (get c 0))
+                             (primitive/code-list? (get c 1)))
+                  borrow (if named (get c 1) c)]
+              (unless (and (primitive/code-list? borrow) (= (len borrow) 2)
+                           (or (primitive/code-eq (get borrow 0) `ref) (primitive/code-eq (get borrow 0) `mut))
+                           (or named (primitive/code-sym? (get borrow 1))))
+                (return-from :expand
+                  (diag/refuse! c "S0705" "a borrowed capture must specify how to borrow it"
+                                "use `(ref name)` or `(mut name)`, or name a place with `(name (ref place))` or `(name (mut place))`")))
+              (let [place (get borrow 1)]
+                (push! (mut values) (if (primitive/code-eq (get borrow 0) `mut)
+                                        `(cap-mut (mut ~place))
+                                        `(cap ~place)))
+                (push! (mut names) (if named (get c 0) place))))))
+      `(closure-site [~witness] ~(cond once `once own `true :else `false) ~@values (fn [~@names ~@params] ~@body)))))
 
 ;;; ---- the transform --------------------------------------------------------------
 
@@ -323,11 +342,35 @@
           (when (= (len next) (len found)) (break next))
           (set! found next))))))
 
-(defn type-of-or-fail [(node Code) (what String)] (-> Code)
+;;; In a transform, `error` names only the transform, not a place in the
+;;; program. Instead report D at SITE and put `(loop 0)` in place of the
+;;; closure F, as the closure type's erased view WITNESS, which implements
+;;; the closure's trait, so a call that requires the trait still checks.
+;;; The report is then the only error, and it fails the build. Without a
+;;; WITNESS, `()`, the stand-in is `never`.
+(defn refused [(f Code) (site Code) (witness Code) (d (ref diag/Diagnostic))] (-> Code)
+  (diag/report! site d)
+  (primitive/code-list-like f (if (primitive/code-list? witness)
+                                  (if (= (len witness) 0) `(loop 0) `(: (loop 0) ~witness))
+                                  `(: (loop 0) ~witness))))
+
+(defn capture-type [(node Code)] (-> (Option Code))
   (match (primitive/type-of node)
-    (primitive/TypeAnswer::TypeIs [t] t)
-    (_ (do (primitive/report node (text3 "lambda: the type of " what " is not known; a closure captures a place whose type the compiler has settled"))
-           `unknown))))
+    (primitive/TypeAnswer::TypeIs [t] (Some t))
+    (_ (None [Code]))))
+
+;;; The erased form declared by `deffn` stores a trampoline as its
+;;; second field. Check the shape before reflecting on that field.
+(defn trampoline-type [(witness Code)] (-> (Option Code))
+  (block :found
+    (when (match (primitive/code-type-shape witness)
+            (primitive/TypeShape::StructShape [] (>= (primitive/code-field-count witness) 2))
+            (_ false))
+      (let [t (primitive/code-field-type witness 1)]
+        (when (and (head-named? t "fnptr") (= (len t) 4)
+                   (primitive/code-vector? (get t 2)) (> (len (get t 2)) 0))
+          (return-from :found (Some t)))))
+    (None [Code])))
 
 ;; The transform's text: Coil's own string buffers, which take raw memory.
 (defn text3 [(a String) (b String) (c String)] (-> String)
@@ -346,126 +389,145 @@
 ;;; The lambda at the marker F, inside definitions whose type parameters are
 ;;; SCOPE, made a type of its own in MODULE. -> what replaces the marker.
 (defn make-lambda [(f Code) (scope Code) (module Code) (made (mut Made))] (-> Code)
-  (let [witness (get (get f 1) 0)
-        once (primitive/code-eq (get f 2) `once)
-        own (or once (primitive/code-eq (get f 2) `true))
-        code (get f (- (len f) 1))
-        values (primitive/code-slice f 3 (- (len f) 1))
-        n (len values)
-        binders (get code 1)
-        names (primitive/code-slice binders 0 n)
-        params (primitive/code-slice binders n (len binders))
-        body (primitive/code-slice code 2 (len code))
-        view-head (if (primitive/code-list? witness) (get witness 0) witness)
-        view-text (meta/source view-head)
-        trait-head (primitive/datum->syntax view-head
-                                            (primitive/code-symbol (sub view-text 0 (- (len view-text) 5))))
-        ; the closure's parameter and result types, from its erased form's
-        ; function pointer: `(fnptr CC [(ptr u8) PARAM…] RESULT)`
-        tramp-type (primitive/code-field-type witness 1)
-        ptypes (primitive/code-slice (get tramp-type 2) 1 (len (get tramp-type 2)))
-        result (get tramp-type 3)
-        (mut ctypes) (primitive/code-list-new)]
-    (when (!= (len params) (len ptypes))
-      (primitive/report f "lambda: the closure takes as many parameters as its type says"))
-    (for v (iter values)
-      (let [t (type-of-or-fail v "a capture")]
+  (block :made
+    (let [witness (get (get f 1) 0)
+          once (primitive/code-eq (get f 2) `once)
+          own (or once (primitive/code-eq (get f 2) `true))
+          code (get f (- (len f) 1))
+          values (primitive/code-slice f 3 (- (len f) 1))
+          n (len values)
+          binders (get code 1)
+          names (primitive/code-slice binders 0 n)
+          params (primitive/code-slice binders n (len binders))
+          body (primitive/code-slice code 2 (len code))
+          view-head (if (primitive/code-list? witness) (get witness 0) witness)
+          view-text (meta/source view-head)
+          trait-head (primitive/datum->syntax view-head
+                                              (primitive/code-symbol (sub view-text 0 (- (len view-text) 5))))
+          ; the closure's parameter and result types, from its erased form's
+          ; function pointer: `(fnptr CC [(ptr u8) PARAM…] RESULT)`
+          tramp-type (match (trampoline-type witness)
+                       (Some [t] t)
+                       (None []
+                         (return-from :made
+                           (refused f f `() (diag/problem "S0728"
+                                          (text3 "cannot find the closure signature for `" (meta/source trait-head) "`")
+                                          "declare the closure type with `deffn` or import it from its defining module")))))
+          ptypes (primitive/code-slice (get tramp-type 2) 1 (len (get tramp-type 2)))
+          result (get tramp-type 3)
+          (mut ctypes) (primitive/code-list-new)]
+      (when (!= (len params) (len ptypes))
+        (let [a (meta/expansion-allocator)
+              (mut d) (diag/problem "S0707"
+                                    (format a "closure type `{}` expects {} parameter{}, found {}"
+                                            (meta/source trait-head) (len ptypes)
+                                            (if (= (len ptypes) 1) "" "s") (len params))
+                                    "make the parameter vector match the signature declared by `deffn`")]
+          (diag/detail! (mut d) "expected" (int-text (len ptypes)))
+          (diag/detail! (mut d) "found" (int-text (len params)))
+          (return-from :made (refused f f witness d))))
+      (for v (iter values)
         ;; a borrowed capture is a `(Cap T)` or a `(CapMut T)`, an owned one the
         ;; value `(owned x)` moves in
-        (push! (mut ctypes) t)))
-    (let [ctypes `(~@ctypes)
-          name (primitive/datum->syntax (get module 0)
-                                        (primitive/code-symbol trait-head "--lambda" (int-text (.count made))))
-          decls (capture-parameters scope `(~ctypes ~ptypes ~result ~witness ~@body))
-          tps (let [(mut out) (primitive/code-list-new)]
-                (for p (iter decls) (push! (mut out) (parameter-name p)))
-                `(~@out))
-          self (if (> (len tps) 0) `(~name ~@tps) name)
-          sid (primitive/fresh-identifier "self")
-          (mut fields) (primitive/code-list-new)
-          (mut inits) (primitive/code-list-new)
-          lends-captures (and own (not once) (> n 0))
-          (mut capture-params) (primitive/code-list-new)
-          (mut capture-args) (primitive/code-list-new)
-          (mut binds) (primitive/code-list-new)
-          (mut run-params) (primitive/code-list-new)
-          (mut run-args) (primitive/code-list-new)]
-      ;; The language's own words in what is generated are spelled in the
-      ;; program's module, as the program would write them; what names this
-      ;; library (`Cap::get`, `View`) keeps the template's, which reaches it.
-      (let [k-mut (in-module module "mut") k-ptr (in-module module "ptr") k-field (in-module module "field") k-let (in-module module "let*") k-arrow (in-module module "->")
-            k-impl (in-module module "impl") k-defstruct (in-module module "defstruct") k-void (in-module module "void") k-drop-trait (in-module module "Drop")]
-      (for k (range 0 n)
-        (let [fld (primitive/code-symbol "c" (int-text k))
-              t (get ctypes k)
-              v (get values k)
-              excl (head-named? v "cap-mut")]
-          (push! (mut fields) `(~fld ~t))
-          (push! (mut inits) (primitive/code-symbol ":" fld))
-          (push! (mut inits) v)
-          ;; An owning closure lends its fields for the duration of the
-          ;; call. Use exclusive parameters so Coil checks that a capture
-          ;; moved out in the body is restored on every way out.
-          (let [member `(~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid)]
-            (if lends-captures
-                (do (push! (mut capture-params) `(~(get names k) (~k-mut ~t)))
-                    (push! (mut capture-args) `(~k-mut ~member)))
-                (do (push! (mut binds) (get names k))
-                    (push! (mut binds)
-                           (cond once member
-                                 excl `(CapMut::get-mut (~k-mut (~k-field ~sid ~fld)))
-                                 :else `(Cap::get (~k-field ~sid ~fld)))))))))
-      (for k (range 0 (len params))
-        (let [p (get params k) t (get ptypes k)]
-          (push! (mut run-params) `(~p ~t))
-          (push! (mut run-args) (if (head-named? t "mut") `(~k-mut ~p) p))))
-      (let [gid (primitive/fresh-identifier "g")
-            impl-tps (tparams decls)
-            type-args (tparams tps)
-            ;; What a transform gives back is never expanded again: core forms only.
-            helper (primitive/datum->syntax name (primitive/code-symbol name "--body"))
-            run-body (if lends-captures
-                         `(~helper ~@type-args ~@capture-args ~@run-args)
-                         `(~k-let [~@binds] ~@body))
-            run `(run :inline (Always) [(~sid (~k-ptr ~self)) ~@run-params] (~k-arrow ~result)
-                   ~run-body)
-            once-call `(call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
-                    (~k-let [(~k-mut ~gid) ~sid] (~(primitive/datum->syntax trait-head (primitive/code-symbol trait-head "::run")) (~k-mut ~gid) ~@run-args)))
-            drop-self (primitive/fresh-identifier "self")
-            (mut defs) (primitive/code-list-new)]
-        (push! (mut defs) `(~k-defstruct ~name ~@type-args [~@fields]))
-        (when lends-captures
-          (push! (mut defs) `(~(in-module module "defn*") ~helper :inline (Always) ~@impl-tps
-                               [~@capture-params ~@run-params] (~k-arrow ~result) ~@body)))
-        (unless own
-          (push! (mut defs) `(~k-impl ~@impl-tps View ~self))
-          (push! (mut defs) `(~k-impl ~@impl-tps QuietDrop ~self))
-          (push! (mut defs) `(~k-impl ~@impl-tps ~k-drop-trait ~self
-                               (~(in-module module "drop") [(~drop-self (~k-mut ~self))] (~k-arrow ~k-void) 0))))
-        (let [once-trait (primitive/datum->syntax trait-head (primitive/code-symbol trait-head "-once"))]
-          (if once
-              ;; called once: given itself, taken apart into what it captured
-              (push! (mut defs) `(~k-impl ~@impl-tps ~once-trait ~self
-                                   (call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
-                                     (~k-let [~@binds] ~@body))))
-              (do (push! (mut defs) `(~k-impl ~@impl-tps ~trait-head ~self ~run ~once-call))
-                  ;; one that owns what it captured is also a closure called once
-                  (when own
-                    (push! (mut defs) `(~k-impl ~@impl-tps ~once-trait ~self
-                                         (call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
-                                           (~(primitive/datum->syntax trait-head (primitive/code-symbol trait-head "::call-once"))
-                                            ~sid ~@run-args)))))
-                  0)))
-        ;; each form is the lambda's: written where the lambda is, so it is the
-        ;; program's code to a checker, and a diagnostic about it points there
-        (let [(mut placed) (primitive/code-list-new)]
-          (for d (iter `(~@defs)) (push! (mut placed) (primitive/code-list-like f d)))
-          (set! (.defs made) `(~@(.defs made) ~@placed)))
-        (set! (.count made) (+ (.count made) 1))
-        (set! (.traits made) `(~@(.traits made) (~name ~witness)))
-        ;; a borrowing closure is a view built from the views of its captures,
-        ;; so it keeps each of them lent, as a reference to it would
-        `(~name ~@type-args ~@inits))))))
+        (match (capture-type v)
+          (Some [t] (push! (mut ctypes) t))
+          (None []
+            (return-from :made
+              (refused f v witness (diag/problem "S0706" "cannot infer the type of this capture"
+                                         "bind the captured value to a name with a known type before creating the closure"))))))
+      (let [ctypes `(~@ctypes)
+            name (primitive/datum->syntax (get module 0)
+                                          (primitive/code-symbol trait-head "--lambda" (int-text (.count made))))
+            decls (capture-parameters scope `(~ctypes ~ptypes ~result ~witness ~@body))
+            tps (let [(mut out) (primitive/code-list-new)]
+                  (for p (iter decls) (push! (mut out) (parameter-name p)))
+                  `(~@out))
+            self (if (> (len tps) 0) `(~name ~@tps) name)
+            sid (primitive/fresh-identifier "self")
+            (mut fields) (primitive/code-list-new)
+            (mut inits) (primitive/code-list-new)
+            lends-captures (and own (not once) (> n 0))
+            (mut capture-params) (primitive/code-list-new)
+            (mut capture-args) (primitive/code-list-new)
+            (mut binds) (primitive/code-list-new)
+            (mut run-params) (primitive/code-list-new)
+            (mut run-args) (primitive/code-list-new)]
+        ;; The language's own words in what is generated are spelled in the
+        ;; program's module, as the program would write them; what names this
+        ;; library (`Cap::get`, `View`) keeps the template's, which reaches it.
+        (let [k-mut (in-module module "mut") k-ptr (in-module module "ptr") k-field (in-module module "field") k-let (in-module module "let*") k-arrow (in-module module "->")
+              k-impl (in-module module "impl") k-defstruct (in-module module "defstruct") k-void (in-module module "void") k-drop-trait (in-module module "Drop")]
+        (for k (range 0 n)
+          (let [fld (primitive/code-symbol "c" (int-text k))
+                t (get ctypes k)
+                v (get values k)
+                excl (head-named? v "cap-mut")]
+            (push! (mut fields) `(~fld ~t))
+            (push! (mut inits) (primitive/code-symbol ":" fld))
+            (push! (mut inits) v)
+            ;; An owning closure lends its fields for the duration of the
+            ;; call. Use exclusive parameters so Coil checks that a capture
+            ;; moved out in the body is restored on every way out.
+            (let [member `(~(in-module module (meta/source (primitive/code-symbol "." fld))) ~sid)]
+              (if lends-captures
+                  (do (push! (mut capture-params) `(~(get names k) (~k-mut ~t)))
+                      (push! (mut capture-args) `(~k-mut ~member)))
+                  (do (push! (mut binds) (get names k))
+                      (push! (mut binds)
+                             (cond once member
+                                   excl `(CapMut::get-mut (~k-mut (~k-field ~sid ~fld)))
+                                   :else `(Cap::get (~k-field ~sid ~fld)))))))))
+        (for k (range 0 (len params))
+          (let [p (get params k) t (get ptypes k)]
+            (push! (mut run-params) `(~p ~t))
+            (push! (mut run-args) (if (head-named? t "mut") `(~k-mut ~p) p))))
+        (let [gid (primitive/fresh-identifier "g")
+              impl-tps (tparams decls)
+              type-args (tparams tps)
+              ;; What a transform gives back is never expanded again: core forms only.
+              helper (primitive/datum->syntax name (primitive/code-symbol name "--body"))
+              run-body (if lends-captures
+                           `(~helper ~@type-args ~@capture-args ~@run-args)
+                           `(~k-let [~@binds] ~@body))
+              run `(run :inline (Always) [(~sid (~k-ptr ~self)) ~@run-params] (~k-arrow ~result)
+                     ~run-body)
+              once-call `(call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
+                      (~k-let [(~k-mut ~gid) ~sid] (~(primitive/datum->syntax trait-head (primitive/code-symbol trait-head "::run")) (~k-mut ~gid) ~@run-args)))
+              drop-self (primitive/fresh-identifier "self")
+              (mut defs) (primitive/code-list-new)]
+          (push! (mut defs) `(~k-defstruct ~name ~@type-args [~@fields]))
+          (when lends-captures
+            (push! (mut defs) `(~(in-module module "defn*") ~helper :inline (Always) ~@impl-tps
+                                 [~@capture-params ~@run-params] (~k-arrow ~result) ~@body)))
+          (unless own
+            (push! (mut defs) `(~k-impl ~@impl-tps View ~self))
+            (push! (mut defs) `(~k-impl ~@impl-tps QuietDrop ~self))
+            (push! (mut defs) `(~k-impl ~@impl-tps ~k-drop-trait ~self
+                                 (~(in-module module "drop") [(~drop-self (~k-mut ~self))] (~k-arrow ~k-void) 0))))
+          (let [once-trait (primitive/datum->syntax trait-head (primitive/code-symbol trait-head "-once"))]
+            (if once
+                ;; called once: given itself, taken apart into what it captured
+                (push! (mut defs) `(~k-impl ~@impl-tps ~once-trait ~self
+                                     (call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
+                                       ~(primitive/code-list-like f `(~k-let [~@binds] ~@body)))))
+                (do (push! (mut defs) `(~k-impl ~@impl-tps ~trait-head ~self ~run ~once-call))
+                    ;; one that owns what it captured is also a closure called once
+                    (when own
+                      (push! (mut defs) `(~k-impl ~@impl-tps ~once-trait ~self
+                                           (call-once [(~sid ~self) ~@run-params] (~k-arrow ~result)
+                                             (~(primitive/datum->syntax trait-head (primitive/code-symbol trait-head "::call-once"))
+                                              ~sid ~@run-args)))))
+                    0)))
+          ;; each form is the lambda's: written where the lambda is, so it is the
+          ;; program's code to a checker, and a diagnostic about it points there
+          (let [(mut placed) (primitive/code-list-new)]
+            (for d (iter `(~@defs)) (push! (mut placed) (primitive/code-list-like f d)))
+            (set! (.defs made) `(~@(.defs made) ~@placed)))
+          (set! (.count made) (+ (.count made) 1))
+          (set! (.traits made) `(~@(.traits made) (~name ~witness)))
+          ;; a borrowing closure is a view built from the views of its captures,
+          ;; so it keeps each of them lent, as a reference to it would
+          (primitive/code-list-like f `(~name ~@type-args ~@inits))))))))
 
 ;;; The word TEXT as the module record MODULE's own code would spell it.
 (defn in-module [(module Code) (text String)] (-> Code)
@@ -576,6 +638,26 @@
       (tail-of (get e (- (len e) 1)))
       e))
 
+;;; The witness was built by appending "-view" to the declared trait.
+(defn closure-trait [(view Code)] (-> String)
+  (let [text (meta/source (type-head view))]
+    (sub text 0 (- (len text) 5))))
+
+(defn wrong-result! [(arrow Code) (tail Code) (asked Code) (actual Code)] (-> i64)
+  (let [a (meta/expansion-allocator)
+        expected (closure-trait asked)
+        mismatch (primitive/code-list? actual)
+        (mut d) (diag/problem (if mismatch "S0709" "S0708")
+                              (if mismatch
+                                  (format a "expected a closure of type `{}`, found `{}`"
+                                          expected (closure-trait (get actual 1)))
+                                  (format a "expected the function to end with a closure of type `{}`" expected))
+                              (format a "return a `lambda` or `lambda-own` implementing `{}`, or change the return type" expected))]
+    (diag/detail! (mut d) "expected" expected)
+    (when mismatch (diag/detail! (mut d) "found" (closure-trait (get actual 1))))
+    (diag/related! (mut d) "result" arrow "the return type requires this closure")
+    (diag/report! tail d)))
+
 ;;; The definition F, whose lambdas are made, with its result the type of the
 ;;; lambda it ends with, which implements the trait `:safe/some` names.
 (defn give-some [(f Code) (asked Code) (module Code) (made (ref Made))] (-> Code)
@@ -587,8 +669,16 @@
                       (when (primitive/code-eq (get pr 0) (get tail 0)) (return-from :found pr))))
                   `())]
     (if (= (len made-as) 0)
-        (do (primitive/report f "safe: (some TRAIT) is the type of the lambda a function ends with, and this one ends with something else")
-            f)
+        ;; result the erased view, body `(loop 0)`: as for `refused`, the
+        ;; definition checks and the report is the one error
+        (let [arrow (get f at)
+              (mut parts) (primitive/code-list-new)]
+          (wrong-result! arrow tail asked `missing)
+          (for [i 0 (- (len f) 1)]
+            (push! (mut parts)
+                   (if (= i at) (primitive/code-list-like arrow `(~(get arrow 0) ~asked)) (get f i))))
+          (push! (mut parts) (primitive/code-list-like f `(loop 0)))
+          (primitive/code-list-like f `(~@parts)))
         (let [same (and (primitive/code-sym? (type-head-name asked))
                         (primitive/code-eq (type-head-name asked) (type-head-name (get made-as 1))))
               name (get tail 0)
@@ -598,7 +688,7 @@
               arrow (get f at)
               (mut parts) (primitive/code-list-new)]
           (unless same
-            (primitive/report f "safe: the lambda this function ends with is not of the trait its (some …) names"))
+            (wrong-result! arrow tail asked made-as))
           (for [i 0 (len f)]
             (push! (mut parts)
                    (if (= i at) (primitive/code-list-like arrow `(~(get arrow 0) ~result)) (get f i))))

@@ -2,7 +2,7 @@
 
 New to Safe Coil? Start with the [two runnable examples](README.md).
 
-- [Combining metaprograms](#using-safe-coil-in-a-project-plan)
+- [Diagnostics](#diagnostics) · [Combining metaprograms](#using-safe-coil-in-a-project-plan)
 - [Borrowing and ownership](#what-the-checker-enforces)
 - [Library](#using-the-library) · [Buffers and I/O](#buffers-and-system-interfaces) · [Collections](#collections-ownership-and-concurrency) · [Linear types](#linear-values)
 - [Measurements](#cost) · [Example programs](#programs) · [Threads](#threads)
@@ -37,14 +37,103 @@ it as the `interop` dependency. Safe Coil works independently of Live.
 (defn main [] (-> i64)
   (let [(mut b) (Box::new (Pt :x 1 :y 2))
         r (Box::get b)]
-    (bump (mut (Box::get-mut (mut b))))     ; refused: b is lent to r
+    (bump (mut (Box::get-mut (mut b))))
     (.x r)))
 ```
 
 ```
 $ coil check example.coil --use safe.check
-error: safe: this is lent exclusively while it is lent
+error[S0001]: cannot borrow `b` mutably while `r` holds a shared borrow
+  --> example.coil:8:30
+  |
+7 |         r (Box::get b)]
+  |           ------------ `r` borrows `b` here
+8 |     (bump (mut (Box::get-mut (mut b))))
+  |                              ^^^^^^^ `b` is borrowed mutably here
+9 |     (.x r)))
+  |         - `r` is used again here
+  |
+  = help: move `Box::get-mut` after the last use of `r`
 ```
+
+## Diagnostics
+
+Start with the `^^^` expression. In the example above, `Box::get-mut`
+needs mutable access to `b`. The `---` labels show where `r` borrowed `b`
+and why that borrow is still active. If you need the
+original `x`, copy it before calling `bump`. If you want the updated `x`,
+move the call to `Box::get` after `bump`.
+
+### JSON for editors and agents
+
+```sh
+coil check example.coil --use safe.check --lint-param safe.diagnostics=json
+```
+
+The same option works with `safe.strict`. Omit `--use` if your project
+already enables the checker. Safe Coil writes one JSON object per line to
+stdout, keeps the human diagnostics on stderr and still fails the check.
+A successful check produces no Safe Coil records. Check the exit status
+too. Coil's own errors can prevent the checker from running, and other
+metaprograms can write to stdout.
+
+Here is the [ticket example](README.md#linear-types) with line breaks
+added for readability.
+
+```json
+{
+  "source": "safe",
+  "version": 1,
+  "severity": "error",
+  "code": "S0601",
+  "message": "linear value `ticket` of type `Ticket` must be consumed before leaving scope",
+  "primary": {"file": "src/main.coil", "line": 14, "column": 9, "end_line": 14, "end_column": 15},
+  "label": "",
+  "related": [],
+  "help": "call redeem",
+  "details": {"type": "sketch.main.Ticket", "binding": "ticket"}
+}
+```
+
+Use `source`, `version` and `code` for matching. The wording of `message`
+and `help` may change. Readers should ignore extra fields.
+
+- `primary` locates the offending expression. Lines and UTF-8 byte
+  columns start at 1. The end is exclusive. A span is `null` when Coil
+  has no source location. `label` is the text the terminal writes beside
+  it, or empty.
+- `related` is an ordered list of `{role, span, message}` objects. For a
+  borrow conflict, follow `borrow` and any `reborrow` entries to the
+  later `use`, next `loop` iteration, `argument` or `drop` that keeps
+  the borrow alive.
+  When a linear value is dropped and Coil cannot tell which of several
+  bindings of its type it was, each is a `candidate`. A declaration that
+  cannot expand, such as a malformed `deffn`, is located at the whole
+  declaration, with the part that is wrong as `here`.
+- `details` contains string values specific to the rule. Borrow conflicts
+  identify the requested `access`, the `place` it touches, the `borrowed`
+  place and its `borrow_kind` (`shared` or `mutable`). A named borrow
+  includes its `holder`. Calls can include `callee`, `first_argument` and
+  `second_argument`. Argument numbers start at 1 and exclude type arguments.
+  Type errors include the qualified `type` when available.
+
+### Error codes
+
+| Codes | What to check |
+| --- | --- |
+| `S0001`, `S0002` | A mutable borrow overlaps a shared or mutable borrow, respectively. |
+| `S0003`–`S0006` | A borrow prevents a read, assignment, move or mutable match, respectively. |
+| `S0007` | Arguments or fields need conflicting access. |
+| `S0010`–`S0014` | A borrow outlives its owner, a result breaks its borrowing contract, or a load copies an owner. |
+| `S01xx` | The definition does not satisfy an annotation such as `:safe/keeps`. |
+| `S02xx` | A view or trait object could be stored, copied, reassigned or sent to another thread. |
+| `S03xx` | Arena storage or thread sharing violates a type's requirements. |
+| `S04xx` | An operation requires `unsafe`. The suggested fix depends on the module's policy. |
+| `S05xx` | A declaration, private operation or checker configuration violates the library policy. |
+| `S06xx` | A linear value might be copied or dropped without being consumed. |
+| `S07xx` | A closure or macro invocation is invalid. |
+| `S08xx` | Safe Coil cannot check this form. |
+| `S09xx` | The checker, target or library setup prevents checking. |
 
 ## Using Safe Coil in a project plan
 
@@ -537,13 +626,31 @@ ended by joining each), a promise that must be kept and the future it fills
 transaction, joined, never dropped, and a list of entities whose two handles
 keep a location map (a `Map` of handles) and a faction map in step:
 `remove` takes both, so an entity leaves both maps or neither. The programs
-Mojo refuses are `tests/cases/bad_mojo_*.coil`, refused here with Mojo's
-messages:
+in `tests/cases/bad_mojo_*.coil` exercise these obligations. The checker
+uses the hints on the types to suggest how to consume the values.
 
-```
-safe: a linear `Thread` is dropped here: call `join` or `detach`
-safe: a linear `(Vec Thread)` is dropped here; it holds a `Thread`: call `join` or `detach`
-safe: a linear `(Promise i64)` is dropped here: keep it with `set-value`
+```text
+error[S0601]: linear value `t` of type `Thread` must be consumed before leaving scope
+   --> tests/cases/bad_mojo_thread_forgotten.coil:12:9
+   |
+12 |   (let [t (start 3)]
+   |         ^
+   |
+   = help: call `join` or `detach`
+error[S0601]: linear value `threads` of type `(Vec Thread)` must be consumed before leaving scope
+   --> tests/cases/bad_mojo_threads_dropped.coil:13:14
+   |
+13 |   (let [(mut threads) (Vec::new [Thread])]
+   |              ^^^^^^^
+   |
+   = help: for each `Thread` in `threads`, call `join` or `detach`
+error[S0601]: linear value `p` of type `(Promise i64)` must be consumed before leaving scope
+   --> tests/cases/bad_mojo_promise_broken.coil:14:17
+   |
+14 | (defn compute [(p (Promise i64)) (n i64)] (-> i64)
+   |                 ^
+   |
+   = help: keep it with `set-value`
 ```
 
 Where a value is dropped is the compiler's answer: the checker asks
@@ -790,6 +897,7 @@ lock, as `safe.sync` and `safe.global` do.
 
 ```sh
 python3 tests/run.py            # hand-written Coil cases: ok_* must pass, bad_* must be refused by the checker, no_* by the compiler
+python3 tests/diagnostics.py    # source ranges, suggested fixes, JSON and macro errors
 python3 tests/runtime.py        # run checked programs in release and sanitizer builds
 python3 tests/library.py        # independent application builds and checked failure paths
 python3 tests/library.py --compression  # include the five codecs (also needs lz4 and zstd commands)

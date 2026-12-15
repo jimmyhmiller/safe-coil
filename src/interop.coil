@@ -2,6 +2,7 @@
 ;;; private representations and library provenance stay in Safe Coil.
 ;;; Importing this module registers no checker. The caller runs the pass.
 (module safe.interop)
+(import "safe.diagnostic" :as diag)
 (import "interop.define" :use [define])
 (import "safe.library" :as library)
 (import "coil.primitive" :as p)
@@ -11,28 +12,35 @@
 
 ;;; A misspelled scope must not turn a request to check a module into a
 ;;; successful check of nothing. An empty scope is valid for host-only edits.
+;;; Report every name that is wrong; the reports fail the check, and the
+;;; interface is not checked against a scope or names it cannot trust.
 (defn verify [(modules Code) (scope Code) (opaque Code)] (-> Code)
-  (for name (iter scope)
-    (unless (block :found
-              (for m (iter modules)
-                (when (p/code-eq (get m 0) name) (return-from :found true)))
-              false)
-      (p/error (p/code-str "safe: module missing from the checked surface: "
-                           (p/code-source name)))))
-  ; These are the two declaration kinds for which the strict policy
-  ; restricts direct access. A typo must not expose a private constructor.
-  (for name (iter opaque)
-    (unless (match (p/code-decl name)
-              (p/DeclAnswer::Declared [_ kind id _]
-                                      (and (p/code-eq name id)
-                                           (match kind
-                                             (p/DeclKind::StructDecl [] true)
-                                             (p/DeclKind::FunctionDecl [] true)
-                                             (_ false))))
-              (_ false))
-      (p/error (p/code-str "safe: expected a qualified struct or function in Opaque, got "
-                           (p/code-source name)))))
-  (library/check-interface modules scope opaque))
+  (let [(mut wrong) false]
+    (for name (iter scope)
+      (unless (block :found
+                (for m (iter modules)
+                  (when (p/code-eq (get m 0) name) (return-from :found true)))
+                false)
+        (set! wrong true)
+        (diag/fail! name "S0508"
+                    (p/code-str "module missing from the checked surface: " (p/code-source name))
+                    "include this module in `Surface` or correct its name in `Scope`")))
+    ; These are the two declaration kinds for which the strict policy
+    ; restricts direct access. A typo must not expose a private constructor.
+    (for name (iter opaque)
+      (unless (match (p/code-decl name)
+                (p/DeclAnswer::Declared [_ kind id _]
+                                        (and (p/code-eq name id)
+                                             (match kind
+                                               (p/DeclKind::StructDecl [] true)
+                                               (p/DeclKind::FunctionDecl [] true)
+                                               (_ false))))
+                (_ false))
+        (set! wrong true)
+        (diag/fail! name "S0509"
+                    (p/code-str "expected a qualified struct or function in Opaque, got " (p/code-source name))
+                    "use the full name of a struct or function declared by the platform")))
+    (if wrong `0 (library/check-interface modules scope opaque))))
 
 ;;; Check the modules in Scope against the strict Safe Coil library policy.
 (define pass

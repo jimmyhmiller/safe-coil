@@ -15,7 +15,7 @@
 (import "coil.alloc" :as alloc)
 (import "coil.simd" :as simd)
 ;;; Even though the result is a value, the pointer supplies no length.
-;; expect-safe: `coil.simd.vloadu` is library code that takes raw memory
-;; expect-safe: `inherent$coil.arraylist.ArrayList$new` is library code that takes raw memory
+;; expect-safe: S0401 `simd/vloadu`
+;; expect-safe: S0401 `ArrayList::new`
 (defn unbounded [(p (ptr u8))] (-> (vec u8 16)) (simd/vloadu [u8 16] p))
 (defn main [] (-> i64) (let [(mut xs) (ArrayList::new [i64] (alloc/malloc-allocator))] (push! (mut xs) 1) (len xs)))

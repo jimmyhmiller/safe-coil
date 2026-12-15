@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Exercise the checker used for the release builds, including its trust boundary."""
+import re
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+
+# A Safe Coil error's first line: `error[S0001]: …`, or `error: … [S0716]`.
+SAFE_ERROR = re.compile(r"^error(\[S[0-9]{4}\]: .*|: .* \[S[0-9]{4}\])$")
 
 HERE = Path(__file__).resolve().parents[1]
 COIL = os.environ.get("COIL", "coil")
@@ -27,13 +31,14 @@ def check(path, use=None, diagnostic=None, *, cwd=HERE):
     report = r.stdout + r.stderr
     assert r.returncode == (1 if diagnostic else 0), (command, r.returncode, report)
     if diagnostic:
-        assert any(line.startswith("error: safe:") and diagnostic in line
+        assert any(SAFE_ERROR.match(line) and diagnostic in line
                    for line in report.splitlines()), (command, diagnostic, report)
         assert str(path.name) in report, report
 
 
 def check_build(root):
     """The release wrapper enforces strict even without the manifest default."""
+    (root.parent / "meta-meta-coil").symlink_to(SAFE.parent / "meta-meta-coil", target_is_directory=True)
     project = root / "bench/blood"
     for package in (SAFE, SAFE / "optional/compression", HERE):
         local = root / package.relative_to(SAFE)
@@ -55,12 +60,12 @@ def check_build(root):
     assert r.returncode == 0, r.stdout + r.stderr
     subprocess.run([binary], check=True, timeout=10)
     published = binary.read_bytes(), stamp.read_bytes()
-    for body, reason in [("(unsafe v)", "this module may not vouch"),
-                         ("(primitive/load q)", "load through a raw pointer")]:
+    for body, reason in [("(unsafe v)", "[S0503]"),
+                         ("(primitive/load q)", "[S0409]")]:
         source.write_text(probe.replace("BODY", body))
         r = subprocess.run(cmd, cwd=project, capture_output=True, text=True, timeout=120)
         report = r.stdout + r.stderr
-        assert r.returncode and any(line.startswith("error: safe:") and reason in line
+        assert r.returncode and any(SAFE_ERROR.match(line) and reason in line
                                     for line in report.splitlines()), report
         assert (binary.read_bytes(), stamp.read_bytes()) == published
 
@@ -76,7 +81,7 @@ def main():
             path.write_text(PROBE.replace("BODY", body))
             check(path, "safe.check", cwd=SAFE)
             for gate in (None, "safe.strict"):
-                check(path, gate, "this module may not vouch")
+                check(path, gate, "[S0503]")
             count += 3
         # Only the generated operations in a library macro are trusted.
         # A value expression spliced into the same expansion stays checked.
@@ -88,7 +93,7 @@ def main():
 """)
         check(path, "safe.check", cwd=SAFE)
         for gate in (None, "safe.strict"):
-            check(path, gate, "this module may not vouch")
+            check(path, gate, "[S0503]")
         count += 3
         # No application name grants permission to vouch, including the
         # original adapters and a program that reuses a library name.
@@ -97,17 +102,17 @@ def main():
             path.write_text(PROBE.replace("race.contract", module).replace("BODY", "(unsafe 1)"))
             check(path, cwd=SAFE)
             for gate in (None, "safe.strict"):
-                check(path, gate, "this module may not vouch")
+                check(path, gate, "[S0503]")
             count += 3
         # These are valid ordinary Coil expressions. The strict policy
         # keeps native handles, string storage and raw helpers private.
-        for body in [
-            "(let [out (file/Output :fd 1 :owned false)] (file/output-fd out))",
-            "(let [f (file/stdin)] (.fd f))",
-            "(let [(mut f) (file/stdin)] (set! (.done f) true) v)",
-            "(let [s (Str::new)] (field (field (field s in) bytes) count))",
-            "(let [s (StrIn::new-in [heap/Heap] (heap/Heap))] (StrIn::raw s) v)",
-            "(do (heap/room-in [u8 heap/Heap] (heap/Heap) 1) v)",
+        for body, reason in [
+            ("(let [out (file/Output :fd 1 :owned false)] (file/output-fd out))", "[S0505]"),
+            ("(let [f (file/stdin)] (.fd f))", "[S0504]"),
+            ("(let [(mut f) (file/stdin)] (set! (.done f) true) v)", "[S0504]"),
+            ("(let [s (Str::new)] (field (field (field s in) bytes) count))", "[S0504]"),
+            ("(let [s (StrIn::new-in [heap/Heap] (heap/Heap))] (StrIn::raw s) v)", "[S0507]"),
+            ("(do (heap/room-in [u8 heap/Heap] (heap/Heap) 1) v)", "[S0506]"),
         ]:
             source = PROBE.replace("(defn test", """(import "safe.io" :as file)
 (import "safe.str" :use [Str StrIn])
@@ -116,12 +121,12 @@ def main():
             path.write_text(source.replace("BODY", body))
             check(path, cwd=SAFE)
             for gate in (None, "safe.strict"):
-                check(path, gate, "private to the library")
+                check(path, gate, reason)
             count += 3
         for body, reason in [
-            ("(primitive/load q)", "load through a raw pointer"),
-            ("(: (primitive/load q) i64)", "load through a raw pointer"),
-            ("(do (simd/vloadu [u8 16] bytes) v)", "coil.simd.vloadu"),
+            ("(primitive/load q)", "[S0409]"),
+            ("(: (primitive/load q) i64)", "[S0409]"),
+            ("(do (simd/vloadu [u8 16] bytes) v)", "[S0401]"),
         ]:
             path.write_text(PROBE.replace("BODY", body))
             check(path, cwd=SAFE)
@@ -135,10 +140,10 @@ def main():
                    "examples/wordcount.coil", "examples/msort.coil"]:
         check(SAFE / sample, "safe.strict")
         count += 1
-    check(SAFE / "tests/cases/bad_buffered_read.coil", "safe.strict", "lent exclusively")
+    check(SAFE / "tests/cases/bad_buffered_read.coil", "safe.strict", "[S0001]")
     count += 1
     for sample in ["bad_dyn_from_raw.coil", "bad_dyn_return.coil"]:
-        check(SAFE / "tests/cases" / sample, "safe.strict", "a trait object made from")
+        check(SAFE / "tests/cases" / sample, "safe.strict", "[S0404]")
         count += 1
     print(f"{count} boundary checks passed")
 

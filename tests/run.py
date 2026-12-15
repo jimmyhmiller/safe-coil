@@ -1,42 +1,93 @@
 #!/usr/bin/env python3
-"""Run the checker over tests/cases. A file `ok_*.coil` must pass. A file `bad_*.coil`
-must compile without the checker and be refused by it, with a `safe:` error. A file
-`no_*.coil` is one the compiler itself must refuse: a rule safe Coil leaves to it.
-Where multiple checks cover one refusal, a ';; expect-safe: ' line asks for
-one specific diagnostic. COIL names the compiler to use when it is not on PATH."""
-import concurrent.futures, subprocess, sys, os, glob
+"""Run the checker over tests/cases. Each ok_ case must pass. Each bad_ case
+must compile without the checker and be refused by it, with matching text and
+JSON diagnostics. A no_ case is already rejected without the checker.
+
+';; expect-safe: S0001 [fragment]' requires that code and optionally a
+fragment of its message or notes. COIL names the compiler to use.
+"""
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+from diagnostics import agree, safe_errors  # noqa: E402
+
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(here)
+
+
 def check(path, use):
-    cmd = [os.environ.get("COIL", "coil"), "check", path] + (["--use", "safe.check"] if use else [])
-    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-    return r.returncode, r.stdout + r.stderr
+    cmd = [os.environ.get("COIL", "coil"), "check", path]
+    if use:
+        cmd += ["--use", "safe.check", "--lint-param", "safe.diagnostics=json"]
+    return subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+
+
+def validate(path, result):
+    """Keep source positions and both output channels honest across all cases."""
+    try:
+        diagnostics = [json.loads(line) for line in result.stdout.splitlines()]
+    except ValueError:
+        return "INVALID JSON"
+    errors = safe_errors(result.stderr)
+    if not diagnostics or len(diagnostics) != len(errors):
+        return "WRONG DIAGNOSTIC COUNT"
+    for d in diagnostics:
+        if not (d["source"] == "safe" and d["version"] == 1 and d["severity"] == "error"
+                and re.fullmatch("S[0-9]{4}", d["code"]) and d["message"] and d["help"]
+                and isinstance(d["details"], dict)
+                and all(isinstance(v, str) for v in d["details"].values())):
+            return "INVALID DIAGNOSTIC"
+        for label in d["related"]:
+            if not label["role"] or not label["message"] or label["message"] not in result.stderr:
+                return "INVALID LABEL"
+        for span in [d["primary"]] + [label["span"] for label in d["related"]]:
+            if (not span or os.path.basename(span["file"]) != os.path.basename(path)
+                    or min(span["line"], span["column"], span["end_column"]) < 1
+                    or (span["line"], span["column"]) >= (span["end_line"], span["end_column"])):
+                return "WRONG SOURCE LOCATION"
+    problem = agree(path, result, diagnostics)
+    if problem:
+        return "TEXT AND JSON DISAGREE: " + problem
+    with open(path) as source:
+        for line in source:
+            if line.startswith(";; expect-safe: "):
+                want = line[len(";; expect-safe: "):].strip()
+                code, _, text = want.partition(" ")
+                if not any(d["code"] == code and
+                           (text in d["message"] or any(text in n["message"] for n in d["related"]))
+                           for d in diagnostics):
+                    return "MISSING DIAGNOSTIC " + want
+    return "ok"
+
+
 def judge(path):
     name = os.path.basename(path)
-    plain, plain_out = check(path, False)
-    code, out = check(path, True)
-    for status, text in [(plain, plain_out), (code, out)]:
-        if status and (status != 1 or not any(l.startswith("error:") for l in text.splitlines())):
-            return name, f"COMPILER FAILED (exit {status})", text
+    plain = check(path, False)
+    checked = check(path, True)
+    for r in [plain, checked]:
+        if r.returncode and (r.returncode != 1 or not any(
+                line.startswith(("error:", "error[")) for line in r.stderr.splitlines())):
+            return name, f"COMPILER FAILED (exit {r.returncode})", r.stdout + r.stderr
     if name.startswith("no_"):
-        verdict = "ok" if plain and code else "COMPILES"
-    elif plain != 0:
+        verdict = "ok" if plain.returncode and checked.returncode else "COMPILES"
+    elif plain.returncode:
         verdict = "DOES NOT COMPILE"
     elif name.startswith("ok_"):
-        verdict = "ok" if code == 0 else "REFUSED"
-    elif code == 0:
+        verdict = "REFUSED" if checked.returncode else "UNEXPECTED REPORT" if checked.stdout else "ok"
+    elif not checked.returncode:
         verdict = "ACCEPTED"
     else:
-        errors = [l for l in out.splitlines() if l.startswith("error: safe:")]
-        verdict = "ok" if errors else "WRONG DIAGNOSTIC"
-        with open(path) as source:
-            for line in source:
-                if line.startswith(";; expect-safe: "):
-                    want = line[len(";; expect-safe: "):].strip()
-                    if not any(l.startswith("error: safe: " + want) for l in errors):
-                        verdict = "MISSING DIAGNOSTIC " + want
-                        break
-    return name, verdict, plain_out if plain else out
+        verdict = validate(path, checked)
+    report = plain if plain.returncode else checked
+    return name, verdict, report.stdout + report.stderr
+
+
 failed = 0
 names = sys.argv[1:] or sorted(glob.glob(os.path.join(here, "cases", "*.coil")))
 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:

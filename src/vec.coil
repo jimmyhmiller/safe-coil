@@ -248,7 +248,7 @@
     (unsafe
       (let [(mut v) v]
         (unless (= (VecIn::len (field v in)) 0)
-          (panic "safe: a list of linear values was ended still holding some"))
+          (panic "safe: cannot drop a vector that still holds linear values. Remove and consume each element first"))
         (release-in [T Heap] (field (field v in) alloc) (.items (field v in)))
         (forget v)
         0))))

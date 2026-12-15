@@ -1,0 +1,193 @@
+;;; A checker error has one primary expression, and may have other places
+;;; that explain it. Keep the original syntax all the way to the renderer:
+;;; Coil's `report-detailed` draws them all in one snippet, Rust's way, and
+;;; collects the reports.
+(module safe.diagnostic)
+(export Diagnostic problem related! primary! detail! report! fail! refuse! abort!)
+(import "safe.core" :use [unsafe])
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.arraylist" :use [ArrayList])
+
+(defstruct Label [(role String) (node Code) (message String)])
+(defstruct Detail [(key String) (value String)])
+(defstruct Diagnostic
+  [(code String)
+   (message String)
+   ;; written beside the primary expression; empty for none
+   (primary String)
+   (help String)
+   (related (ArrayList Label))
+   (details (ArrayList Detail))])
+
+;;; As in safe.fn, the compile-time formatting utilities use Coil's raw
+;;; buffers. Their storage comes from the compiler's expansion allocator.
+(defn problem [(code String) (message String) (help String)] (-> Diagnostic)
+  (unsafe
+    (let [a (meta/expansion-allocator)]
+      (Diagnostic :code code :message message :primary "" :help help
+                  :related (ArrayList::new [Label] a)
+                  :details (ArrayList::new [Detail] a)))))
+
+(defn related! [(d (mut Diagnostic)) (role String) (node Code) (message String)] (-> i64)
+  (push! (mut (.related d)) (Label :role role :node node :message message))
+  0)
+
+(defn primary! [(d (mut Diagnostic)) (text String)] (-> i64)
+  (set! (.primary d) text)
+  0)
+
+(defn detail! [(d (mut Diagnostic)) (key String) (value String)] (-> i64)
+  (unsafe
+    (push! (mut (.details d)) (Detail :key key :value value))
+    0))
+
+;;; A path or a library's :safe/ends hint may contain line breaks. Keep
+;;; each label on one line. JSON retains the original text.
+(defn one-line! [(out (mut StringBuilder)) (s String)] (-> void)
+  (unsafe
+    (for [i 0 (len s)]
+      (let [b (get s i)]
+        (push! (mut out) (if (< b (: 32 u8)) (: 32 u8) b))))))
+
+(defn flat [(s String)] (-> String)
+  (unsafe
+    (let [(mut out) (StringBuilder::from (meta/expansion-allocator) "")]
+      (one-line! (mut out) s)
+      (finish! (mut out)))))
+
+;;; The text `abort!` stops with. `error` takes one message, which Coil
+;;; shows before the frame of the macro call.
+(defn render [(d (ref Diagnostic))] (-> String)
+  (unsafe
+    (let [(mut out) (StringBuilder::from (meta/expansion-allocator) "")]
+      (one-line! (mut out) (.message d))
+      (format! (mut out) " [{}]" (.code d))
+      (for label (iter (.related d))
+        (let [node (.node label)]
+          (push-str! (mut out) "\n  = note: ")
+          (one-line! (mut out) (.message label))
+          (when (> (p/code-line node) 0)
+            (push-str! (mut out) " (")
+            (one-line! (mut out) (p/code-file node))
+            (format! (mut out) ":{}:{})" (p/code-line node) (p/code-col node)))))
+      (push-str! (mut out) "\n  = help: ")
+      (one-line! (mut out) (.help d))
+      (finish! (mut out)))))
+
+;;; The checker also runs inside other programs. Keep this small writer
+;;; independent of their runtime, including any C imports for serialization.
+(defn quoted! [(out (mut StringBuilder)) (s String)] (-> void)
+  (unsafe
+    (push-str! (mut out) "\"")
+    (for [i 0 (len s)]
+      (let [b (get s i)
+            n (cast i64 b)]
+        (cond (or (= n 34) (= n 92))
+                (do (push-str! (mut out) "\\") (push! (mut out) b))
+              (< n 32)
+                (do (push-str! (mut out) "\\u00")
+                    (push! (mut out) (get "0123456789abcdef" (/ n 16)))
+                    (push! (mut out) (get "0123456789abcdef" (% n 16))))
+              :else (push! (mut out) b))))
+    (push-str! (mut out) "\"")))
+
+;;; Coil columns count UTF-8 bytes, starting at one. End is exclusive.
+;;; A generated node without a source position does not have a range.
+(defn span! [(out (mut StringBuilder)) (node Code)] (-> void)
+  (if (<= (p/code-line node) 0)
+      (push-str! (mut out) "null")
+      (let [source (p/code-src node)
+            (mut line) (p/code-line node)
+            (mut column) (p/code-col node)]
+        (push-str! (mut out) "{\"file\":")
+        (quoted! (mut out) (p/code-file node))
+        (format! (mut out) ",\"line\":{},\"column\":{}" line column)
+        (for [i 0 (len source)]
+          (if (= (get source i) #\newline)
+              (do (set! line (+ line 1)) (set! column 1))
+              (set! column (+ column 1))))
+        (format! (mut out) ",\"end_line\":{},\"end_column\":{}}}" line column))))
+
+(defn json! [(node Code) (d (ref Diagnostic))] (-> void)
+  (let [(mut out) (StringBuilder::from (meta/expansion-allocator)
+                        "{\"source\":\"safe\",\"version\":1,\"severity\":\"error\",\"code\":")]
+    (quoted! (mut out) (.code d))
+    (push-str! (mut out) ",\"message\":")
+    (quoted! (mut out) (.message d))
+    (push-str! (mut out) ",\"primary\":")
+    (span! (mut out) node)
+    (push-str! (mut out) ",\"label\":")
+    (quoted! (mut out) (.primary d))
+    (push-str! (mut out) ",\"related\":[")
+    (for [i 0 (len (.related d))]
+      (let [label (get (.related d) i)]
+        (when (> i 0) (push-str! (mut out) ","))
+        (push-str! (mut out) "{\"role\":")
+        (quoted! (mut out) (.role label))
+        (push-str! (mut out) ",\"span\":")
+        (span! (mut out) (.node label))
+        (push-str! (mut out) ",\"message\":")
+        (quoted! (mut out) (.message label))
+        (push-str! (mut out) "}")))
+    (push-str! (mut out) "],\"help\":")
+    (quoted! (mut out) (.help d))
+    (push-str! (mut out) ",\"details\":{")
+    (for [i 0 (len (.details d))]
+      (let [item (get (.details d) i)]
+        (when (> i 0) (push-str! (mut out) ","))
+        (quoted! (mut out) (.key item))
+        (push-str! (mut out) ":")
+        (quoted! (mut out) (.value item))))
+    (push-str! (mut out) "}}")
+    (println "{}" (as-str out))))
+
+(defn message-for [(node Code) (d (ref Diagnostic))] (-> String)
+  (when (json?) (json! node d))
+  (render d))
+
+;;; Coil's text for the lint param is raw memory, as in `render`.
+(defn json? [] (-> bool)
+  (unsafe (= (p/lint-param "safe.diagnostics" "human") "json")))
+
+;;; D as `report-detailed` takes it: its code, the text beside NODE, each
+;;; related place with its text, and its help.
+(defn details [(d (ref Diagnostic))] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (push! (mut out) `(code ~(.code d)))
+    (when (> (len (.primary d)) 0)
+      (push! (mut out) `(primary ~(flat (.primary d)))))
+    (for label (iter (.related d))
+      (push! (mut out) `(label ~(.node label) ~(flat (.message label)))))
+    (when (> (len (.help d)) 0)
+      (push! (mut out) `(help ~(flat (.help d)))))
+    (p/code-list-done (load out))))
+
+(defn report! [(node Code) (d (ref Diagnostic))] (-> i64)
+  (when (json?) (json! node d))
+  (p/report-detailed node (flat (.message d)) (details d))
+  0)
+
+(defn fail! [(node Code) (code String) (message String) (help String)] (-> i64)
+  (report! node (problem code message help)))
+
+;;; For a macro whose expression cannot expand. Report at NODE and give
+;;; `(loop 0)` in its place: an expression of every type, so the rest of
+;;; the program still checks and more than one mistake is reported in one
+;;; pass. The report fails the build, so the stand-in never runs.
+(defn refuse! [(node Code) (code String) (message String) (help String)] (-> Code)
+  (report! node (problem code message help))
+  (p/code-list-like (p/code-call-site) `(loop 0)))
+
+;;; For a macro that defines something and cannot expand: a stand-in would
+;;; leave every later use of the name undefined, so stop. Coil places
+;;; `error` at the macro call, so the record does too; NODE, the part that
+;;; is wrong, is a related place.
+(defn abort! [(node Code) (code String) (message String) (help String)] (-> never)
+  (let [site (p/code-call-site)
+        (mut d) (problem code message help)]
+    (unless (and (= (p/code-line node) (p/code-line site)) (= (p/code-col node) (p/code-col site))
+                 (= (p/code-file node) (p/code-file site)))
+      (related! (mut d) "here" node "the problem is here"))
+    (p/error (message-for site d))))

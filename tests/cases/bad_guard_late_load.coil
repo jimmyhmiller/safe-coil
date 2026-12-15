@@ -1,5 +1,5 @@
 ;;; The outer binding would read the flag only after dropping the guard.
-;; expect-safe: a reference to `guard` would outlive it
+;; expect-safe: S0010 `with-lock`
 (module case.bad-guard-late-load)
 (import "safe.sync" :use [Mutex with-lock])
 (defn main [] (-> i64)

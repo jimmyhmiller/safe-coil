@@ -47,6 +47,9 @@ def readme_examples(parent):
     """Run the two examples and make the edits suggested in the README."""
     readme = (ROOT / "README.md").read_text()
     points, ticket = re.findall(r"^```clojure\n(.*?)^```", readme, re.M | re.S)
+    conflict, unused = re.findall(r"^```text\n(.*?)^```", readme, re.M | re.S)
+    reference = (ROOT / "REFERENCE.md").read_text()
+    ticket_json = json.loads(re.search(r"^```json\n(.*?)^```", reference, re.M | re.S)[1])
     manifest_text, = re.findall(r"^```toml\n(.*?)^```", readme, re.M | re.S)
     if points != (ROOT / "examples/points.coil").read_text():
         raise SystemExit("examples/points.coil and the README disagree")
@@ -64,16 +67,27 @@ def readme_examples(parent):
         expect(run(directory, COIL, "run"), output)
         source.write_text(bad)
         refusal = run(directory, COIL, "check", success=False)
-        if refusal.returncode != 1 or diagnostic not in refusal.stdout + refusal.stderr:
+        if (refusal.returncode != 1 or refusal.stdout or not refusal.stderr.startswith(diagnostic.encode())
+                or len(re.findall(rb"^error\[S[0-9]{4}\]: ", refusal.stderr, re.M)) != 1):
             raise SystemExit(f"expected {diagnostic!r}, got {refusal}")
+        structured = run(directory, COIL, "check", "--lint-param", "safe.diagnostics=json", success=False)
+        if structured.returncode != 1 or structured.stderr != refusal.stderr:
+            raise SystemExit(f"JSON option changed the refusal: {structured}")
+        return json.loads(structured.stdout)
 
     lines = points.splitlines(keepends=True)
     i = next(i for i, line in enumerate(lines) if "(println " in line)
     lines[i], lines[i + 1] = lines[i + 1], lines[i]
-    exercise(points, b"(3, 4)\n", "".join(lines), b"safe: this is lent exclusively while it is lent")
-    exercise(ticket, b"Admit one, ticket 42\n", ticket.replace("(redeem ticket)", "(.number ticket)"),
-             b"safe: a linear `sketch.main.Ticket` is dropped here: call redeem")
-    print("README programs and both refusals passed", flush=True)
+    point_error = exercise(points, b"(3, 4)\n", "".join(lines), conflict)
+    if (point_error["code"] != "S0001" or point_error["details"]["holder"] != "p"
+            or point_error["details"]["place"] != "points"
+            or [n["role"] for n in point_error["related"]] != ["borrow", "use"]):
+        raise SystemExit(f"unexpected borrowing error: {point_error}")
+    ticket_error = exercise(ticket, b"Admit one, ticket 42\n",
+                            ticket.replace("(redeem ticket)", "(.number ticket)"), unused)
+    if ticket_error != ticket_json:
+        raise SystemExit(f"REFERENCE.md and the ticket diagnostic disagree: {ticket_error}")
+    print("README programs, diagnostic output and reference JSON passed", flush=True)
 
 
 def manifest(directory, codecs):
@@ -112,7 +126,8 @@ def borrowed_results(directory):
             r = run(directory, COIL, "check", probe, success=valid)
             if not valid:
                 report = r.stdout + r.stderr
-                if (r.returncode != 1 or b"error: safe: this is written while it is lent" not in report
+                if (r.returncode != 1 or b"[S0004]" not in report
+                        or f"cannot assign to `{write}` while `s` holds a shared borrow".encode() not in report
                         or f"(set! {write} 9)".encode() not in report):
                     raise SystemExit(f"wrong borrowing result for {second}.pick {report!r}")
     print("qualified borrowing contracts passed in both call orders", flush=True)

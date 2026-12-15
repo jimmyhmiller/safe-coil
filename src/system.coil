@@ -13,6 +13,7 @@
         cpus
         last-error)
 
+(import "safe.diagnostic" :as diag)
 (import "safe.core" :use [unsafe])
 (import "safe.str" :use [Str])
 (import "safe.vec" :use [Vec])
@@ -27,7 +28,8 @@
   (if (and (match (target-os) (Darwin [] true) (_ false))
            (match (target-arch) (Aarch64 [] true) (_ false)))
       `(do)
-      (primitive/error "this Safe Coil system interface requires arm64 macOS")))
+      (diag/abort! (primitive/code-call-site) "S0902" "the Safe Coil system interface requires arm64 macOS"
+                   "target arm64 macOS or remove the dependency on `safe.system`")))
 
 (require-darwin)
 

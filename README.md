@@ -26,7 +26,17 @@ Here's a little example. Pay attention to the order of the `println` and the sec
 As written, this prints `(3, 4)`. Move the second `push!` above the `println` and `coil check` points right at `(mut points)`.
 
 ```text
-error: safe: this is lent exclusively while it is lent
+error[S0001]: cannot borrow `points` mutably while `p` holds a shared borrow
+   --> src/main.coil:10:19
+   |
+ 9 |     (let [p (Vec::at points 0)]
+   |             ------------------ `p` borrows `points` here
+10 |       (Vec::push! (mut points) (Point :x 5 :y 6))
+   |                   ^^^^^^^^^^^^ `points` is borrowed mutably here
+11 |       (println "({}, {})" (.x p) (.y p))
+   |                               - `p` is used again here
+   |
+   = help: move `Vec::push!` after the last use of `p`
 ```
 
 `p` is a reference to a point *inside* the vector. Adding a point might mean allocating a bigger buffer, moving all the points over and freeing the old one. Where does `p` point now?
@@ -68,6 +78,8 @@ Now `coil check` and `coil run` in `sketch` both run the checker. In an existing
 
 Use `safe.strict` for applications. Only designated modules in Safe Coil can use `unsafe`. If you're writing a library that needs raw memory, `safe.check` lets you use explicit `(unsafe …)` blocks in your own modules. You're responsible for the safety of that code.
 
+For an editor or coding agent, run `coil check --lint-param safe.diagnostics=json`. Safe Coil writes one [JSON record](REFERENCE.md#diagnostics) per error to stdout. You still see the source and the suggested fix on stderr.
+
 ## Linear types
 
 What if you want the compiler to tell you that you forgot to use something? Say every ticket has to be redeemed. Try replacing `sketch/src/main.coil` with this program.
@@ -94,7 +106,13 @@ What if you want the compiler to tell you that you forgot to use something? Say 
 Change `(redeem ticket)` to `(.number ticket)`. You'd print the same number, but now the ticket would go out of scope without being redeemed. Safe Coil refuses to compile it.
 
 ```text
-error: safe: a linear `sketch.main.Ticket` is dropped here: call redeem
+error[S0601]: linear value `ticket` of type `Ticket` must be consumed before leaving scope
+   --> src/main.coil:14:9
+   |
+14 |   (let [ticket (Ticket :number 42)]
+   |         ^^^^^^
+   |
+   = help: call redeem
 ```
 
 `Drop` makes the ticket an owner. `Linear` means you have to consume it explicitly. Passing it to another function passes along that obligation. Here `redeem` ends it by calling `destroy`. The words `call redeem` come from `:safe/ends`. That's a hint you can give callers of your library. The checker enforces consumption, so calling `destroy` directly would also work.

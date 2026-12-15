@@ -16,6 +16,7 @@
 ;;; with a second one that takes the arguments at the callee's own types.
 (module safe.thread)
 (export spawn spawn-do Task Done)
+(import "safe.diagnostic" :as diag)
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.alloc" :as alloc)
@@ -155,70 +156,73 @@
 ;;; `Type::m` too, and the thread's own function is generic over the arguments'
 ;;; types.
 (defn spawn-as [(mode Code) (call Code)] (-> Code)
-  (unless (and (primitive/code-list? call) (> (len call) 0))
-    (primitive/error "spawn: expected a call, (spawn (f …))"))
-  (let [quiet (primitive/code-eq mode `:done)
-        from (if (and (> (len call) 1) (primitive/code-vector? (get call 1))) 2 1)
-        count (- (len call) from)
-        callee `(~@(primitive/code-slice call 0 from))
-        raw (primitive/fresh-identifier "raw")
-        slots (primitive/fresh-identifier "slots")
-        result-type (primitive/fresh-identifier "R")
-        code (primitive/fresh-identifier "code")
-        (mut types) (primitive/code-list-new)
-        (mut parameters) (primitive/code-list-new)
-        (mut kept-values) (primitive/code-list-new)
-        (mut taken) (primitive/code-list-new)
-        (mut arguments) (primitive/code-list-new)]
-    (for i (range 0 count)
-      ; a type parameter's name of its own: type parameters are told apart
-      ; by spelling, so fresh identifiers alike in it would clash
-      (let [type (primitive/fresh-identifier (unsafe (format (meta/expansion-allocator) "A{}" i)))
-            parameter (primitive/fresh-identifier "argument")]
-        (push! (mut types) type)
-        (push! (mut parameters) `(~parameter ~type))
-        (push! (mut kept-values) `(slot! ~slots ~i ~parameter))
-        (push! (mut taken) `(kept [~type] ~raw ~i))
-        (push! (mut arguments) (get call (+ from i)))))
-    (let [site (primitive/code-call-site)
-          task-type (if quiet `Done result-type)
-          ; what the call returns: nothing for spawn-do, which is no type
-          ; argument, and otherwise R, inferred
-          returns (if quiet `void result-type)
-          (mut tparams) (primitive/code-list-new)]
-      (for [i 0 count] (push! (mut tparams) (get `(~@types) i)))
-      (unless quiet (push! (mut tparams) result-type))
-      (let [generic (or (> count 0) (not quiet))
-            ; `[T…]` before a definition's parameters or a function's address,
-            ; or nothing when there are none
-            tps (if generic `([~@tparams]) `())
-            worker (primitive/code-hoist `(spawn-worker ~site)
-                                         (if quiet
-                                             `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
-                                                (let [~code (primitive/cast (fnptr (cc/NativeCc::C) [~@types] void) (callee-of ~raw))]
-                                                  ; through the address the launch kept
-                                                  (unsafe (~code ~@taken))
-                                                  (deliver ~raw (Done))))
-                                             `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
-                                                (let [~code (primitive/cast (fnptr (cc/NativeCc::C) [~@types] ~result-type) (callee-of ~raw))]
-                                                  ; deliver drops the value only for a task that
-                                                  ; was detached or dropped, which R Droppable
-                                                  ; alone may be (Task's detach and Drop)
-                                                  (unsafe (deliver ~raw (~code ~@taken)))))))
-            launch (primitive/code-hoist `(spawn-launch ~site)
-                                         `(defn _ ~@tps
-                                            [~@parameters
-                                             ; last, so that the arguments have told the
-                                             ; types a generic callee is taken at
-                                             (callee (fnptr (cc/NativeCc::C) [~@types] ~returns))] (-> (Task ~task-type))
-                                            (unsafe
-                                              (let [~slots (slots-for ~count)]
-                                                ~@kept-values
-                                                (begin [~task-type]
-                                                       (primitive/fnptr-of ~worker ~@tps)
-                                                       (primitive/cast (ptr i8) callee)
-                                                       ~slots)))))]
-        `(~launch ~@arguments (primitive/fnptr-of ~@callee))))))
+  (block :expand
+    (unless (and (primitive/code-list? call) (> (len call) 0))
+      (return-from :expand
+        (diag/refuse! call "S0711" "expected a function call to run on the new thread"
+                      "write `(spawn (f …))` or `(spawn-do (f …))`")))
+    (let [quiet (primitive/code-eq mode `:done)
+          from (if (and (> (len call) 1) (primitive/code-vector? (get call 1))) 2 1)
+          count (- (len call) from)
+          callee `(~@(primitive/code-slice call 0 from))
+          raw (primitive/fresh-identifier "raw")
+          slots (primitive/fresh-identifier "slots")
+          result-type (primitive/fresh-identifier "R")
+          code (primitive/fresh-identifier "code")
+          (mut types) (primitive/code-list-new)
+          (mut parameters) (primitive/code-list-new)
+          (mut kept-values) (primitive/code-list-new)
+          (mut taken) (primitive/code-list-new)
+          (mut arguments) (primitive/code-list-new)]
+      (for i (range 0 count)
+        ; a type parameter's name of its own: type parameters are told apart
+        ; by spelling, so fresh identifiers alike in it would clash
+        (let [type (primitive/fresh-identifier (unsafe (format (meta/expansion-allocator) "A{}" i)))
+              parameter (primitive/fresh-identifier "argument")]
+          (push! (mut types) type)
+          (push! (mut parameters) `(~parameter ~type))
+          (push! (mut kept-values) `(slot! ~slots ~i ~parameter))
+          (push! (mut taken) `(kept [~type] ~raw ~i))
+          (push! (mut arguments) (get call (+ from i)))))
+      (let [site (primitive/code-call-site)
+            task-type (if quiet `Done result-type)
+            ; what the call returns: nothing for spawn-do, which is no type
+            ; argument, and otherwise R, inferred
+            returns (if quiet `void result-type)
+            (mut tparams) (primitive/code-list-new)]
+        (for [i 0 count] (push! (mut tparams) (get `(~@types) i)))
+        (unless quiet (push! (mut tparams) result-type))
+        (let [generic (or (> count 0) (not quiet))
+              ; `[T…]` before a definition's parameters or a function's address,
+              ; or nothing when there are none
+              tps (if generic `([~@tparams]) `())
+              worker (primitive/code-hoist `(spawn-worker ~site)
+                                           (if quiet
+                                               `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
+                                                  (let [~code (primitive/cast (fnptr (cc/NativeCc::C) [~@types] void) (callee-of ~raw))]
+                                                    ; through the address the launch kept
+                                                    (unsafe (~code ~@taken))
+                                                    (deliver ~raw (Done))))
+                                               `(defn _ ~@tps [(~raw (ptr i8))] (-> (ptr i8))
+                                                  (let [~code (primitive/cast (fnptr (cc/NativeCc::C) [~@types] ~result-type) (callee-of ~raw))]
+                                                    ; deliver drops the value only for a task that
+                                                    ; was detached or dropped, which R Droppable
+                                                    ; alone may be (Task's detach and Drop)
+                                                    (unsafe (deliver ~raw (~code ~@taken)))))))
+              launch (primitive/code-hoist `(spawn-launch ~site)
+                                           `(defn _ ~@tps
+                                              [~@parameters
+                                               ; last, so that the arguments have told the
+                                               ; types a generic callee is taken at
+                                               (callee (fnptr (cc/NativeCc::C) [~@types] ~returns))] (-> (Task ~task-type))
+                                              (unsafe
+                                                (let [~slots (slots-for ~count)]
+                                                  ~@kept-values
+                                                  (begin [~task-type]
+                                                         (primitive/fnptr-of ~worker ~@tps)
+                                                         (primitive/cast (ptr i8) callee)
+                                                         ~slots)))))]
+          `(~launch ~@arguments (primitive/fnptr-of ~@callee)))))))
 
 ;;; `(spawn (f a b))`: start the call on a new thread. A `(Task R)`, where R is
 ;;; what `f` returns.

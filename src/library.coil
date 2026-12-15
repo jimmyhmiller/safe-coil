@@ -4,6 +4,7 @@
 
 (export check-interface)
 
+(import "safe.diagnostic" :as diag)
 (import "safe.checking" :as checking)
 (import "coil.meta" :as meta)
 (import "coil.path" :as path)
@@ -32,7 +33,8 @@
               tail "src/library.coil"]
           (when (String::ends-with? file tail)
             (return-from :found (sub file 0 (- (len file) (len tail))))))))
-    (p/error "safe.library: cannot locate the Safe Coil library")))
+    (diag/abort! modules "S0903" "cannot locate the Safe Coil library for strict checking"
+                 "check that `safe.library` comes from `src/library.coil` in the Safe Coil dependency")))
 
 ;;; Each trusted module must come from its own file in the same checkout
 ;;; as this policy, including the optional compression package. New modules
@@ -41,6 +43,7 @@
   (let [names
           (quote (safe.alloc safe.box
                              safe.core
+                             safe.diagnostic
                              safe.fn
                              safe.global
                              safe.local

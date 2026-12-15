@@ -9,6 +9,7 @@
 ;;;   (if-found [item (find items 3)] (use item) (println "none"))
 (module safe.maybe)
 (export Maybe MaybeMut if-found when-found if-found-mut)
+(import "safe.diagnostic" :as diag)
 (import "coil.primitive" :as primitive)
 (import "safe.core" :use [unsafe lend lend-mut View SharedView])
 
@@ -46,7 +47,7 @@
   (get [(m (ref (Maybe T)))] (-> (ref T))
     (unsafe
       (when (= (primitive/cast i64 (.at m)) 0)
-        (panic "safe: a Maybe that found nothing was asked what it found"))
+        (panic "safe: `Maybe::get` called on an empty result. Check `Maybe::found?` first"))
       (lend (primitive/cast (ptr T) (.at m))))))
 
 (impl [T] (MaybeMut T)
@@ -62,34 +63,43 @@
   (get-mut [(m (mut (MaybeMut T)))] (-> (mut T))
     (unsafe
       (when (= (primitive/cast i64 (.at m)) 0)
-        (panic "safe: a MaybeMut that found nothing was asked what it found"))
+        (panic "safe: `MaybeMut::get-mut` called on an empty result. Check `MaybeMut::found?` first"))
       (lend-mut (primitive/cast (ptr T) (.at m))))))
 
 ;;; `(if-found [x M] THEN ELSE)`: THEN with X the reference M found, or ELSE.
 (defn if-found [(binding Code) (then Code) (else Code)] (-> Code)
-  (unless (and (primitive/code-vector? binding) (= (len binding) 2))
-    (panic "if-found: write (if-found [name maybe] then else)"))
-  (let [m (primitive/fresh-identifier "maybe")]
-    `(let [~m ~(get binding 1)]
-       (if (Maybe::found? ~m)
-           (let [~(get binding 0) (Maybe::get ~m)] ~then)
-           ~else))))
+  (block :expand
+    (unless (and (primitive/code-vector? binding) (= (len binding) 2))
+      (return-from :expand
+        (diag/refuse! binding "S0713" "`if-found` expects a name and a Maybe in its binding vector"
+                      "write `(if-found [name maybe] then else)`")))
+    (let [m (primitive/fresh-identifier "maybe")]
+      `(let [~m ~(get binding 1)]
+         (if (Maybe::found? ~m)
+             (let [~(get binding 0) (Maybe::get ~m)] ~then)
+             ~else)))))
 
 ;;; `(when-found [x M] BODY…)`: BODY with X the reference M found, if it found one.
 (defn when-found [(binding Code) & (body Code)] (-> Code)
-  (unless (and (primitive/code-vector? binding) (= (len binding) 2))
-    (panic "when-found: write (when-found [name maybe] body…)"))
-  (let [m (primitive/fresh-identifier "maybe")]
-    `(let [~m ~(get binding 1)]
-       (when (Maybe::found? ~m)
-         (let [~(get binding 0) (Maybe::get ~m)] ~@body)))))
+  (block :expand
+    (unless (and (primitive/code-vector? binding) (= (len binding) 2))
+      (return-from :expand
+        (diag/refuse! binding "S0714" "`when-found` expects a name and a Maybe in its binding vector"
+                      "write `(when-found [name maybe] body…)`")))
+    (let [m (primitive/fresh-identifier "maybe")]
+      `(let [~m ~(get binding 1)]
+         (when (Maybe::found? ~m)
+           (let [~(get binding 0) (Maybe::get ~m)] ~@body))))))
 
 ;;; `(if-found-mut [x M] THEN ELSE)`: THEN with X the exclusive reference M found.
 (defn if-found-mut [(binding Code) (then Code) (else Code)] (-> Code)
-  (unless (and (primitive/code-vector? binding) (= (len binding) 2))
-    (panic "if-found-mut: write (if-found-mut [name maybe] then else)"))
-  (let [m (primitive/fresh-identifier "maybe")]
-    `(let [(mut ~m) ~(get binding 1)]
-       (if (MaybeMut::found? ~m)
-           (let [~(get binding 0) (MaybeMut::get-mut (mut ~m))] ~then)
-           ~else))))
+  (block :expand
+    (unless (and (primitive/code-vector? binding) (= (len binding) 2))
+      (return-from :expand
+        (diag/refuse! binding "S0715" "`if-found-mut` expects a name and a `MaybeMut` in its binding vector"
+                      "write `(if-found-mut [name maybe] then else)`")))
+    (let [m (primitive/fresh-identifier "maybe")]
+      `(let [(mut ~m) ~(get binding 1)]
+         (if (MaybeMut::found? ~m)
+             (let [~(get binding 0) (MaybeMut::get-mut (mut ~m))] ~then)
+             ~else)))))
