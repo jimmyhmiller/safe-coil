@@ -20,7 +20,7 @@
     (StrIn :bytes (VecIn::new-in [u8 A] a)))
 
   ;;; A copy of TEXT, in memory from A.
-  (from-in [(a A) (text (slice u8))] (-> (StrIn A))
+  (from-in [(a A) (text String)] (-> (StrIn A))
     (let [(mut s) (StrIn::new-in [A] a)]
       (StrIn::push-text! (mut s) text)
       s))
@@ -42,7 +42,7 @@
     (VecIn::push! (mut (.bytes s)) b))
 
   ;;; Add a copy of TEXT at the end.
-  (push-text! [(s (mut (StrIn A))) (text (slice u8))] (-> void)
+  (push-text! [(s (mut (StrIn A))) (text String)] (-> void)
     (StrIn::reserve! (mut s) (unsafe (len text)))
     (for [i (range 0 (unsafe (len text)))]
       (StrIn::push! (mut s) (unsafe (get text i)))))
@@ -137,13 +137,13 @@
       s))
 
   ;;; A copy of TEXT.
-  (from [(text (slice u8))] (-> Str)
+  (from [(text String)] (-> Str)
     (Str :in (StrIn::from-in [Heap] (Heap) text)))
 
   (len [(s (ref Str))] (-> i64) (StrIn::len (field s in)))
   (byte [(s (ref Str)) (i i64)] (-> u8) (StrIn::byte (field s in) i))
   (push! [(s (mut Str)) (b u8)] (-> void) (StrIn::push! (mut (.in s)) b))
-  (push-text! [(s (mut Str)) (text (slice u8))] (-> void) (StrIn::push-text! (mut (.in s)) text))
+  (push-text! [(s (mut Str)) (text String)] (-> void) (StrIn::push-text! (mut (.in s)) text))
   (append! [(s (mut Str)) (more (ref Str))] (-> void) (StrIn::append! (mut (.in s)) (field more in)))
   (slice [(s (ref Str)) (from i64) (to i64)] (-> (Slice u8)) (StrIn::slice (field s in) from to))
 

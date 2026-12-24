@@ -35,7 +35,7 @@
   (while (or (= (peek p) 32) (= (peek p) 10) (= (peek p) 9))
     (bump! (mut p))))
 
-(defn fail [(p (ref Parser)) (what (slice u8))] (-> Str)
+(defn fail [(p (ref Parser)) (what String)] (-> Str)
   (str-of "{} at {}" what (.pos p)))
 
 (defn expect! [(p (mut Parser)) (c i64)] (-> (Result i64 Str))
@@ -44,7 +44,7 @@
       (do (bump! (mut p)) (Ok 0))
       (Err (fail p "unexpected character"))))
 
-(defn word! [(p (mut Parser)) (w (slice u8))] (-> bool)
+(defn word! [(p (mut Parser)) (w String)] (-> bool)
   (let [start (.pos p)]
     (block :out
       (for [i (range 0 (size w))]
@@ -118,7 +118,7 @@
             (or (= c 45) (and (>= c 48) (<= c 57))) (Ok (parse-number (mut p)))
             :else (Err (fail p "unexpected character"))))))
 
-(defn parse [(text (slice u8))] (-> (Result Json Str))
+(defn parse [(text String)] (-> (Result Json Str))
   (let [(mut p) (Parser :src (Str::from text) :pos 0)]
     (parse-value (mut p))))
 

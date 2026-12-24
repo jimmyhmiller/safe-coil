@@ -9,7 +9,7 @@
   (let [v (simd/vsplat [u8 16] c)
         copy (simd/vbitcast [u8 16 u8 16] v)]
     (simd/mask->bits (simd/ascii-alpha? copy))))
-(defn vowels [(text (slice u8))] (-> i64)
+(defn vowels [(text String)] (-> i64)
   (let [(mut n) 0]
     (for [(ref c) text]
       (when (or (= c #\a) (= c #\e) (= c #\i) (= c #\o) (= c #\u)) (set! n (+ n 1))))

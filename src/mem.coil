@@ -92,7 +92,7 @@
       (set! (.count (.bytes (.in dst))) (+ at n))))
   0)
 
-(defn eq? :inline (Always) [(s (ref Str)) (literal (slice u8))] (-> bool)
+(defn eq? :inline (Always) [(s (ref Str)) (literal String)] (-> bool)
   (unsafe (and (= (Str::len s) (len literal))
                (mem/eql (base s) (data literal) (len literal)))))
 
@@ -179,7 +179,7 @@
 (defn compare [(a (ref Str)) (b (ref Str))] (-> i64)
   (compare-range a 0 (Str::len a) b 0 (Str::len b)))
 
-(defn same? :inline (Always) [(a (ref Str)) (lo i64) (hi i64) (b (slice u8))] (-> bool)
+(defn same? :inline (Always) [(a (ref Str)) (lo i64) (hi i64) (b String)] (-> bool)
   (check-range a lo hi)
   (and (= (- hi lo) (size b))
        (block :ok

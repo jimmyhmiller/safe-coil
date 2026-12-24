@@ -305,7 +305,7 @@
            (set! bits (| (<< bits 8) (cast i64 (Str::byte s (+ start i))))))
          (= bits wanted))))
 
-(defn suffix? [(path (ref Str)) (suffix (slice u8))] (-> bool)
+(defn suffix? [(path (ref Str)) (suffix String)] (-> bool)
   (block
     :yes
       (let [at (- (Str::len path) (size suffix))]

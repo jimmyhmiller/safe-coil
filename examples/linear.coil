@@ -262,7 +262,7 @@
          :places (Map::new [i64 EntityHandle])
          :members (Vec::new [Member])))
 
-(defn spawn! [(w (mut World)) (name (slice u8)) (x i64) (faction i64)] (-> void)
+(defn spawn! [(w (mut World)) (name String) (x i64) (faction i64)] (-> void)
   (let [pair (add (mut (.list w)) (Entity :name (Str::from name) :x x :faction faction))
         at (.at pair)
         in (.in pair)]

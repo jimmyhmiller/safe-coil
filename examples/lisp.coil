@@ -121,7 +121,7 @@
 
 ;; ---- evaluation -------------------------------------------------------------
 
-(defn sym? [(v (ref Value)) (text (slice u8))] (-> bool)
+(defn sym? [(v (ref Value)) (text String)] (-> bool)
   (match v
     (Sym [name] (Str::eq? name (Str::from text)))
     (_ false)))
@@ -199,7 +199,7 @@
 
 ;; ---- driver -----------------------------------------------------------------
 
-(defn run [(src (slice u8))] (-> void)
+(defn run [(src String)] (-> void)
   (let [global (env-new (None))
         (mut r) (Reader :src (Str::from src) :pos 0)]
     (env-define! (Arc::get global) (Str::from "+") (Builtin 0))

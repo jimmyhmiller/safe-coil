@@ -56,9 +56,10 @@
             (loop (let [p (load (primitive/index items i))]
                     (when (= (primitive/cast i64 p) 0) (break))
                     (Vec::push! (mut result)
-                                (Str::from (slice::new [u8]
-                                                       (primitive/cast (ptr u8) p)
-                                                       (primitive/cast i64 (libc/strlen p)))))
+                                (Str::from (cast String
+                                                 (slice::new [u8]
+                                                             (primitive/cast (ptr u8) p)
+                                                             (primitive/cast i64 (libc/strlen p))))))
                     (set! i (+ i 1))))
             result)))
 
@@ -72,9 +73,10 @@
   (unsafe (let [p (load (load (_NSGetArgv)))]
             (if (= 0 (primitive/cast i64 p))
                 (Str::new)
-                (Str::from (slice::new [u8]
-                                       (primitive/cast (ptr u8) p)
-                                       (primitive/cast i64 (libc/strlen p))))))))
+                (Str::from (cast String
+                                 (slice::new [u8]
+                                             (primitive/cast (ptr u8) p)
+                                             (primitive/cast i64 (libc/strlen p)))))))))
 
 (defn environment [] (-> (Vec Str))
   (unsafe (strings (os/environment) 0)))
@@ -108,4 +110,4 @@
   (/ (time-ns 0) 1000000000))
 
 (defn last-error [] (-> Str)
-  (unsafe (Str::from (cast (slice u8) (os/errno-message (os/errno))))))
+  (unsafe (Str::from (os/errno-message (os/errno)))))

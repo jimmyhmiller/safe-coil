@@ -121,23 +121,42 @@
 (defn stop :inline (Never) [(message String)] (-> never)
   (panic "safe: {}" message))
 
-;;; ---- Coil's slices, read safely ----------------------------------------------
+;;; ---- Coil's slices and text, read safely -------------------------------------
 ;;;
-;;; Safe code meets a `(slice T)` only as a string literal, or as a parameter
+;;; Safe code meets a `String` as a literal and a `(slice T)` as a parameter
 ;;; given one: memory that lives as long as the program and is never changed.
-;;; Coil's own `get` checks an index only under `--debug-checks`, so a slice is
-;;; read through these, which check every one.
+;;; Coil's own `get` checks an index only under `--debug-checks`, so both are
+;;; read through these, which check every one. Text is read by its bytes.
 
-;;; How many elements S has.
-(defn size :inline (Always) [T] [(s (slice T))] (-> i64)
-  (unsafe (len s)))
+;;; What has elements in a row that are only read.
+(deftrait Row [Self]
+  ;;; How many elements S has.
+  (size [(s Self)] (-> i64)))
 
-;;; A copy of element I of S. An index out of range stops the program.
-(defn nth :inline (Always) [(T Copy)] [(s (slice T)) (i i64)] (-> T)
-  (unsafe
-    (when (outside? i (len s))
-      (stop-index i "a slice" (len s)))
-    (get s i)))
+(impl [T] Row (slice T)
+  (size :inline (Always) [(s (slice T))] (-> i64) (unsafe (len s))))
+
+(impl Row String
+  (size :inline (Always) [(s String)] (-> i64) (unsafe (len s))))
+
+;;; A row whose elements can be copied out of it.
+(deftrait Nth [Self Item]
+  ;;; A copy of element I of S. An index out of range stops the program.
+  (nth [(s Self) (i i64)] (-> Item)))
+
+(impl [(T Copy)] Nth (slice T)
+  (nth :inline (Always) [(s (slice T)) (i i64)] (-> T)
+    (unsafe
+      (when (outside? i (len s))
+        (stop-index i "a slice" (len s)))
+      (get s i))))
+
+(impl Nth String
+  (nth :inline (Always) [(s String) (i i64)] (-> u8)
+    (unsafe
+      (when (outside? i (len s))
+        (stop-index i "a slice" (len s)))
+      (get s i))))
 
 (impl [T] Each (slice T)
   (count [(xs (ref (slice T)))] (-> i64)
@@ -145,6 +164,16 @@
   (item [(xs (ref (slice T))) (i i64)] (-> (ref T))
     (unsafe
       (let [s (load (primitive/cast (ptr (slice T)) xs))]
+        (when (outside? i (len s))
+          (stop-index i "a slice" (len s)))
+        (lend (primitive/index (data s) i))))))
+
+(impl Each String
+  (count [(xs (ref String))] (-> i64)
+    (unsafe (len (load (primitive/cast (ptr String) xs)))))
+  (item [(xs (ref String)) (i i64)] (-> (ref u8))
+    (unsafe
+      (let [s (cast (slice u8) (load (primitive/cast (ptr String) xs)))]
         (when (outside? i (len s))
           (stop-index i "a slice" (len s)))
         (lend (primitive/index (data s) i))))))

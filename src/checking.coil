@@ -1208,14 +1208,15 @@
 
 ;;; CHILD is handed to trusted code, PARENT. Raw memory the program made must
 ;;; not reach it outside `unsafe`: the trusted code will follow it.
-;;; Is T a slice of plain data: what safe code meets only as a string literal or
-;;; a parameter given one, memory that lives as long as the program and is never
+;;; Is T text or a slice of plain data: what safe code meets only as a string literal
+;;; or a parameter given one, memory that lives as long as the program and is never
 ;;; changed, so trusted code may read it?
 (defn static-slice? [(cx (ref Cx)) (t Code)] (-> bool)
   (let [s (pointee t)]
-    (and (head-is? s "slice")
-         (copy-type? cx (get s 1) 0)
-         (not (raw-in? cx (get s 1) 0 true)))))
+    (or (symbol-is? s "String")
+        (and (head-is? s "slice")
+             (copy-type? cx (get s 1) 0)
+             (not (raw-in? cx (get s 1) 0 true))))))
 
 (defn guard-raw-flow! [(cx (ref Cx)) (parent Code) (child Code)] (-> i64)
   (if (and (not (.unsafe cx))
@@ -2539,7 +2540,7 @@
     (let [(mut start) 0]
       (for [i (range 0 (+ (len text) 1))]
         (when (or (= i (len text)) (= (get text i) #\space))
-          (when (and (> i start) (= (slice/subslice text start i) name))
+          (when (and (> i start) (= (sub text start i) name))
             (return-from :found true))
           (set! start (+ i 1)))))
     false))
@@ -3069,8 +3070,8 @@
         (let [s (primitive/code-str m)
               n (len name)]
           (cond (= s name) (return-from :done `(whole))
-                (and (> (len s) (+ n 1)) (= (slice/subslice s 0 n) name) (= (get s n) #\.))
-                  (push! (mut out) (primitive/code-symbol (slice/subslice s (+ n 1) (len s))))
+                (and (> (len s) (+ n 1)) (= (sub s 0 n) name) (= (get s n) #\.))
+                  (push! (mut out) (primitive/code-symbol (sub s (+ n 1) (len s))))
                 :else 0)))
       (primitive/code-list-done (load out)))))
 

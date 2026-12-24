@@ -46,14 +46,14 @@
 
 (defstruct Order [(id i64) (customer Str) (cents i64) (items i64)])
 
-(defn order [(id i64) (customer (slice u8)) (cents i64) (items i64)] (-> Order)
+(defn order [(id i64) (customer String) (cents i64) (items i64)] (-> Order)
   (Order :id id :customer (Str::from customer) :cents cents :items items))
 
 ;;; A rule changes an order's price: an owning closure, erased so that a list
 ;;; can keep rules of different kinds.
 (deffn Rule [] [(mut Order)] void)
 
-(defn rules [(threshold i64) (vip (slice u8))] (-> (Vec Rule-own))
+(defn rules [(threshold i64) (vip String)] (-> (Vec Rule-own))
   (let [(mut out) (Vec::new [Rule-own])
         vip-name (Str::from vip)
         off 500]
