@@ -180,8 +180,10 @@ adds the rest of the model:
   borrows): the later arguments may read what it lends, so `(set! (mut v) i (+
   (get v i) 1))` and `(Vec::push! (mut v) (len v))` are fine, and may not change
   or move it; when the call begins, no other argument may still hold a loan on
-  it, so `(f (mut p) (borrow p))` is refused. Plain data passed by value is read
-  where it lies for the length of the call, so it counts as lent shared.
+  it, so `(f (mut p) (borrow p))` is refused. Plain data passed by value is
+  copied, so nothing stays lent: `(f p (mut p))` is fine, and `f`'s first
+  parameter keeps the old value. This needs a Coil from 2026-12-24 or later
+  (`8dc70663`); an older one passes plain data where it lies.
 - **No escape.** A reference cannot leave the scope of the local it refers to: not
   as the value of a `let`, a `block`, a `break` or a function, and not as a
   reference to a temporary.
@@ -965,9 +967,6 @@ Found by the differential run:
   as moved afterwards.
 - **A discarded name is not a move.** The model moves an owner that is named and
   thrown away; Coil leaves it alone. The translation writes `(move x)`.
-- **Plain data passed by value counts as lent for the call.** The model copies
-  it. Coil passes a pointer to the caller's storage.
-
 - **A view's references are read through functions.** The model's view is a
   struct of references. Coil refuses a reference in a struct, so the Coil form
   is a struct of raw pointers marked `View`, with a function for each field

@@ -1676,6 +1676,31 @@
       (_ 0))
     `(unknown)))
 
+;;; DECLARED, the types of a function's parameters as its declaration spells them, but T for
+;;; one that takes plain data by value: the declaration says `(ref T)` of it as of one that
+;;; takes a reference. The form that defines it tells which, by a type that is T once its
+;;; names are resolved. Where it can't be told, the argument counts as lent. So does a view,
+;;; which reaches what it was made from however it is passed.
+(defn passed-params [(declared Code) (callee (Option Code))] (-> Code)
+  (match callee
+    (None [] declared)
+    (Some [found]
+      (let [written (get (get found 0) (- (primitive/code-int (get found 2)) 1))
+            (mut out) (primitive/code-list-new)]
+        (if (or (head-is? declared "unknown") (!= (len written) (len declared)))
+            declared
+            (do (for [i (range 0 (len declared))]
+                  (let [t (get declared i)
+                        p (get written i)]
+                    (push! (mut out)
+                           (if (and (head-is? t "ref")
+                                    (primitive/code-list? p) (= (len p) 2)
+                                    (primitive/code-eq (written-type (get p 1)) (get t 1))
+                                    (not (declared-view? (get t 1))))
+                               (get t 1)
+                               t))))
+                (primitive/code-list-done (load out))))))))
+
 (defn declared-result [(decl primitive/ProgramAnswer)] (-> Code)
   (match decl
     (primitive/ProgramAnswer::Answer [form]
@@ -1950,8 +1975,11 @@
                   (check-place! (mut cx) arg (get q 0) (MovePlace)))
                 (eval (mut cx) arg (WShared)))
           (owner-type? cx content) (eval (mut cx) arg (WValue))
-          ; plain data taken by value is read where it lies for as long as the call runs
-          :else (eval (mut cx) arg (WShared)))))
+          ; a view taken by value still reaches what it was made from
+          (view-type? cx content) (eval (mut cx) arg (WShared))
+          ; plain data taken by value is the value it had when it was evaluated: Coil
+          ; copies it if anything could write the original before the call is done
+          :else (eval (mut cx) arg (WValue)))))
 
 (defn eval-call [(cx (mut Cx)) (e Code) (types (ref (ArrayList Code))) (want Want)
                  (module Code) (kind primitive/DeclKind) (name Code) (signature Code)] (-> Res)
@@ -2642,7 +2670,7 @@
                       (None [] `()))
         ; the parameters whose arguments end in the callee
         destroys (callee-flags kind annotations callee "safe/destroys")]
-    (Callee :params (declared-params decl) :result (declared-result decl)
+    (Callee :params (passed-params (declared-params decl) callee) :result (declared-result decl)
             :borrows borrows :keeps keeps :destroys destroys
             :closures closure-params :droppable drop-params :tparams own-tparams)))
 

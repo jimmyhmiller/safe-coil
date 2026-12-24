@@ -6,6 +6,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "ok_value_argument": (0, b"19\n97\n19\n75\n5\n"),
     "ok_closure": (0, b"12 21 11 12\n"),
     "ok_closure_generic": (0, b"2\n1\n101\n"),
     "ok_closure_once": (0, b"4 12 3\n"),

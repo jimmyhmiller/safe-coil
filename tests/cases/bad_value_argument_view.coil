@@ -1,0 +1,14 @@
+;;; A view passed by value still reaches what it was made from.
+;; expect-safe: S0007 need conflicting access
+(module bad_value_argument_view)
+(import "safe.vec" :use [Vec])
+(import "safe.view" :use [defview])
+(defview Items [(all (ref (Vec i64))) (from i64)])
+(defn grown [(s Items) (v (mut (Vec i64)))] (-> i64)
+  (Vec::push! (mut v) 2)
+  (get (Items::all s) 0))
+(defn main [] (-> i64)
+  (let [(mut v) (Vec::new [i64])]
+    (Vec::push! (mut v) 1)
+    (println "{}" (grown (Items::new v 0) (mut v))))
+  0)

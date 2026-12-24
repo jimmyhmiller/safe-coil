@@ -1,0 +1,11 @@
+;;; Lent instead of passed by value, the same data can't be changed by the call.
+;; expect-safe: S0007 need conflicting access
+(module bad_value_argument_borrowed)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(defn moved [(old (ref Point)) (p (mut Point))] (-> i64)
+  (set! (.x p) 9)
+  (.x old))
+(defn main [] (-> i64)
+  (let [(mut p) (Point :x 1 :y 2 :z 3)]
+    (println "{}" (moved p (mut p))))
+  0)
